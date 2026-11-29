@@ -856,7 +856,9 @@ impl Island {
         self.expire(now);
         match self.top(now).map(|a| a.kind) {
             // This one waits to be answered, which the keyboard can do too.
-            Some(Kind::TimerFinished) => self.remove(Kind::TimerFinished),
+            Some(kind @ (Kind::TimerFinished | Kind::ClockTimerFinished | Kind::FocusFinished)) => {
+                self.remove(kind)
+            }
             Some(kind) if kind.is_transient() => {}
             _ if self.home || self.panel.is_some() || self.quick_controls.is_some() => {
                 self.close_expanded()
@@ -1111,7 +1113,7 @@ impl Island {
                 detail: format!("Saat uygulaması · {name}"),
                 expires_at: Some(now + CLOCK_TIMER_DONE_MS),
                 icon: Some(Icon::Timer),
-                ..Activity::new(Kind::TimerFinished)
+                ..Activity::new(Kind::ClockTimerFinished)
             });
         }
         match &self.clock_timer {
@@ -1146,7 +1148,7 @@ impl Island {
                 detail: "Odak oturumu tamamlandı".into(),
                 expires_at: Some(now + TIMER_DONE_MS),
                 icon: Some(Icon::Focus),
-                ..Activity::new(Kind::TimerFinished)
+                ..Activity::new(Kind::FocusFinished)
             });
         }
         match self.focus {
@@ -1538,6 +1540,28 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_completions_survive_and_can_each_be_dismissed() {
+        let mut island = Island::new();
+        island.start_timer(MINUTE, 0);
+        island.set_clock_timer(clock_timer(MINUTE), 0);
+        island.set_focus(focus(MINUTE, MINUTE), 0);
+        let frame = island.frame(MINUTE);
+        assert_eq!(frame.activity.unwrap().detail, "Zamanlayıcı bitti");
+        island.click(MINUTE + 1);
+        assert_eq!(
+            island.frame(MINUTE + 1).activity.unwrap().detail,
+            "Saat uygulaması · 5 dk"
+        );
+        island.summon(MINUTE + 2);
+        assert_eq!(
+            island.frame(MINUTE + 2).activity.unwrap().title,
+            "Odak bitti"
+        );
+        island.summon(MINUTE + 3);
+        assert_eq!(island.frame(MINUTE + 3).presentation, Presentation::Hidden);
+    }
+
+    #[test]
     fn a_finished_timer_interrupts_once_with_a_sound() {
         let mut island = Island::new();
         island.upsert_media(snapshot(true), 0);
@@ -1617,7 +1641,7 @@ mod tests {
         island.frame(MINUTE);
         assert_eq!(
             shown(&island.frame(MINUTE + 2 * MINUTE)),
-            Some(Kind::TimerFinished)
+            Some(Kind::FocusFinished)
         );
     }
 
@@ -1824,6 +1848,10 @@ mod tests {
         island.frame(0);
         let frame = island.frame(MINUTE);
         assert!(!frame.chime);
+        assert_eq!(
+            shown(&island.frame(MINUTE + 7_999)),
+            Some(Kind::ClockTimerFinished)
+        );
         assert_eq!(frame.activity.unwrap().detail, "Saat uygulaması · 5 dk");
         assert_eq!(
             island.frame(MINUTE + CLOCK_TIMER_DONE_MS).presentation,
@@ -1884,7 +1912,7 @@ mod tests {
         island.set_clock_timer(clock_timer(MINUTE), 0);
         island.frame(0);
         island.set_clock_timer(None, MINUTE - 200);
-        assert_eq!(shown(&island.frame(MINUTE)), Some(Kind::TimerFinished));
+        assert_eq!(shown(&island.frame(MINUTE)), Some(Kind::ClockTimerFinished));
     }
 
     #[test]
@@ -2205,18 +2233,41 @@ mod tests {
     #[test]
     fn activities_show_in_priority_order() {
         let mut island = Island::new();
-        island.set_schedule(vec![event(20 * MINUTE)], 0);
-        assert_eq!(shown(&island.frame(0)), Some(Kind::Upcoming));
-        island.start_timer(25 * MINUTE, 0);
-        assert_eq!(shown(&island.frame(0)), Some(Kind::TimerRunning));
-        island.upsert(activity(Kind::Media));
-        assert_eq!(shown(&island.frame(0)), Some(Kind::Media));
-        island.upsert(activity(Kind::TimerFinished));
-        assert_eq!(shown(&island.frame(0)), Some(Kind::TimerFinished));
-        island.upsert(activity(Kind::Notification));
-        assert_eq!(shown(&island.frame(0)), Some(Kind::Notification));
-        island.upsert(activity(Kind::Alert));
-        assert_eq!(shown(&island.frame(0)), Some(Kind::Alert));
+        let kinds = [
+            Kind::Critical,
+            Kind::TimerFinished,
+            Kind::ClockTimerFinished,
+            Kind::FocusFinished,
+            Kind::Alert,
+            Kind::ExternalNotification,
+            Kind::Notification,
+            Kind::NowPlaying,
+            Kind::Media,
+        ];
+        for kind in kinds.iter().rev() {
+            island.upsert(activity(*kind));
+        }
+        for kind in kinds {
+            assert_eq!(shown(&island.frame(0)), Some(kind));
+            island.remove(kind);
+        }
+        assert!(Kind::Critical.is_critical());
+        assert!(!Kind::Alert.is_critical());
+    }
+
+    #[test]
+    fn newer_low_battery_replaces_older_without_losing_an_alert() {
+        use crate::indicator::Indicator;
+        let mut island = Island::new();
+        island.upsert(Indicator::CapsLock { on: true }.into_activity(0));
+        island.upsert(Indicator::LowBattery { percent: 20 }.into_activity(0));
+        island.upsert(Indicator::LowBattery { percent: 10 }.into_activity(1_000));
+        let battery = island.frame(1_000).activity.unwrap();
+        assert_eq!(battery.kind, Kind::Critical);
+        assert_eq!(battery.indicator_percent, Some(10));
+        assert_eq!(battery.expires_at, Some(6_000));
+        island.click(1_001);
+        assert_eq!(shown(&island.frame(1_001)), Some(Kind::Alert));
     }
 
     #[test]

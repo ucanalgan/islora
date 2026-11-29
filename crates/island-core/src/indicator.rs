@@ -276,6 +276,8 @@ impl Indicator {
                 }
             }
             Indicator::LowBattery { percent } => Activity {
+                kind: Kind::Critical,
+                expires_at: Some(now + 5_000),
                 indicator_percent: Some(percent.min(100)),
                 ..notice(
                     Icon::BatteryLow,
@@ -643,7 +645,7 @@ mod tests {
             let activity = Indicator::LowBattery { percent: value }.into_activity(0);
             assert_eq!(activity.indicator_percent, Some(value.min(100)));
             assert_eq!(activity.level, None);
-            assert_eq!(activity.kind, Kind::Alert);
+            assert_eq!(activity.kind, Kind::Critical);
         }
     }
 
@@ -1122,6 +1124,12 @@ mod tests {
         let notice = Indicator::CapsLock { on: true }.into_activity(start);
         assert_eq!(level.expires_at, Some(start + LEVEL_MS));
         assert_eq!(notice.expires_at, Some(start + NOTICE_MS));
+    }
+
+    #[test]
+    fn low_battery_lasts_five_seconds_from_the_event() {
+        let activity = Indicator::LowBattery { percent: 20 }.into_activity(1_000);
+        assert_eq!(activity.expires_at, Some(6_000));
     }
 
     #[test]
