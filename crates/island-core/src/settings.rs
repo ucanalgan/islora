@@ -34,6 +34,7 @@ pub struct SystemNotifications {
     pub windows_notifications: Option<bool>,
     pub focus_hides_notifications: Option<bool>,
     pub muted_apps: Option<Vec<String>>,
+    pub high_priority_apps: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuickControls {
@@ -117,6 +118,7 @@ impl Settings {
                 windows_notifications: boolean(text, "windows_notifications"),
                 focus_hides_notifications: boolean(text, "focus_hides_notifications"),
                 muted_apps: list(text, "muted_apps"),
+                high_priority_apps: list(text, "high_priority_apps"),
             },
             quick_controls: QuickControls {
                 timeout_seconds: config::read_value(text, "quick_controls_timeout")
@@ -325,6 +327,7 @@ impl Feature {
                 "windows_notifications",
                 "focus_hides_notifications",
                 "muted_apps",
+                "high_priority_apps",
             ],
             Self::QuickControls => &["quick_controls_timeout"],
             Self::General => &["autostart", "monitor"],

@@ -525,6 +525,8 @@ pub fn run() -> Result<()> {
     };
     app.apply_material();
     app.notification_queue.set_muted(app.muted_apps.clone());
+    app.notification_queue
+        .set_high_priority(stored_high_priority_apps());
     if let Some(notice) = startup_notice {
         let now = app.now();
         app.island
@@ -647,17 +649,19 @@ fn sync_external_notification(
     active: &mut Option<Notice>,
     now: Millis,
 ) -> bool {
+    let suppressed = island.is_suppressed();
+    queue.advance(now, suppressed);
     if active.is_some() && !island.contains(Kind::ExternalNotification) {
         *active = None;
     }
-    if active.is_some() || island.is_suppressed() || island.contains(Kind::ExternalNotification) {
+    if active.is_some() || suppressed || island.contains(Kind::ExternalNotification) {
         return false;
     }
-    let Some(notice) = queue.pop() else {
+    let Some(queued) = queue.pop_at(now, false) else {
         return false;
     };
-    let activity = notice.activity(now);
-    *active = Some(notice);
+    let activity = queued.activity(now);
+    *active = Some(queued.notice);
     island.upsert_at(activity, now);
     true
 }
@@ -1587,11 +1591,15 @@ impl App {
         let Some(source) = &self.notification_source else {
             return;
         };
+        let now = self.now();
+        let suppressed = self.island.is_suppressed();
         let updates: Vec<_> = source.updates().collect();
         for update in updates {
             match update {
                 NotificationUpdate::Seed(ids) => self.notification_queue.seed(ids),
-                NotificationUpdate::Added(notice) => self.notification_queue.add(notice),
+                NotificationUpdate::Added(notice) => {
+                    self.notification_queue.add_at(notice, now, suppressed)
+                }
                 NotificationUpdate::Removed(id) => {
                     self.notification_queue.remove(id);
                     if self
@@ -1752,6 +1760,8 @@ impl App {
         );
         self.muted_apps = stored_muted_apps();
         self.notification_queue.set_muted(self.muted_apps.clone());
+        self.notification_queue
+            .set_high_priority(stored_high_priority_apps());
         let wanted_notifications = stored_windows_notifications() && !self.quiet;
         if wanted_notifications != self.windows_notifications {
             self.windows_notifications = wanted_notifications;
@@ -3644,8 +3654,16 @@ fn stored_focus_hides_notifications() -> bool {
 }
 
 fn stored_muted_apps() -> Vec<String> {
+    stored_app_list("muted_apps")
+}
+
+fn stored_high_priority_apps() -> Vec<String> {
+    stored_app_list("high_priority_apps")
+}
+
+fn stored_app_list(key: &str) -> Vec<String> {
     config_store::text()
-        .and_then(|text| config::read_value(&text, "muted_apps"))
+        .and_then(|text| config::read_value(&text, key))
         .map_or_else(Vec::new, |value| {
             value
                 .split(',')
@@ -4764,8 +4782,8 @@ mod tests {
         let mut island = Island::new();
         let mut queue = NotificationQueue::default();
         let mut active = None;
-        queue.add(test_notice(1, "chat"));
-        queue.add(test_notice(2, "mail"));
+        queue.add_at(test_notice(1, "chat"), 0, false);
+        queue.add_at(test_notice(2, "mail"), 0, false);
 
         assert!(sync_external_notification(
             &mut island,
@@ -4787,21 +4805,21 @@ mod tests {
         assert_eq!(active.as_ref().map(|n| n.id), Some(1));
 
         island.set_hovered(false, 10_000);
-        island.frame(14_999);
+        island.frame(12_999);
         assert!(!sync_external_notification(
             &mut island,
             &mut queue,
             &mut active,
-            14_999
+            12_999
         ));
         assert_eq!(active.as_ref().map(|n| n.id), Some(1));
 
-        island.frame(15_000);
+        island.frame(13_000);
         assert!(sync_external_notification(
             &mut island,
             &mut queue,
             &mut active,
-            15_000
+            13_000
         ));
         assert_eq!(active.as_ref().map(|n| n.id), Some(2));
     }
@@ -4812,8 +4830,8 @@ mod tests {
         let mut queue = NotificationQueue::default();
         let mut active = None;
         island.set_suppressed(Suppression::Fullscreen, true, 0);
-        queue.add(test_notice(1, "chat"));
-        queue.add(test_notice(2, "mail"));
+        queue.add_at(test_notice(1, "chat"), 0, true);
+        queue.add_at(test_notice(2, "chat"), 500, true);
 
         island.frame(1_000);
         assert!(!sync_external_notification(
@@ -4825,15 +4843,19 @@ mod tests {
         assert!(active.is_none());
         assert!(!island.contains(Kind::ExternalNotification));
 
-        island.set_suppressed(Suppression::Fullscreen, false, 5_000);
-        island.frame(5_000);
+        // Hidden time does not make the grouped notices stale.
+        island.set_suppressed(Suppression::Fullscreen, false, 120_000);
+        island.frame(120_000);
         assert!(sync_external_notification(
             &mut island,
             &mut queue,
             &mut active,
-            5_000
+            120_000
         ));
-        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(2));
+        let shown = island.frame(120_000).activity.unwrap();
+        assert_eq!(shown.title, "chat (2) · Title 2");
+        assert_eq!(shown.expires_at, Some(120_000 + 6_000));
     }
 
     #[test]
@@ -4841,9 +4863,9 @@ mod tests {
         let mut island = Island::new();
         let mut queue = NotificationQueue::default();
         let mut active = None;
-        queue.add(test_notice(1, "chat"));
-        queue.add(test_notice(2, "mail"));
-        queue.add(test_notice(3, "calendar"));
+        queue.add_at(test_notice(1, "chat"), 0, false);
+        queue.add_at(test_notice(2, "mail"), 0, false);
+        queue.add_at(test_notice(3, "calendar"), 0, false);
 
         assert!(sync_external_notification(
             &mut island,
