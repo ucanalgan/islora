@@ -199,6 +199,8 @@ pub struct SettingsState {
     pub demo_running: bool,
     /// The answer to the last attempt to save the calendar address.
     pub calendar_note: Option<&'static str>,
+    /// Access denial or worker failure for Windows notifications, if any.
+    pub notification_note: Option<&'static str>,
     /// What is wrong with the settings file and what to do, two lines; None while settings work normally.
     pub config_status: Option<(&'static str, &'static str)>,
 }
@@ -648,7 +650,9 @@ fn notices(view: &mut View, state: &SettingsState) {
         );
     }
     view.caption(
-        "Bildirimde sağ tık: uygulamayı sessize al · Erişim için Windows izni gerekir",
+        state.notification_note.unwrap_or(
+            "Bildirimde sağ tık: uygulamayı sessize al · Erişim için Windows izni gerekir",
+        ),
         518.0,
     );
 }
@@ -944,6 +948,7 @@ mod tests {
             autostart: false,
             demo_running: false,
             calendar_note: Some("Kaydedildi"),
+            notification_note: None,
             config_status: None,
         }
     }

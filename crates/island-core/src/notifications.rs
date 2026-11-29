@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::{Activity, Icon, Kind, Millis};
 
 pub const MAX_PENDING: usize = 12;
+pub const MAX_KNOWN: usize = 256;
 pub const STALE_MS: Millis = 60_000;
 
 const NORMAL_MIN_MS: Millis = 4_000;
@@ -112,9 +113,11 @@ struct PendingEntry {
 pub struct NotificationQueue {
     pending: VecDeque<PendingEntry>,
     known: HashSet<u32>,
+    known_order: VecDeque<u32>,
     muted: HashSet<String>,
     high_priority: HashSet<String>,
     focus: bool,
+    dnd: bool,
     last_tick: Option<Millis>,
     was_suppressed: bool,
 }
@@ -148,10 +151,32 @@ impl NotificationQueue {
         }
     }
 
+    pub fn set_dnd(&mut self, active: bool) {
+        self.dnd = active;
+        if active {
+            self.pending.clear();
+        }
+    }
+
+    fn remember_id(&mut self, id: u32) -> bool {
+        if !self.known.insert(id) {
+            return false;
+        }
+        self.known_order.push_back(id);
+        while self.known_order.len() > MAX_KNOWN {
+            if let Some(oldest) = self.known_order.pop_front() {
+                self.known.remove(&oldest);
+            }
+        }
+        true
+    }
+
     /// Old items populate `known` at startup, without replaying the entire
     /// Windows notification center as new alerts.
     pub fn seed(&mut self, ids: impl IntoIterator<Item = u32>) {
-        self.known.extend(ids);
+        for id in ids {
+            self.remember_id(id);
+        }
     }
 
     /// Advances visible-only age for queued notifications and drops stale ones.
@@ -172,7 +197,11 @@ impl NotificationQueue {
 
     pub fn add_at(&mut self, notice: Notice, now: Millis, suppressed: bool) {
         self.advance(now, suppressed);
-        if !self.known.insert(notice.id) || self.focus || self.muted.contains(&notice.app_id) {
+        if !self.remember_id(notice.id)
+            || self.focus
+            || self.dnd
+            || self.muted.contains(&notice.app_id)
+        {
             return;
         }
         let priority = self.classify(&notice.app_id);
@@ -211,7 +240,9 @@ impl NotificationQueue {
     }
 
     pub fn remove(&mut self, id: u32) {
-        self.known.remove(&id);
+        if self.known.remove(&id) {
+            self.known_order.retain(|seen| *seen != id);
+        }
         self.pending.retain_mut(|entry| {
             entry.notices.retain(|notice| notice.id != id);
             !entry.notices.is_empty()
@@ -221,6 +252,7 @@ impl NotificationQueue {
     pub fn clear(&mut self) {
         self.pending.clear();
         self.known.clear();
+        self.known_order.clear();
     }
 
     pub fn pop_at(&mut self, now: Millis, suppressed: bool) -> Option<QueuedNotice> {
@@ -448,5 +480,30 @@ mod tests {
         assert!(!popped.contains(&200));
         assert!(popped.contains(&2));
         assert!(popped.contains(&13));
+    }
+
+    #[test]
+    fn dnd_suppresses_and_clears_pending_without_replaying() {
+        let mut queue = NotificationQueue::default();
+        queue.add_at(notice(1, "chat"), 0, false);
+        queue.set_dnd(true);
+        queue.add_at(notice(2, "mail"), 100, false);
+        queue.set_dnd(false);
+        queue.add_at(notice(2, "mail"), 200, false);
+        queue.add_at(notice(3, "mail"), 300, false);
+        assert_eq!(queue.pop_at(300, false).unwrap().notice.id, 3);
+        assert!(queue.pop_at(300, false).is_none());
+    }
+
+    #[test]
+    fn known_id_cache_is_bounded() {
+        let mut queue = NotificationQueue::default();
+        queue.seed(0..(MAX_KNOWN as u32 + 20));
+        assert_eq!(queue.known.len(), MAX_KNOWN);
+        // Oldest ID (0) was evicted; newest ID is still remembered.
+        queue.add_at(notice(MAX_KNOWN as u32 + 19, "chat"), 0, false);
+        assert!(queue.pop_at(0, false).is_none());
+        queue.add_at(notice(0, "chat"), 0, false);
+        assert_eq!(queue.pop_at(0, false).unwrap().notice.id, 0);
     }
 }

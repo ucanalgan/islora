@@ -1,5 +1,8 @@
 //! Reads Windows app notifications after the user grants access.
-//! A package identity gives us change events; a plain exe checks occasionally.
+//!
+//! Limitation: real-time `NotificationChanged` delivery requires a Windows
+//! package identity (MSIX). For an unpackaged `.exe`, a 5-second bounded poll
+//! stays active while Windows notifications are enabled.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,25 +18,39 @@ use windows::UI::Notifications::Management::{
 use windows::UI::Notifications::{
     KnownNotificationBindings, NotificationBinding, NotificationKinds, UserNotification,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, NTSTATUS, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-use windows::core::Result;
+use windows::core::{Result, s};
 use windows_future::{AsyncOperationCompletedHandler, AsyncStatus};
 
 pub const MSG_NOTIFICATIONS: u32 = WM_APP + 25;
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 const MAX_LOGO_BYTES: u64 = 256 * 1024;
+const MAX_CACHED_NOTICES: usize = 128;
+/// Windows 11 WNF state name for Quiet Hours / Do Not Disturb active profile.
+const WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED: u64 = 0x0d83_063e_a3bf_1c75;
 
 enum Signal {
     Refresh,
     Stop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Ok,
+    AccessDenied,
+    WorkerFailed,
+}
+
 pub enum Update {
     Seed(Vec<u32>),
     Added(Notice),
     Removed(u32),
+    Health(Health),
+    Dnd(bool),
 }
 
 pub struct NotificationSource {
@@ -50,8 +67,9 @@ impl NotificationSource {
         std::thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
-                if let Err(error) = run(window, inbox, worker_signals, publish) {
+                if let Err(error) = run(window, inbox, worker_signals, &publish) {
                     eprintln!("notification source stopped: {error}");
+                    publish_update(window, &publish, Update::Health(Health::WorkerFailed));
                 }
             })?;
         Ok(Self { signals, updates })
@@ -90,7 +108,7 @@ fn run(
     window: isize,
     inbox: Receiver<Signal>,
     signals: Sender<Signal>,
-    publish: Sender<Update>,
+    publish: &Sender<Update>,
 ) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let listener = UserNotificationListener::Current()?;
@@ -102,14 +120,29 @@ fn run(
         .ok();
     let mut known = HashMap::<u32, Notice>::new();
     let mut seeded = false;
+    let mut last_health: Option<Health> = None;
+    let mut last_dnd: Option<bool> = None;
     loop {
-        if listener.GetAccessStatus()? == UserNotificationListenerAccessStatus::Allowed {
+        let dnd = is_windows_dnd();
+        if last_dnd != Some(dnd) {
+            last_dnd = Some(dnd);
+            publish_update(window, publish, Update::Dnd(dnd));
+        }
+        let status = listener.GetAccessStatus()?;
+        if status == UserNotificationListenerAccessStatus::Allowed {
+            if last_health != Some(Health::Ok) {
+                last_health = Some(Health::Ok);
+                publish_update(window, publish, Update::Health(Health::Ok));
+            }
             if let Ok(list) = listener
                 .GetNotificationsAsync(NotificationKinds::Toast)?
                 .join()
             {
                 let mut current = HashMap::new();
                 for item in list {
+                    if current.len() >= MAX_CACHED_NOTICES {
+                        break;
+                    }
                     if let Ok(id) = item.Id()
                         && let Some(notice) = known.get(&id).cloned().or_else(|| read_notice(&item))
                     {
@@ -119,25 +152,31 @@ fn run(
                 if !seeded {
                     publish_update(
                         window,
-                        &publish,
+                        publish,
                         Update::Seed(current.keys().copied().collect()),
                     );
                     seeded = true;
                 } else {
                     for (id, notice) in &current {
                         if !known.contains_key(id) {
-                            publish_update(window, &publish, Update::Added(notice.clone()));
+                            publish_update(window, publish, Update::Added(notice.clone()));
                         }
                     }
                     for id in known.keys() {
                         if !current.contains_key(id) {
-                            publish_update(window, &publish, Update::Removed(*id));
+                            publish_update(window, publish, Update::Removed(*id));
                         }
                     }
                 }
                 known = current;
             }
         } else {
+            if status == UserNotificationListenerAccessStatus::Denied
+                && last_health != Some(Health::AccessDenied)
+            {
+                last_health = Some(Health::AccessDenied);
+                publish_update(window, publish, Update::Health(Health::AccessDenied));
+            }
             known.clear();
             seeded = false;
         }
@@ -150,6 +189,50 @@ fn run(
         let _ = listener.RemoveNotificationChanged(token);
     }
     Ok(())
+}
+
+/// Hybrid Windows Do Not Disturb check:
+/// 1. Read-only WNF query for Windows 11 manual DND / Focus Assist profile.
+/// 2. Official `SHQueryUserNotificationState` for presentation/quiet states.
+///
+/// Fails open (`false`) if either API is unavailable.
+fn is_windows_dnd() -> bool {
+    if query_wnf_dnd().unwrap_or(false) {
+        return true;
+    }
+    unsafe {
+        SHQueryUserNotificationState()
+            .map(|state| state != QUNS_ACCEPTS_NOTIFICATIONS)
+            .unwrap_or(false)
+    }
+}
+
+fn query_wnf_dnd() -> Option<bool> {
+    type NtQueryWnfStateDataFn = unsafe extern "system" fn(
+        *const u64,
+        *const std::ffi::c_void,
+        *const std::ffi::c_void,
+        *mut u32,
+        *mut std::ffi::c_void,
+        *mut u32,
+    ) -> NTSTATUS;
+    unsafe {
+        let ntdll = GetModuleHandleA(s!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(ntdll, s!("NtQueryWnfStateData"))?;
+        let query: NtQueryWnfStateDataFn = std::mem::transmute(proc);
+        let mut stamp: u32 = 0;
+        let mut profile: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = query(
+            &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut stamp,
+            (&raw mut profile).cast(),
+            &mut size,
+        );
+        (status.0 >= 0 && size >= std::mem::size_of::<u32>() as u32).then_some(profile > 0)
+    }
 }
 
 fn publish_update(window: isize, sender: &Sender<Update>, update: Update) {

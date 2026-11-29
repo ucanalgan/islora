@@ -80,7 +80,8 @@ use crate::sources::imaging::{Imaging, MSG_IMAGING, Made};
 use crate::sources::keys::KeyEvent;
 use crate::sources::media::{MSG_MEDIA, MediaSource};
 use crate::sources::notifications::{
-    MSG_NOTIFICATIONS, NotificationSource, Update as NotificationUpdate,
+    Health as NotificationHealth, MSG_NOTIFICATIONS, NotificationSource,
+    Update as NotificationUpdate,
 };
 use crate::sources::power::{self, PowerEvent, PowerWatch};
 use crate::sources::privacy::{CameraWatch, MSG_CAMERA};
@@ -257,6 +258,7 @@ struct App {
     notification_queue: NotificationQueue,
     notification_source: Option<NotificationSource>,
     active_notification: Option<Notice>,
+    notification_note: Option<&'static str>,
     shown_notification: bool,
     /// Until when news about the network is left unsaid.
     network_quiet_until: Millis,
@@ -501,6 +503,7 @@ pub fn run() -> Result<()> {
                     .ok()
             }),
         active_notification: None,
+        notification_note: None,
         shown_notification: false,
         network_quiet_until: 0,
         clipboard_quiet_until: 0,
@@ -1625,6 +1628,7 @@ impl App {
         let now = self.now();
         let suppressed = self.island.is_suppressed();
         let updates: Vec<_> = source.updates().collect();
+        let mut health_changed = false;
         for update in updates {
             match update {
                 NotificationUpdate::Seed(ids) => self.notification_queue.seed(ids),
@@ -1644,9 +1648,36 @@ impl App {
                         );
                     }
                 }
+                NotificationUpdate::Health(health) => {
+                    let note = match health {
+                        NotificationHealth::Ok => None,
+                        NotificationHealth::AccessDenied => Some(
+                            "Windows bildirim erişimi reddedildi — Windows Ayarları'ndan izin verin",
+                        ),
+                        NotificationHealth::WorkerFailed => {
+                            Some("Bildirim dinleyicisi durdu — kapatıp yeniden açmayı deneyin")
+                        }
+                    };
+                    if self.notification_note != note {
+                        self.notification_note = note;
+                        health_changed = true;
+                    }
+                }
+                NotificationUpdate::Dnd(dnd) => {
+                    self.notification_queue.set_dnd(dnd);
+                    if dnd {
+                        clear_external_notification(
+                            &mut self.island,
+                            &mut self.active_notification,
+                        );
+                    }
+                }
             }
         }
         self.refresh();
+        if health_changed {
+            self.sync_settings_window();
+        }
     }
 
     fn mute_shown_app(&mut self) {
@@ -1805,6 +1836,7 @@ impl App {
                 });
             if !wanted_notifications {
                 self.notification_queue.clear();
+                self.notification_note = None;
                 clear_external_notification(&mut self.island, &mut self.active_notification);
             }
         }
@@ -1899,6 +1931,7 @@ impl App {
             autostart: autostart::is_on(),
             demo_running: self.demo_step.is_some(),
             calendar_note: None,
+            notification_note: self.notification_note,
             config_status: config_store::snapshot()
                 .and_then(|s| {
                     config_notice::status(
@@ -2195,6 +2228,7 @@ impl App {
                         true
                     }) {
                         self.notification_queue.clear();
+                        self.notification_note = None;
                         clear_external_notification(
                             &mut self.island,
                             &mut self.active_notification,
