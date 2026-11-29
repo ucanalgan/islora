@@ -95,6 +95,7 @@ pub struct QuickControlsView {
     pub brightness: Option<u8>,
     pub wifi: crate::quick_controls::RadioState,
     pub bluetooth: crate::quick_controls::RadioState,
+    pub privacy: bool,
 }
 
 /// A Windows focus session on the island's clock.
@@ -199,6 +200,7 @@ pub struct Island {
     quick_brightness: Option<u8>,
     quick_wifi: crate::quick_controls::RadioState,
     quick_bluetooth: crate::quick_controls::RadioState,
+    quick_privacy: bool,
     chime: bool,
     start_mode: StartMode,
     modes_offered: bool,
@@ -317,6 +319,10 @@ impl Island {
     ) {
         self.quick_wifi = wifi;
         self.quick_bluetooth = bluetooth;
+    }
+
+    pub fn set_quick_privacy(&mut self, privacy: bool) {
+        self.quick_privacy = privacy;
     }
 
     /// The existing calendar schedule, shared with the home view.
@@ -1156,6 +1162,7 @@ impl Island {
                         brightness: self.quick_brightness,
                         wifi: self.quick_wifi,
                         bluetooth: self.quick_bluetooth,
+                        privacy: self.quick_privacy,
                     })
                 })
             }

@@ -67,21 +67,41 @@ impl Notice {
         priority: NotificationPriority,
         count: usize,
     ) -> Activity {
+        self.activity_with_privacy(now, priority, count, false)
+    }
+
+    pub fn activity_with_privacy(
+        &self,
+        now: Millis,
+        priority: NotificationPriority,
+        count: usize,
+        redacted: bool,
+    ) -> Activity {
         let count = count.max(1);
         let grouped = count > 1;
-        let title = match (grouped, self.title.is_empty()) {
-            (false, true) => self.app.clone(),
-            (false, false) => format!("{} · {}", self.app, self.title),
-            (true, true) => format!("{} ({count})", self.app),
-            (true, false) => format!("{} ({count}) · {}", self.app, self.title),
+        let (title, detail, preview, text_len) = if redacted {
+            let title = if grouped {
+                format!("{} ({count})", self.app)
+            } else {
+                self.app.clone()
+            };
+            (title, "Yeni bildirim".to_owned(), None, 0)
+        } else {
+            let title = match (grouped, self.title.is_empty()) {
+                (false, true) => self.app.clone(),
+                (false, false) => format!("{} · {}", self.app, self.title),
+                (true, true) => format!("{} ({count})", self.app),
+                (true, false) => format!("{} ({count}) · {}", self.app, self.title),
+            };
+            let text_len = self.title.chars().count() + self.body.chars().count();
+            (title, self.body.clone(), self.logo.clone(), text_len)
         };
-        let text_len = self.title.chars().count() + self.body.chars().count();
         let duration = show_duration(priority, grouped, text_len);
         Activity {
             title,
-            detail: self.body.clone(),
+            detail,
             icon: Some(Icon::Message),
-            preview: self.logo.clone(),
+            preview,
             expires_at: Some(now.saturating_add(duration)),
             ..Activity::new(Kind::ExternalNotification)
         }
@@ -93,11 +113,13 @@ pub struct QueuedNotice {
     pub notice: Notice,
     pub priority: NotificationPriority,
     pub count: usize,
+    pub redacted: bool,
 }
 
 impl QueuedNotice {
     pub fn activity(&self, now: Millis) -> Activity {
-        self.notice.activity_with(now, self.priority, self.count)
+        self.notice
+            .activity_with_privacy(now, self.priority, self.count, self.redacted)
     }
 }
 
@@ -116,8 +138,11 @@ pub struct NotificationQueue {
     known_order: VecDeque<u32>,
     muted: HashSet<String>,
     high_priority: HashSet<String>,
+    private_apps: HashSet<String>,
     focus: bool,
     dnd: bool,
+    manual_privacy: bool,
+    session_locked: bool,
     last_tick: Option<Millis>,
     was_suppressed: bool,
 }
@@ -156,6 +181,32 @@ impl NotificationQueue {
         if active {
             self.pending.clear();
         }
+    }
+
+    pub fn set_private_apps(&mut self, apps: impl IntoIterator<Item = String>) {
+        self.private_apps = apps
+            .into_iter()
+            .map(|app| normalize_app(&app))
+            .filter(|app| !app.is_empty())
+            .collect();
+    }
+
+    pub fn set_privacy_mode(&mut self, active: bool) {
+        self.manual_privacy = active;
+    }
+
+    pub fn privacy_mode(&self) -> bool {
+        self.manual_privacy
+    }
+
+    pub fn set_session_locked(&mut self, locked: bool) {
+        self.session_locked = locked;
+    }
+
+    pub fn is_private(&self, app_id: &str) -> bool {
+        self.manual_privacy
+            || self.session_locked
+            || self.private_apps.contains(&normalize_app(app_id))
     }
 
     fn remember_id(&mut self, id: u32) -> bool {
@@ -265,10 +316,12 @@ impl NotificationQueue {
         let mut entry = self.pending.remove(index)?;
         let count = entry.notices.len().max(1);
         let notice = entry.notices.pop()?;
+        let redacted = self.is_private(&entry.app_id);
         Some(QueuedNotice {
             count,
             notice,
             priority: entry.priority,
+            redacted,
         })
     }
 }
@@ -505,5 +558,36 @@ mod tests {
         assert!(queue.pop_at(0, false).is_none());
         queue.add_at(notice(0, "chat"), 0, false);
         assert_eq!(queue.pop_at(0, false).unwrap().notice.id, 0);
+    }
+
+    #[test]
+    fn privacy_mode_lock_and_per_app_privacy_redact_content() {
+        let mut queue = NotificationQueue::default();
+        let mut secret = notice(1, "BankApp");
+        secret.title = "OTP 123456".into();
+        secret.body = "Do not share".into();
+        secret.logo = Some(Arc::from([1u8, 2, 3]));
+
+        queue.set_private_apps(["bankapp".into()]);
+        queue.add_at(secret.clone(), 0, false);
+        let popped = queue.pop_at(0, false).unwrap();
+        assert!(popped.redacted);
+        let activity = popped.activity(0);
+        assert_eq!(activity.title, "BankApp");
+        assert_eq!(activity.detail, "Yeni bildirim");
+        assert!(activity.preview.is_none());
+
+        queue.set_privacy_mode(true);
+        queue.add_at(notice(2, "chat"), 100, false);
+        assert!(queue.pop_at(100, false).unwrap().redacted);
+
+        queue.set_privacy_mode(false);
+        queue.set_session_locked(true);
+        queue.add_at(notice(3, "chat"), 200, false);
+        assert!(queue.pop_at(200, false).unwrap().redacted);
+
+        queue.set_session_locked(false);
+        queue.add_at(notice(4, "chat"), 300, false);
+        assert!(!queue.pop_at(300, false).unwrap().redacted);
     }
 }

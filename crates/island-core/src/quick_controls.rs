@@ -53,6 +53,13 @@ impl Control {
     }
 }
 
+pub const PRIVACY_BOUNDS: Rect = Rect {
+    x: 308.0,
+    y: 14.0,
+    width: 34.0,
+    height: 34.0,
+};
+
 pub const SETTINGS_BOUNDS: Rect = Rect {
     x: 350.0,
     y: 14.0,
@@ -63,6 +70,7 @@ pub const SETTINGS_BOUNDS: Rect = Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Control(Control),
+    Privacy,
     Settings,
     Back,
     Slider,
@@ -73,17 +81,21 @@ pub enum Target {
 }
 
 impl Target {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Control(Control::Wifi),
         Self::Control(Control::Bluetooth),
         Self::Control(Control::Volume),
         Self::Control(Control::Brightness),
         Self::Control(Control::Timer),
         Self::Control(Control::Calendar),
+        Self::Privacy,
         Self::Settings,
     ];
 
     pub fn at(x: f32, y: f32) -> Option<Self> {
+        if PRIVACY_BOUNDS.contains(x, y) {
+            return Some(Self::Privacy);
+        }
         if SETTINGS_BOUNDS.contains(x, y) {
             return Some(Self::Settings);
         }

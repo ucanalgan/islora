@@ -560,6 +560,8 @@ pub fn run() -> Result<()> {
     app.notification_queue.set_muted(app.muted_apps.clone());
     app.notification_queue
         .set_high_priority(stored_high_priority_apps());
+    app.notification_queue
+        .set_private_apps(stored_private_apps());
     if let Some(notice) = startup_notice {
         let now = app.now();
         app.island
@@ -1175,6 +1177,16 @@ impl App {
         if let Some(controls) = self.island.quick_controls_mut() {
             controls.touch(now);
         }
+        if quick_controls::PRIVACY_BOUNDS.contains(x, y) {
+            let privacy = !self.notification_queue.privacy_mode();
+            self.notification_queue.set_privacy_mode(privacy);
+            self.island.set_quick_privacy(privacy);
+            if privacy && self.active_notification.is_some() {
+                clear_external_notification(&mut self.island, &mut self.active_notification);
+            }
+            self.refresh();
+            return;
+        }
         if quick_controls::SETTINGS_BOUNDS.contains(x, y) {
             self.island.close_views();
             self.refresh();
@@ -1368,6 +1380,10 @@ impl App {
                     bounds.y + bounds.height / 2.0,
                 ))
             }
+            Some(QuickTarget::Privacy) => Some((
+                quick_controls::PRIVACY_BOUNDS.x + 10.0,
+                quick_controls::PRIVACY_BOUNDS.y + 10.0,
+            )),
             Some(QuickTarget::Settings) => Some((
                 quick_controls::SETTINGS_BOUNDS.x + 10.0,
                 quick_controls::SETTINGS_BOUNDS.y + 10.0,
@@ -1824,6 +1840,8 @@ impl App {
         self.notification_queue.set_muted(self.muted_apps.clone());
         self.notification_queue
             .set_high_priority(stored_high_priority_apps());
+        self.notification_queue
+            .set_private_apps(stored_private_apps());
         let wanted_notifications = stored_windows_notifications() && !self.quiet;
         if wanted_notifications != self.windows_notifications {
             self.windows_notifications = wanted_notifications;
@@ -3469,6 +3487,12 @@ impl App {
 
     fn set_suppressed(&mut self, reason: Suppression, active: bool) {
         let now = self.now();
+        if reason == Suppression::SessionLocked {
+            self.notification_queue.set_session_locked(active);
+            if active && self.active_notification.is_some() {
+                clear_external_notification(&mut self.island, &mut self.active_notification);
+            }
+        }
         self.island.set_suppressed(reason, active, now);
         if active {
             self.clear_pointer_hover();
@@ -3871,6 +3895,10 @@ fn stored_muted_apps() -> Vec<String> {
 
 fn stored_high_priority_apps() -> Vec<String> {
     stored_app_list("high_priority_apps")
+}
+
+fn stored_private_apps() -> Vec<String> {
+    stored_app_list("private_apps")
 }
 
 fn stored_app_list(key: &str) -> Vec<String> {
