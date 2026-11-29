@@ -205,6 +205,8 @@ pub struct Island {
     presets: [u64; TIMER_PRESETS.len()],
     /// Whether a new track is announced, which the user can turn off.
     announces_tracks: bool,
+    /// Whether the compact clock pill stays visible when nothing else is active.
+    visible_idle: bool,
     /// Files being dragged over the island right now.
     dragging: Option<DropView>,
     panel: Option<Panel>,
@@ -244,6 +246,7 @@ impl Island {
             modes_offered: true,
             presets: TIMER_PRESETS,
             announces_tracks: true,
+            visible_idle: false,
             ..Self::default()
         }
     }
@@ -569,6 +572,17 @@ impl Island {
                 .transfer
                 .as_ref()
                 .is_some_and(|transfer| !matches!(transfer.stage, Stage::Done { .. }))
+    }
+
+    pub fn set_visible_idle(&mut self, visible: bool) {
+        self.visible_idle = visible;
+        if visible {
+            self.peek_until = None;
+        }
+    }
+
+    pub fn visible_idle(&self) -> bool {
+        self.visible_idle
     }
 
     pub fn set_presets(&mut self, presets: [u64; TIMER_PRESETS.len()]) {
@@ -1002,7 +1016,7 @@ impl Island {
             if (self.expanded || self.home || self.panel.is_some()) && !self.held_open() {
                 self.collapse_at = Some(now + COLLAPSE_DELAY_MS);
             }
-            if self.awake(now).is_none() {
+            if self.awake(now).is_none() && !self.visible_idle {
                 self.peek_until = Some(now + PEEK_MS);
             }
         }
@@ -1046,12 +1060,12 @@ impl Island {
                     self.focused = None;
                 }
             }
-            // The clock is up, whether from a peek or from the pointer resting
-            // where it appeared, which ends the peek but keeps it in view.
-            None if self.peek_until.is_some() || self.hovered => {
+            // The clock is up, whether from a peek, from the pointer resting
+            // where it appeared, or from Visible Idle.
+            None if self.peek_until.is_some() || self.hovered || self.visible_idle => {
                 self.home = true;
                 self.collapse_at = Some(now + KEYBOARD_EXPAND_MS);
-                self.peek_until = Some(now + KEYBOARD_EXPAND_MS);
+                self.peek_until = (!self.visible_idle).then_some(now + KEYBOARD_EXPAND_MS);
             }
             None => self.peek(now),
         }
@@ -1120,7 +1134,9 @@ impl Island {
             _ if self.home => Presentation::Expanded,
             Some(_) if self.expanded => Presentation::Expanded,
             Some(_) => Presentation::Compact,
-            None if self.peek_until.is_some() || self.hovered => Presentation::Compact,
+            None if self.peek_until.is_some() || self.hovered || self.visible_idle => {
+                Presentation::Compact
+            }
             None => Presentation::Hidden,
         };
 
@@ -3889,5 +3905,39 @@ mod tests {
         assert_eq!(shown(&done), Some(Kind::Media));
         assert_eq!(bubble(&done), Some(Bubble::Symbol(Icon::Check)));
         assert_eq!(second(&island.frame(1_000 + DONE_MS)), None);
+    }
+
+    #[test]
+    fn visible_idle_shows_compact_clock_and_respects_suppression() {
+        let mut island = Island::new();
+        assert_eq!(island.frame(0).presentation, Presentation::Hidden);
+
+        island.set_visible_idle(true);
+        let idle = island.frame(100);
+        assert_eq!(idle.presentation, Presentation::Compact);
+        assert!(idle.activity.is_none());
+        assert_eq!(idle.wake_at, None);
+
+        island.set_suppressed(Suppression::Fullscreen, true, 200);
+        assert_eq!(island.frame(200).presentation, Presentation::Hidden);
+
+        island.set_suppressed(Suppression::Fullscreen, false, 300);
+        assert_eq!(island.frame(300).presentation, Presentation::Compact);
+
+        island.set_visible_idle(false);
+        assert_eq!(island.frame(400).presentation, Presentation::Hidden);
+    }
+
+    #[test]
+    fn visible_idle_summon_opens_home_directly() {
+        let mut island = Island::new();
+        island.set_visible_idle(true);
+        island.summon(1_000);
+        let frame = island.frame(1_000);
+        assert_eq!(frame.presentation, Presentation::Expanded);
+        assert!(frame.home.is_some());
+        let after = island.frame(1_000 + KEYBOARD_EXPAND_MS);
+        assert_eq!(after.presentation, Presentation::Compact);
+        assert!(after.home.is_none());
     }
 }

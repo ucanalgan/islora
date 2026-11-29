@@ -114,6 +114,7 @@ pub enum Action {
     MonitorStep { next: bool },
     SoundWave,
     ReducedMotion,
+    VisibleIdle,
     QuickTimeout { next: bool },
     WaveStyle(WaveStyle),
     Notice(usize),
@@ -176,6 +177,7 @@ pub struct SettingsState {
     pub monitor_label: String,
     pub sound_wave: bool,
     pub reduced_motion: bool,
+    pub visible_idle: bool,
     pub quick_timeout: u64,
     pub battery_saver: bool,
     pub wave_style: WaveStyle,
@@ -709,10 +711,11 @@ fn general(view: &mut View, state: &SettingsState) {
         };
         view.control(action, Look::Button, bounds, label);
     }
+    let half = (WIDTH - GAP) / 2.0;
     let motion = Rect {
         x: LEFT,
         y: 348.0,
-        width: WIDTH,
+        width: half,
         height: ROW_HEIGHT,
     };
     view.control(
@@ -722,6 +725,20 @@ fn general(view: &mut View, state: &SettingsState) {
         },
         motion,
         "Hareketi azalt",
+    );
+    let idle = Rect {
+        x: LEFT + half + GAP,
+        y: 348.0,
+        width: half,
+        height: ROW_HEIGHT,
+    };
+    view.control(
+        Action::VisibleIdle,
+        Look::Switch {
+            on: state.visible_idle,
+        },
+        idle,
+        "Boşta görünür",
     );
     view.caption("Hızlı Kontroller otomatik kapansın", 405.0);
     let y = 432.0;
@@ -835,6 +852,7 @@ mod tests {
             monitor_label: "Ekran 1 · Birincil".into(),
             sound_wave: true,
             reduced_motion: false,
+            visible_idle: false,
             quick_timeout: 8,
             battery_saver: false,
             wave_style: WaveStyle::Normal,

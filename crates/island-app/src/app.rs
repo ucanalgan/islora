@@ -220,6 +220,7 @@ struct App {
     preferences: island_core::presentation::PresentationPreferences,
     sound_wave: bool,
     reduced_motion: bool,
+    visible_idle: bool,
     quick_timeout: u64,
     wave_still: bool,
     wave_style: WaveStyle,
@@ -355,6 +356,7 @@ pub fn run() -> Result<()> {
     )?;
     let sound_wave = stored_sound_wave();
     let reduced_motion = stored_reduced_motion();
+    let visible_idle = stored_visible_idle();
     let quick_timeout = stored_quick_timeout();
     render::set_reduced_motion(reduced_motion);
     let wave_still = argument_after("--wave").as_deref() == Some("still");
@@ -442,6 +444,7 @@ pub fn run() -> Result<()> {
         preferences,
         sound_wave,
         reduced_motion,
+        visible_idle,
         quick_timeout,
         wave_still,
         wave_style,
@@ -524,6 +527,7 @@ pub fn run() -> Result<()> {
         indicator_demo_step: None,
     };
     app.apply_material();
+    app.island.set_visible_idle(app.visible_idle);
     app.notification_queue.set_muted(app.muted_apps.clone());
     app.notification_queue
         .set_high_priority(stored_high_priority_apps());
@@ -1781,6 +1785,8 @@ impl App {
         self.calendar.set_address(calendar_address());
         self.sound_wave = stored_sound_wave();
         self.reduced_motion = stored_reduced_motion();
+        self.visible_idle = stored_visible_idle();
+        self.island.set_visible_idle(self.visible_idle);
         self.quick_timeout = stored_quick_timeout();
         render::set_reduced_motion(self.reduced_motion);
         self.wave_style = stored_wave_style();
@@ -1841,6 +1847,7 @@ impl App {
             monitor_label: self.monitor_label(),
             sound_wave: self.sound_wave,
             reduced_motion: self.reduced_motion,
+            visible_idle: self.visible_idle,
             quick_timeout: self.quick_timeout,
             battery_saver: self.battery_saver,
             wave_style: self.wave_style,
@@ -2005,6 +2012,21 @@ impl App {
                         "Hareket ayarı uygulanamadı ve önceki görünüm geri yüklenemedi. Ayarı kontrol edin."
                     });
                 }
+            }
+            Action::VisibleIdle => {
+                let previous = self.visible_idle;
+                self.visible_idle = !self.visible_idle;
+                self.island.set_visible_idle(self.visible_idle);
+                settings::persist_or_rollback(
+                    "visible_idle",
+                    if self.visible_idle { "on" } else { "off" },
+                    || {
+                        self.visible_idle = previous;
+                        self.island.set_visible_idle(previous);
+                        true
+                    },
+                );
+                self.refresh();
             }
             Action::QuickTimeout { next } => {
                 let choices = config::QUICK_TIMEOUTS;
@@ -3750,6 +3772,14 @@ fn stored_reduced_motion() -> bool {
         island_core::settings::Settings::read(&text)
             .appearance
             .reduced_motion()
+    })
+}
+
+fn stored_visible_idle() -> bool {
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .appearance
+            .visible_idle()
     })
 }
 

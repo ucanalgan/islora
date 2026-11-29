@@ -10,6 +10,7 @@ pub struct Appearance {
     pub island_style: Option<IslandStyle>,
     pub material: Option<Material>,
     pub reduced_motion: Option<bool>,
+    pub visible_idle: Option<bool>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemIndicators {
@@ -88,6 +89,7 @@ impl Settings {
                 island_style: config::read_island_style(text),
                 material: config::read_material(text),
                 reduced_motion: boolean(text, "reduced_motion"),
+                visible_idle: boolean(text, "visible_idle"),
             },
             indicators: SystemIndicators {
                 indicator_style: IndicatorStyle::ALL
@@ -158,6 +160,9 @@ impl Appearance {
     }
     pub fn reduced_motion(&self) -> bool {
         self.reduced_motion.unwrap_or(false)
+    }
+    pub fn visible_idle(&self) -> bool {
+        self.visible_idle.unwrap_or(false)
     }
 }
 impl MusicPlayer {
@@ -313,7 +318,7 @@ impl Feature {
     ];
     pub fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Appearance => &["island_style", "material", "reduced_motion"],
+            Self::Appearance => &["island_style", "material", "reduced_motion", "visible_idle"],
             Self::SystemIndicators => &["indicator_style"],
             Self::MusicPlayer => &["media_layout", "sound_wave", "wave_style"],
             Self::Activities => &[
