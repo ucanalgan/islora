@@ -179,6 +179,7 @@ pub struct QuickControls {
     inactivity: Option<Millis>,
     deadline: Option<Millis>,
     interacting: bool,
+    hovered: bool,
 }
 
 impl QuickControls {
@@ -190,6 +191,7 @@ impl QuickControls {
             inactivity,
             deadline: inactivity.map(|delay| now.saturating_add(delay)),
             interacting: false,
+            hovered: false,
         }
     }
 
@@ -202,7 +204,7 @@ impl QuickControls {
     }
 
     pub fn touch(&mut self, now: Millis) {
-        self.deadline = if self.interacting {
+        self.deadline = if self.interacting || self.hovered {
             None
         } else {
             self.inactivity.map(|delay| now.saturating_add(delay))
@@ -212,6 +214,13 @@ impl QuickControls {
     pub fn set_interacting(&mut self, interacting: bool, now: Millis) {
         self.interacting = interacting;
         self.touch(now);
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool, now: Millis) {
+        if self.hovered != hovered {
+            self.hovered = hovered;
+            self.touch(now);
+        }
     }
 
     pub fn set_page(&mut self, page: Page, now: Millis) {
@@ -324,6 +333,19 @@ mod tests {
         state.move_focus(true, 5_500);
         assert_eq!(state.focused, Some(Target::Control(Control::Wifi)));
         assert_eq!(state.deadline(), Some(6_500));
+    }
+
+    #[test]
+    fn hover_and_interaction_hold_independently() {
+        let mut state = QuickControls::new(0, Some(1_000));
+        state.set_hovered(true, 100);
+        state.set_interacting(true, 200);
+        state.set_hovered(false, 300);
+        assert_eq!(state.deadline(), None);
+        state.set_interacting(false, 500);
+        assert_eq!(state.deadline(), Some(1_500));
+        state.set_hovered(false, 900);
+        assert_eq!(state.deadline(), Some(1_500));
     }
 
     #[test]

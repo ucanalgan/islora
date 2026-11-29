@@ -264,7 +264,11 @@ impl Island {
     /// Opens Quick Controls in the same island state machine as the other views.
     pub fn open_quick_controls(&mut self, now: Millis, inactivity: Option<Millis>) {
         self.close_expanded();
+        let hovered = self.hovered && !self.is_suppressed();
         self.quick_controls = Some(QuickControls::new(now, inactivity));
+        if let Some(controls) = &mut self.quick_controls {
+            controls.set_hovered(hovered, now);
+        }
     }
 
     /// Return to the existing controllable countdown instead of offering a new
@@ -988,7 +992,7 @@ impl Island {
         self.hovered = hovered;
         self.sync_holds(now);
         if let Some(controls) = &mut self.quick_controls {
-            controls.touch(now);
+            controls.set_hovered(hovered, now);
         }
         if hovered {
             self.collapse_at = None;
@@ -1011,6 +1015,9 @@ impl Island {
         }
         self.advance_holds(now);
         self.hovered = false;
+        if let Some(controls) = &mut self.quick_controls {
+            controls.set_hovered(false, now);
+        }
         self.set_hover_target(None, now);
         self.sync_holds(now);
         if (self.expanded || self.home || self.panel.is_some()) && !self.held_open() {
@@ -1527,6 +1534,42 @@ impl Island {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_controls_hover_restarts_timeout_after_each_leave() {
+        let mut island = Island::new();
+        island.open_quick_controls(0, Some(1_000));
+        island.set_hovered(true, 100);
+        island.frame(5_000);
+        assert!(island.quick_controls().is_some());
+        island.set_hovered(false, 5_000);
+        island.frame(5_999);
+        assert!(island.quick_controls().is_some());
+        island.set_hovered(true, 5_999);
+        island.frame(8_000);
+        assert!(island.quick_controls().is_some());
+        island.set_hovered(false, 8_000);
+        island.frame(8_999);
+        assert!(island.quick_controls().is_some());
+        island.frame(9_000);
+        assert!(island.quick_controls().is_none());
+    }
+
+    #[test]
+    fn quick_controls_opened_hovered_and_cleared_on_hide() {
+        let mut island = Island::new();
+        island.set_hovered(true, 0);
+        island.open_quick_controls(10, Some(1_000));
+        island.frame(2_000);
+        assert!(island.quick_controls().is_some());
+        island.set_suppressed(Suppression::Fullscreen, true, 2_000);
+        island.clear_hover(2_000);
+        island.set_suppressed(Suppression::Fullscreen, false, 2_500);
+        island.frame(2_999);
+        assert!(island.quick_controls().is_some());
+        island.frame(3_000);
+        assert!(island.quick_controls().is_none());
+    }
 
     #[test]
     fn quick_controls_use_the_island_deadline_and_close_without_removing_media() {
