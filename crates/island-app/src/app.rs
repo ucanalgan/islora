@@ -245,7 +245,7 @@ struct App {
     muted_apps: Vec<String>,
     notification_queue: NotificationQueue,
     notification_source: Option<NotificationSource>,
-    active_notification: Option<(Notice, Millis)>,
+    active_notification: Option<Notice>,
     shown_notification: bool,
     /// Until when news about the network is left unsaid.
     network_quiet_until: Millis,
@@ -547,7 +547,7 @@ pub fn run() -> Result<()> {
         };
         let mut activity = notice.activity(now);
         activity.expires_at = Some(now + 30_000);
-        app.active_notification = Some((notice, now + 30_000));
+        app.active_notification = Some(notice);
         app.island.upsert_at(activity, now);
         app.refresh();
     }
@@ -638,6 +638,35 @@ fn report_after_reload(
     }
 }
 
+/// Keeps the active external notification aligned with the island scheduler.
+/// While the island is suppressed, incoming notifications wait in the queue.
+/// Returns true when a new notification was upserted into the island.
+fn sync_external_notification(
+    island: &mut Island,
+    queue: &mut NotificationQueue,
+    active: &mut Option<Notice>,
+    now: Millis,
+) -> bool {
+    if active.is_some() && !island.contains(Kind::ExternalNotification) {
+        *active = None;
+    }
+    if active.is_some() || island.is_suppressed() || island.contains(Kind::ExternalNotification) {
+        return false;
+    }
+    let Some(notice) = queue.pop() else {
+        return false;
+    };
+    let activity = notice.activity(now);
+    *active = Some(notice);
+    island.upsert_at(activity, now);
+    true
+}
+
+fn clear_external_notification(island: &mut Island, active: &mut Option<Notice>) {
+    *active = None;
+    island.remove(Kind::ExternalNotification);
+}
+
 impl App {
     fn now(&self) -> Millis {
         self.started.elapsed().as_millis() as Millis
@@ -648,9 +677,12 @@ impl App {
     fn refresh(&mut self) {
         let now = self.now();
         let mut frame = self.island.frame(now);
-        if self.active_notification.is_some() && !self.island.contains(Kind::ExternalNotification) {
-            self.active_notification = None;
-            self.show_next_notification(now);
+        if sync_external_notification(
+            &mut self.island,
+            &mut self.notification_queue,
+            &mut self.active_notification,
+            now,
+        ) {
             let chime = frame.chime;
             frame = self.island.frame(now);
             frame.chime |= chime;
@@ -903,10 +935,9 @@ impl App {
             return;
         }
         if self.shown_notification {
-            if let Some((notice, _)) = self.active_notification.take() {
+            if let Some(notice) = self.active_notification.clone() {
                 shell::launch_app(notice.app_id, notice.title);
-                self.island.remove(Kind::ExternalNotification);
-                self.show_next_notification(now);
+                clear_external_notification(&mut self.island, &mut self.active_notification);
                 self.refresh();
             }
             return;
@@ -1545,8 +1576,7 @@ impl App {
             let focused = matches!(view, FocusView::Running { .. } | FocusView::Open);
             self.notification_queue.set_focus(focused);
             if focused {
-                self.active_notification = None;
-                self.island.remove(Kind::ExternalNotification);
+                clear_external_notification(&mut self.island, &mut self.active_notification);
             }
         }
         self.island.set_focus(view, now);
@@ -1567,48 +1597,40 @@ impl App {
                     if self
                         .active_notification
                         .as_ref()
-                        .is_some_and(|(notice, _)| notice.id == id)
+                        .is_some_and(|notice| notice.id == id)
                     {
-                        self.active_notification = None;
-                        self.island.remove(Kind::ExternalNotification);
+                        clear_external_notification(
+                            &mut self.island,
+                            &mut self.active_notification,
+                        );
                     }
                 }
             }
         }
-        self.show_next_notification(self.now());
         self.refresh();
-    }
-
-    fn show_next_notification(&mut self, now: Millis) {
-        if self.active_notification.is_some() {
-            return;
-        }
-        if let Some(notice) = self.notification_queue.pop() {
-            let activity = notice.activity(now);
-            let until = activity.expires_at.unwrap_or(now);
-            self.active_notification = Some((notice, until));
-            self.island.upsert_at(activity, now);
-        }
     }
 
     fn mute_shown_app(&mut self) {
         if !self.shown_notification {
             return;
         }
-        let Some((notice, until)) = self.active_notification.take() else {
+        let Some(app_id) = self
+            .active_notification
+            .as_ref()
+            .map(|notice| notice.app_id.clone())
+        else {
             return;
         };
-        if !self.muted_apps.contains(&notice.app_id) {
+        if !self.muted_apps.contains(&app_id) {
             let previous = self.muted_apps.clone();
             let previous_queue = self.notification_queue.clone();
-            self.muted_apps.push(notice.app_id.clone());
+            self.muted_apps.push(app_id);
             self.notification_queue.set_muted(self.muted_apps.clone());
             if !settings::persist_or_rollback("muted_apps", &self.muted_apps.join(","), || {
                 self.muted_apps = previous;
                 self.notification_queue = previous_queue;
                 true
             }) {
-                self.active_notification = Some((notice, until));
                 if config_store::take_reload_request() {
                     self.reload();
                 }
@@ -1620,8 +1642,7 @@ impl App {
                 self.reload();
             }
         }
-        self.island.remove(Kind::ExternalNotification);
-        self.show_next_notification(self.now());
+        clear_external_notification(&mut self.island, &mut self.active_notification);
         self.refresh();
         self.sync_settings_window();
     }
@@ -1743,8 +1764,7 @@ impl App {
                 });
             if !wanted_notifications {
                 self.notification_queue.clear();
-                self.active_notification = None;
-                self.island.remove(Kind::ExternalNotification);
+                clear_external_notification(&mut self.island, &mut self.active_notification);
             }
         }
         self.update_native_osd();
@@ -2058,8 +2078,10 @@ impl App {
                         true
                     }) {
                         self.notification_queue.clear();
-                        self.active_notification = None;
-                        self.island.remove(Kind::ExternalNotification);
+                        clear_external_notification(
+                            &mut self.island,
+                            &mut self.active_notification,
+                        );
                         self.refresh();
                     }
                 }
@@ -4724,5 +4746,139 @@ mod tests {
         assert_eq!(selected_wave_motion(false, true, false), WaveMotion::Hidden);
         // The load measurement can still ask for a stationary visible wave.
         assert_eq!(selected_wave_motion(true, false, true), WaveMotion::Still);
+    }
+
+    fn test_notice(id: u32, app: &str) -> Notice {
+        Notice {
+            id,
+            app_id: app.into(),
+            app: app.into(),
+            title: format!("Title {id}"),
+            body: format!("Body {id}"),
+            logo: None,
+        }
+    }
+
+    #[test]
+    fn external_notification_follows_island_hold_and_advances_after_expiry() {
+        let mut island = Island::new();
+        let mut queue = NotificationQueue::default();
+        let mut active = None;
+        queue.add(test_notice(1, "chat"));
+        queue.add(test_notice(2, "mail"));
+
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            0
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+        island.frame(0);
+        island.set_hovered(true, 1_000);
+
+        island.frame(10_000);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            10_000
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+
+        island.set_hovered(false, 10_000);
+        island.frame(14_999);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            14_999
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+
+        island.frame(15_000);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            15_000
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(2));
+    }
+
+    #[test]
+    fn external_notifications_wait_in_queue_while_suppressed_and_show_after() {
+        let mut island = Island::new();
+        let mut queue = NotificationQueue::default();
+        let mut active = None;
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        queue.add(test_notice(1, "chat"));
+        queue.add(test_notice(2, "mail"));
+
+        island.frame(1_000);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            1_000
+        ));
+        assert!(active.is_none());
+        assert!(!island.contains(Kind::ExternalNotification));
+
+        island.set_suppressed(Suppression::Fullscreen, false, 5_000);
+        island.frame(5_000);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            5_000
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+    }
+
+    #[test]
+    fn clearing_external_notification_advances_when_visible_and_waits_when_suppressed() {
+        let mut island = Island::new();
+        let mut queue = NotificationQueue::default();
+        let mut active = None;
+        queue.add(test_notice(1, "chat"));
+        queue.add(test_notice(2, "mail"));
+        queue.add(test_notice(3, "calendar"));
+
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            0
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+
+        clear_external_notification(&mut island, &mut active);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            100
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(2));
+
+        island.set_suppressed(Suppression::Fullscreen, true, 200);
+        clear_external_notification(&mut island, &mut active);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            200
+        ));
+        assert!(active.is_none());
+
+        island.set_suppressed(Suppression::Fullscreen, false, 300);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            300
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(3));
     }
 }
