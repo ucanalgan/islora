@@ -44,7 +44,7 @@ pub const ADDRESS_FIELD: Rect = Rect {
 };
 
 /// Every notice that can be turned off: its name in the settings file and its label.
-pub const NOTICES: [(&str, &str); 18] = [
+pub const NOTICES: [(&str, &str); 20] = [
     ("volume", "Ses düzeyi"),
     ("brightness", "Parlaklık"),
     ("audio_output", "Ses çıkışı"),
@@ -63,6 +63,8 @@ pub const NOTICES: [(&str, &str); 18] = [
     ("track_change", "Şarkı değişimi"),
     ("battery_saver", "Enerji tasarrufu"),
     ("keyboard_language", "Klavye dili"),
+    ("cpu", "İşlemci"),
+    ("memory", "Bellek"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -596,9 +598,9 @@ fn notices(view: &mut View, state: &SettingsState) {
         let row = index % rows;
         let bounds = Rect {
             x: LEFT + column as f32 * (width + GAP),
-            y: TOP + row as f32 * 48.0,
+            y: TOP + row as f32 * 42.0,
             width,
-            height: 42.0,
+            height: 36.0,
         };
         let on = !state.notices_off.iter().any(|name| name == setting);
         view.control(Action::Notice(index), Look::Switch { on }, bounds, label);

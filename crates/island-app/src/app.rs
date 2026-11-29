@@ -17,6 +17,7 @@ use island_core::drop::{
 use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
+use island_core::indicator::{cpu_percent, memory_percent};
 use island_core::layout::{
     QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
     on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
@@ -30,17 +31,20 @@ use island_core::quick_controls::{
 use island_core::transfer::{NUDGE_MS, Stage, Transfer, WAIT_MS};
 use island_core::{
     Activity, CalendarState, FocusView, Frame, FullscreenWatch, Icon, Indicator, Island,
-    IslandStyle, Kind, Material, MediaButton, MediaSnapshot, Millis, PanelView, Pill, Presentation,
-    ProgressStyle, StartMode, Suppression, SystemTracker, TaskLayout, TimerButton, Upcoming,
+    IslandStyle, Kind, LoadTracker, Material, MediaButton, MediaSnapshot, Millis, PanelView, Pill,
+    Presentation, ProgressStyle, StartMode, Suppression, SystemTracker, TaskLayout, TimerButton,
+    Upcoming,
 };
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::SystemInformation::{
+    GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetSystemTimes};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -104,6 +108,7 @@ const TIMER_FULLSCREEN: usize = 12;
 const TIMER_DRAG_LEAVE: usize = 13;
 const TIMER_SCREEN_CLIP: usize = 14;
 const TIMER_RAISE: usize = 15;
+const TIMER_LOAD: usize = 16;
 
 /// When the pill looks settled. The compositor's own completion event only
 /// fires about 1.2 s after an animation starts, long after it visibly stopped.
@@ -122,6 +127,8 @@ const DEMO_STEPS: u32 = 11;
 const INDICATOR_DEMO_STEP_MS: u32 = 1_500;
 /// Running time only needs repainting while it is on screen, once a second.
 const MEDIA_TICK_MS: u32 = 1_000;
+/// Throttled CPU/RAM check interval, armed only while at least one is enabled.
+const LOAD_SAMPLE_MS: u32 = 5_000;
 const USER_TIMER_MINIMUM_MS: Millis = 10;
 /// A waking laptop reconnects by itself, which needs no announcing.
 const NETWORK_QUIET_AFTER_WAKE_MS: Millis = 20_000;
@@ -263,6 +270,8 @@ struct App {
     /// One preset step in milliseconds. Tests shorten it from minutes to seconds.
     preset_unit: Millis,
     tracker: SystemTracker,
+    load_tracker: LoadTracker,
+    cpu_sample: Option<(u64, u64, u64)>,
     indicators: Receiver<Indicator>,
     audio: Option<AudioWatch>,
     _power: Option<PowerWatch>,
@@ -500,6 +509,8 @@ pub fn run() -> Result<()> {
             60_000
         },
         tracker,
+        load_tracker: LoadTracker::default(),
+        cpu_sample: None,
         indicators,
         audio,
         _power: None,
@@ -538,6 +549,7 @@ pub fn run() -> Result<()> {
     };
     app.apply_material();
     app.island.set_visible_idle(app.visible_idle);
+    app.sync_load_timer();
     app.notification_queue.set_muted(app.muted_apps.clone());
     app.notification_queue
         .set_high_priority(stored_high_priority_apps());
@@ -898,6 +910,7 @@ impl App {
                 self.look_again_for_fullscreen();
                 self.apply_fullscreen();
             }
+            TIMER_LOAD => self.sample_system_load(),
             _ => {}
         }
     }
@@ -1792,6 +1805,7 @@ impl App {
             }
         }
         self.update_native_osd();
+        self.sync_load_timer();
         self.calendar.set_address(calendar_address());
         self.sound_wave = stored_sound_wave();
         self.reduced_motion = stored_reduced_motion();
@@ -2380,16 +2394,55 @@ impl App {
         let previous = self.notices_off.clone();
         self.notices_off = toggled_notice(&self.notices_off, name);
         self.update_native_osd();
+        self.sync_load_timer();
         self.island
             .set_track_notices(!self.is_turned_off("track_change"));
         settings::persist_or_rollback("notices_off", &self.notices_off.join(", "), || {
             self.notices_off = previous;
             self.update_native_osd();
+            self.sync_load_timer();
             self.island
                 .set_track_notices(!self.is_turned_off("track_change"));
             true
         });
         self.on_camera();
+    }
+
+    fn sync_load_timer(&mut self) {
+        let want_cpu = !self.is_turned_off("cpu");
+        let want_mem = !self.is_turned_off("memory");
+        if want_cpu || want_mem {
+            if want_cpu && self.cpu_sample.is_none() {
+                self.cpu_sample = read_cpu_times();
+            }
+            self.set_timer(TIMER_LOAD, LOAD_SAMPLE_MS);
+        } else {
+            self.cancel_timer(TIMER_LOAD);
+            self.cpu_sample = None;
+        }
+    }
+
+    fn sample_system_load(&mut self) {
+        let cpu = if !self.is_turned_off("cpu") {
+            let current = read_cpu_times();
+            let usage = match (self.cpu_sample, current) {
+                (Some((pi, pk, pu)), Some((i, k, u))) => cpu_percent(pi, pk, pu, i, k, u),
+                _ => None,
+            };
+            self.cpu_sample = current;
+            usage
+        } else {
+            self.cpu_sample = None;
+            None
+        };
+        let memory = if !self.is_turned_off("memory") {
+            read_memory_percent()
+        } else {
+            None
+        };
+        for indicator in self.load_tracker.update(cpu, memory) {
+            self.show_indicator(indicator);
+        }
     }
 
     fn update_native_osd(&self) {
@@ -3717,6 +3770,27 @@ fn argument_after(flag: &str) -> Option<String> {
 
 fn monitor_count() -> u32 {
     unsafe { GetSystemMetrics(SM_CMONITORS) as u32 }
+}
+
+fn filetime_u64(time: FILETIME) -> u64 {
+    ((time.dwHighDateTime as u64) << 32) | (time.dwLowDateTime as u64)
+}
+
+fn read_cpu_times() -> Option<(u64, u64, u64)> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()? };
+    Some((filetime_u64(idle), filetime_u64(kernel), filetime_u64(user)))
+}
+
+fn read_memory_percent() -> Option<u8> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut status).ok()? };
+    memory_percent(status.ullTotalPhys, status.ullAvailPhys)
 }
 
 fn stored_notices_off() -> Vec<String> {

@@ -95,6 +95,8 @@ pub enum Icon {
     Check,
     Warning,
     Message,
+    Cpu,
+    Memory,
 }
 
 /// What an activity shows when it only gets the small bubble beside the pill.

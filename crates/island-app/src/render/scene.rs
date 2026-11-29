@@ -116,6 +116,8 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Convert => "\u{E8AB}",
         Icon::Check => "\u{E73E}",
         Icon::Warning => "\u{E7BA}",
+        Icon::Cpu => "\u{E950}",
+        Icon::Memory => "\u{E964}",
     }
 }
 
@@ -801,6 +803,8 @@ impl Scene {
                 Some(Icon::Charging) => "Harici güç",
                 Some(Icon::Battery) => "Pil gücü",
                 Some(Icon::BatteryLow) => "Pil seviyesi düşük",
+                Some(Icon::Cpu) => "İşlemci kullanımı yüksek",
+                Some(Icon::Memory) => "Bellek kullanımı yüksek",
                 _ => "",
             };
             let context = self
