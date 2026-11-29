@@ -2,7 +2,9 @@
 //! layout and what each click means can be tested without a window.
 
 pub use island_core::geometry::Rect;
-use island_core::layout::{IslandStyle, Material, ProgressStyle, StartMode, TaskLayout, WaveStyle};
+use island_core::layout::{
+    IslandStyle, Material, ProgressStyle, StartMode, TaskLayout, WavePattern, WaveShape, WaveStyle,
+};
 
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 
@@ -117,6 +119,8 @@ pub enum Action {
     VisibleIdle,
     QuickTimeout { next: bool },
     WaveStyle(WaveStyle),
+    WaveShape(WaveShape),
+    WavePattern(WavePattern),
     Notice(usize),
     WindowsNotifications,
     FocusHidesNotifications,
@@ -181,6 +185,8 @@ pub struct SettingsState {
     pub quick_timeout: u64,
     pub battery_saver: bool,
     pub wave_style: WaveStyle,
+    pub wave_shape: WaveShape,
+    pub wave_pattern: WavePattern,
     pub notices_off: Vec<String>,
     pub windows_notifications: bool,
     pub focus_hides_notifications: bool,
@@ -257,11 +263,11 @@ impl View {
         });
     }
 
-    fn caption(&mut self, text: impl Into<String>, y: f32) {
+    fn caption_in(&mut self, text: impl Into<String>, x: f32, y: f32, width: f32) {
         let bounds = Rect {
-            x: LEFT,
+            x,
             y,
-            width: WIDTH,
+            width,
             height: 20.0,
         };
         self.labels.push(Label {
@@ -272,6 +278,32 @@ impl View {
             opacity: 0.65,
             centered: false,
         });
+    }
+
+    fn caption(&mut self, text: impl Into<String>, y: f32) {
+        self.caption_in(text, LEFT, y, WIDTH);
+    }
+
+    /// Equal choices side by side within an arbitrary horizontal band.
+    fn choices_in<const N: usize>(
+        &mut self,
+        x: f32,
+        y: f32,
+        total_width: f32,
+        height: f32,
+        items: [(Action, bool, &str); N],
+    ) {
+        let gap = 8.0;
+        let width = (total_width - gap * (N - 1) as f32) / N as f32;
+        for (index, (action, selected, label)) in items.into_iter().enumerate() {
+            let bounds = Rect {
+                x: x + index as f32 * (width + gap),
+                y,
+                width,
+                height,
+            };
+            self.control(action, Look::Choice { selected }, bounds, label);
+        }
     }
 
     /// Two equal choices side by side.
@@ -350,9 +382,14 @@ fn appearance(view: &mut View, state: &SettingsState) {
         "Seçimlerin gerçek island'a da hemen uygulanır",
         PREVIEW.y + PREVIEW.height + 6.0,
     );
-    view.caption("Tasarım", 200.0);
-    view.choices(
-        222.0,
+    let half = (WIDTH - GAP) / 2.0;
+    let right_x = LEFT + half + GAP;
+    view.caption_in("Tasarım", LEFT, 198.0, half);
+    view.choices_in(
+        LEFT,
+        218.0,
+        half,
+        36.0,
         [
             (
                 Action::Material(Material::Black),
@@ -366,9 +403,12 @@ fn appearance(view: &mut View, state: &SettingsState) {
             ),
         ],
     );
-    view.caption("Biçim", 274.0);
-    view.choices(
-        296.0,
+    view.caption_in("Biçim", right_x, 198.0, half);
+    view.choices_in(
+        right_x,
+        218.0,
+        half,
+        36.0,
         [
             (
                 Action::Style(IslandStyle::Island),
@@ -384,9 +424,9 @@ fn appearance(view: &mut View, state: &SettingsState) {
     );
     let row = Rect {
         x: LEFT,
-        y: 352.0,
+        y: 262.0,
         width: WIDTH,
-        height: ROW_HEIGHT,
+        height: 38.0,
     };
     view.control(
         Action::SoundWave,
@@ -396,9 +436,41 @@ fn appearance(view: &mut View, state: &SettingsState) {
         row,
         "Ses dalgası",
     );
-    view.caption("Dalga hareketi", 404.0);
-    view.choices(
-        426.0,
+    view.caption("Dekoratif müzik göstergesi; ses analizi yapmaz", 304.0);
+    view.caption("Dalga şekli", 328.0);
+    view.choices_in(
+        LEFT,
+        348.0,
+        WIDTH,
+        36.0,
+        WaveShape::ALL.map(|shape| {
+            (
+                Action::WaveShape(shape),
+                state.wave_shape == shape,
+                shape.label(),
+            )
+        }),
+    );
+    view.caption_in("Dalga deseni", LEFT, 392.0, half);
+    view.choices_in(
+        LEFT,
+        412.0,
+        half,
+        36.0,
+        WavePattern::ALL.map(|pattern| {
+            (
+                Action::WavePattern(pattern),
+                state.wave_pattern == pattern,
+                pattern.label(),
+            )
+        }),
+    );
+    view.caption_in("Dalga hareketi", right_x, 392.0, half);
+    view.choices_in(
+        right_x,
+        412.0,
+        half,
+        36.0,
         WaveStyle::ALL.map(|style| {
             (
                 Action::WaveStyle(style),
@@ -407,9 +479,12 @@ fn appearance(view: &mut View, state: &SettingsState) {
             )
         }),
     );
-    view.caption("Sistem göstergesi görünümü", 470.0);
-    view.choices(
-        492.0,
+    view.caption("Sistem göstergesi görünümü", 458.0);
+    view.choices_in(
+        LEFT,
+        478.0,
+        WIDTH,
+        40.0,
         IndicatorStyle::ALL.map(|style| {
             (
                 Action::IndicatorStyle(style),
@@ -856,6 +931,8 @@ mod tests {
             quick_timeout: 8,
             battery_saver: false,
             wave_style: WaveStyle::Normal,
+            wave_shape: WaveShape::FluidWave,
+            wave_pattern: WavePattern::Drift,
             notices_off: Vec::new(),
             windows_notifications: false,
             focus_hides_notifications: true,

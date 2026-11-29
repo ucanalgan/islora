@@ -1,7 +1,8 @@
 //! Typed feature preferences. `None` means no valid explicit override.
 use crate::config;
 use crate::layout::{
-    IslandStyle, Material, ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout, WaveStyle,
+    IslandStyle, Material, ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout, WavePattern,
+    WaveShape, WaveStyle,
 };
 use crate::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 
@@ -21,6 +22,8 @@ pub struct MusicPlayer {
     pub media_layout: Option<MediaLayout>,
     pub sound_wave: Option<bool>,
     pub wave_style: Option<WaveStyle>,
+    pub wave_shape: Option<WaveShape>,
+    pub wave_pattern: Option<WavePattern>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Activities {
@@ -82,6 +85,8 @@ impl Settings {
         let indicator = config::read_value(text, "indicator_style");
         let media = config::read_value(text, "media_layout");
         let wave = config::read_value(text, "wave_style");
+        let wave_shape = config::read_value(text, "wave_shape");
+        let wave_pattern = config::read_value(text, "wave_pattern");
         let task = config::read_value(text, "task_layout");
         let progress = config::read_value(text, "progress_style");
         Self {
@@ -104,6 +109,12 @@ impl Settings {
                 wave_style: WaveStyle::ALL
                     .into_iter()
                     .find(|v| wave.as_deref() == Some(v.setting())),
+                wave_shape: WaveShape::ALL
+                    .into_iter()
+                    .find(|v| wave_shape.as_deref() == Some(v.setting())),
+                wave_pattern: WavePattern::ALL
+                    .into_iter()
+                    .find(|v| wave_pattern.as_deref() == Some(v.setting())),
             },
             activities: Activities {
                 task_layout: TaskLayout::ALL
@@ -171,6 +182,12 @@ impl MusicPlayer {
     }
     pub fn wave_style(&self) -> WaveStyle {
         self.wave_style.unwrap_or_default()
+    }
+    pub fn wave_shape(&self) -> WaveShape {
+        self.wave_shape.unwrap_or_default()
+    }
+    pub fn wave_pattern(&self) -> WavePattern {
+        self.wave_pattern.unwrap_or_default()
     }
 }
 impl Activities {
@@ -320,7 +337,13 @@ impl Feature {
         match self {
             Self::Appearance => &["island_style", "material", "reduced_motion", "visible_idle"],
             Self::SystemIndicators => &["indicator_style"],
-            Self::MusicPlayer => &["media_layout", "sound_wave", "wave_style"],
+            Self::MusicPlayer => &[
+                "media_layout",
+                "sound_wave",
+                "wave_style",
+                "wave_shape",
+                "wave_pattern",
+            ],
             Self::Activities => &[
                 "task_layout",
                 "progress_style",

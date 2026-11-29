@@ -221,6 +221,159 @@ impl WaveStyle {
         };
         base + index as u64 * offset
     }
+
+    pub fn base_period_ms(self) -> u64 {
+        match self {
+            Self::Calm => 1_200,
+            Self::Normal => 780,
+            Self::Lively => 480,
+        }
+    }
+}
+
+/// Pure geometry for a decorative, state-driven music wave shape (in DIPs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveGeometry {
+    pub count: usize,
+    pub element_width: f32,
+    pub gap: f32,
+    pub height: f32,
+    pub uniform_scale: bool,
+}
+
+impl WaveGeometry {
+    pub fn total_width(self) -> f32 {
+        self.element_width * self.count as f32 + self.gap * self.count.saturating_sub(1) as f32
+    }
+}
+
+/// Decorative wave shapes shown while music is playing (state-driven, not audio analysis).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaveShape {
+    ClassicBars,
+    #[default]
+    FluidWave,
+    PulseDots,
+    MicroSpectrum,
+}
+
+impl WaveShape {
+    pub const ALL: [Self; 4] = [
+        Self::ClassicBars,
+        Self::FluidWave,
+        Self::PulseDots,
+        Self::MicroSpectrum,
+    ];
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::ClassicBars => "classic_bars",
+            Self::FluidWave => "fluid_wave",
+            Self::PulseDots => "pulse_dots",
+            Self::MicroSpectrum => "micro_spectrum",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClassicBars => "Klasik",
+            Self::FluidWave => "Akıcı",
+            Self::PulseDots => "Nokta",
+            Self::MicroSpectrum => "Spektrum",
+        }
+    }
+
+    pub fn geometry(self) -> WaveGeometry {
+        match self {
+            Self::ClassicBars => WaveGeometry {
+                count: 4,
+                element_width: 3.0,
+                gap: 3.0,
+                height: 15.0,
+                uniform_scale: false,
+            },
+            Self::FluidWave => WaveGeometry {
+                count: 5,
+                element_width: 2.5,
+                gap: 2.5,
+                height: 16.0,
+                uniform_scale: false,
+            },
+            Self::PulseDots => WaveGeometry {
+                count: 4,
+                element_width: 5.0,
+                gap: 3.0,
+                height: 5.0,
+                uniform_scale: true,
+            },
+            Self::MicroSpectrum => WaveGeometry {
+                count: 6,
+                element_width: 2.0,
+                gap: 2.0,
+                height: 15.0,
+                uniform_scale: false,
+            },
+        }
+    }
+
+    /// Stationary pose per element when paused or under Reduced Motion.
+    pub fn rest_scale(self, index: usize) -> f32 {
+        const CLASSIC: [f32; 4] = [0.30, 0.55, 0.72, 0.42];
+        const FLUID: [f32; 5] = [0.34, 0.62, 0.80, 0.58, 0.36];
+        const DOTS: [f32; 4] = [0.60, 0.82, 0.82, 0.60];
+        const SPECTRUM: [f32; 6] = [0.28, 0.54, 0.78, 0.66, 0.46, 0.32];
+        match self {
+            Self::ClassicBars => CLASSIC[index % CLASSIC.len()],
+            Self::FluidWave => FLUID[index % FLUID.len()],
+            Self::PulseDots => DOTS[index % DOTS.len()],
+            Self::MicroSpectrum => SPECTRUM[index % SPECTRUM.len()],
+        }
+    }
+}
+
+/// Phase pattern across the wave's elements (state-driven, not audio analysis).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WavePattern {
+    Breathe,
+    #[default]
+    Drift,
+    Ripple,
+}
+
+impl WavePattern {
+    pub const ALL: [Self; 3] = [Self::Breathe, Self::Drift, Self::Ripple];
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Breathe => "breathe",
+            Self::Drift => "drift",
+            Self::Ripple => "ripple",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Breathe => "Nefes",
+            Self::Drift => "Akış",
+            Self::Ripple => "Dalga",
+        }
+    }
+
+    /// Returns `(period_ms, delay_ms)` for element `index` out of `count`.
+    pub fn timing(self, style: WaveStyle, index: usize, count: usize) -> (u64, u64) {
+        let period = style.base_period_ms();
+        let count = count.max(1);
+        let step = period / (count as u64 + 1);
+        let delay = match self {
+            Self::Breathe => 0,
+            Self::Drift => index as u64 * step,
+            Self::Ripple => {
+                let distance = (2 * index).abs_diff(count - 1) / 2;
+                distance as u64 * step
+            }
+        };
+        (period, delay)
+    }
 }
 
 impl Material {

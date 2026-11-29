@@ -18,8 +18,8 @@ use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
 use island_core::layout::{
-    QUICK_SHORTCUT, TIMER_PRESETS, WaveStyle, on_event_hide, on_home_shortcut, on_progress_bar,
-    on_settings_shortcut, preset_at, progress_fraction,
+    QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
+    on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
 };
 use island_core::media::{RepeatMode, Sides};
 use island_core::notifications::{Notice, NotificationQueue};
@@ -62,7 +62,7 @@ use crate::platform::settings_window::{
 use crate::platform::tray::{self, Command, MSG_TRAY, Tray};
 use crate::platform::window::{self, Placement};
 use crate::platform::{autostart, drop_target, hotkey, native_osd, settings, shell};
-use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveMotion};
+use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveConfig, WaveMotion};
 use crate::sources::audio::{AudioWatch, DEVICE_MICROPHONE, MSG_AUDIO_DEVICE};
 use crate::sources::bluetooth::BluetoothWatch;
 use crate::sources::calendar::{CalendarSource, CalendarUpdate, MSG_CALENDAR, unix_now};
@@ -224,6 +224,8 @@ struct App {
     quick_timeout: u64,
     wave_still: bool,
     wave_style: WaveStyle,
+    wave_shape: WaveShape,
+    wave_pattern: WavePattern,
     battery_saver: bool,
     media: MediaSource,
     calendar: CalendarSource,
@@ -361,14 +363,20 @@ pub fn run() -> Result<()> {
     render::set_reduced_motion(reduced_motion);
     let wave_still = argument_after("--wave").as_deref() == Some("still");
     let wave_style = stored_wave_style();
+    let wave_shape = stored_wave_shape();
+    let wave_pattern = stored_wave_pattern();
     let wave_motion = selected_wave_motion(sound_wave, false, wave_still || reduced_motion);
     let mut renderer = Renderer::new(
         island_window,
         placement.scale,
         placement.width,
         placement.style,
-        wave_motion,
-        wave_style,
+        WaveConfig {
+            motion: wave_motion,
+            style: wave_style,
+            shape: wave_shape,
+            pattern: wave_pattern,
+        },
     )?;
     let preferences = stored_preferences();
     renderer.set_preferences(preferences);
@@ -448,6 +456,8 @@ pub fn run() -> Result<()> {
         quick_timeout,
         wave_still,
         wave_style,
+        wave_shape,
+        wave_pattern,
         battery_saver: false,
         media: MediaSource::start(island_window, started, argument_after("--only-session")),
         calendar: CalendarSource::start(
@@ -1793,6 +1803,14 @@ impl App {
         if let Err(error) = self.renderer.set_wave_style(self.wave_style) {
             eprintln!("wave style failed: {error}");
         }
+        self.wave_shape = stored_wave_shape();
+        if let Err(error) = self.renderer.set_wave_shape(self.wave_shape) {
+            eprintln!("wave shape failed: {error}");
+        }
+        self.wave_pattern = stored_wave_pattern();
+        if let Err(error) = self.renderer.set_wave_pattern(self.wave_pattern) {
+            eprintln!("wave pattern failed: {error}");
+        }
         self.apply_wave();
         self.material = stored_material();
         self.apply_material();
@@ -1851,6 +1869,8 @@ impl App {
             quick_timeout: self.quick_timeout,
             battery_saver: self.battery_saver,
             wave_style: self.wave_style,
+            wave_shape: self.wave_shape,
+            wave_pattern: self.wave_pattern,
             notices_off: self.notices_off.clone(),
             windows_notifications: self.windows_notifications,
             focus_hides_notifications: self.focus_hides_notifications,
@@ -2070,6 +2090,52 @@ impl App {
                         "Dalga stili uygulanamadı; önceki stil geri yüklendi."
                     } else {
                         "Dalga stili uygulanamadı ve önceki stil geri yüklenemedi. Ayarı kontrol edin."
+                    });
+                }
+            },
+            Action::WaveShape(shape) => match self.renderer.set_wave_shape(shape) {
+                Ok(()) => {
+                    let previous = self.wave_shape;
+                    self.wave_shape = shape;
+                    settings::persist_or_rollback("wave_shape", shape.setting(), || {
+                        if self.renderer.set_wave_shape(previous).is_ok() {
+                            self.wave_shape = previous;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                Err(error) => {
+                    eprintln!("wave shape failed: {error}");
+                    let restored = self.renderer.set_wave_shape(self.wave_shape).is_ok();
+                    settings::report_error(if restored {
+                        "Dalga şekli uygulanamadı; önceki şekil geri yüklendi."
+                    } else {
+                        "Dalga şekli uygulanamadı ve önceki şekil geri yüklenemedi. Ayarı kontrol edin."
+                    });
+                }
+            },
+            Action::WavePattern(pattern) => match self.renderer.set_wave_pattern(pattern) {
+                Ok(()) => {
+                    let previous = self.wave_pattern;
+                    self.wave_pattern = pattern;
+                    settings::persist_or_rollback("wave_pattern", pattern.setting(), || {
+                        if self.renderer.set_wave_pattern(previous).is_ok() {
+                            self.wave_pattern = previous;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                Err(error) => {
+                    eprintln!("wave pattern failed: {error}");
+                    let restored = self.renderer.set_wave_pattern(self.wave_pattern).is_ok();
+                    settings::report_error(if restored {
+                        "Dalga deseni uygulanamadı; önceki desen geri yüklendi."
+                    } else {
+                        "Dalga deseni uygulanamadı ve önceki desen geri yüklenemedi. Ayarı kontrol edin."
                     });
                 }
             },
@@ -3796,6 +3862,22 @@ fn stored_wave_style() -> WaveStyle {
         island_core::settings::Settings::read(&text)
             .music
             .wave_style()
+    })
+}
+
+fn stored_wave_shape() -> WaveShape {
+    config_store::text().map_or_else(WaveShape::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .music
+            .wave_shape()
+    })
+}
+
+fn stored_wave_pattern() -> WavePattern {
+    config_store::text().map_or_else(WavePattern::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .music
+            .wave_pattern()
     })
 }
 
