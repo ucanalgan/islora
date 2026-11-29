@@ -102,8 +102,8 @@ impl QueuedNotice {
 
 #[derive(Clone)]
 struct PendingEntry {
-    notice: Notice,
-    ids: Vec<u32>,
+    app_id: String,
+    notices: Vec<Notice>,
     priority: NotificationPriority,
     age: Millis,
 }
@@ -123,7 +123,7 @@ impl NotificationQueue {
     pub fn set_muted(&mut self, apps: impl IntoIterator<Item = String>) {
         self.muted = apps.into_iter().collect();
         self.pending
-            .retain(|entry| !self.muted.contains(&entry.notice.app_id));
+            .retain(|entry| !self.muted.contains(&entry.app_id));
     }
 
     pub fn set_high_priority(&mut self, apps: impl IntoIterator<Item = String>) {
@@ -133,7 +133,7 @@ impl NotificationQueue {
             .filter(|app| !app.is_empty())
             .collect();
         for entry in &mut self.pending {
-            entry.priority = classify_app(&self.high_priority, &entry.notice.app_id);
+            entry.priority = classify_app(&self.high_priority, &entry.app_id);
         }
     }
 
@@ -179,10 +179,9 @@ impl NotificationQueue {
         if let Some(existing) = self
             .pending
             .iter_mut()
-            .find(|entry| entry.notice.app_id == notice.app_id)
+            .find(|entry| entry.app_id == notice.app_id)
         {
-            existing.ids.push(notice.id);
-            existing.notice = notice;
+            existing.notices.push(notice);
             existing.priority = existing.priority.max(priority);
             existing.age = 0;
             return;
@@ -202,10 +201,10 @@ impl NotificationQueue {
                 (NotificationPriority::Normal, None) => return,
             }
         }
-        let id = notice.id;
+        let app_id = notice.app_id.clone();
         self.pending.push_back(PendingEntry {
-            notice,
-            ids: vec![id],
+            app_id,
+            notices: vec![notice],
             priority,
             age: 0,
         });
@@ -214,8 +213,8 @@ impl NotificationQueue {
     pub fn remove(&mut self, id: u32) {
         self.known.remove(&id);
         self.pending.retain_mut(|entry| {
-            entry.ids.retain(|seen| *seen != id);
-            !entry.ids.is_empty()
+            entry.notices.retain(|notice| notice.id != id);
+            !entry.notices.is_empty()
         });
     }
 
@@ -231,10 +230,12 @@ impl NotificationQueue {
             .iter()
             .position(|entry| entry.priority == NotificationPriority::High)
             .unwrap_or(0);
-        let entry = self.pending.remove(index)?;
+        let mut entry = self.pending.remove(index)?;
+        let count = entry.notices.len().max(1);
+        let notice = entry.notices.pop()?;
         Some(QueuedNotice {
-            count: entry.ids.len().max(1),
-            notice: entry.notice,
+            count,
+            notice,
             priority: entry.priority,
         })
     }
@@ -357,6 +358,25 @@ mod tests {
         assert_eq!(activity.detail, "Latest");
         assert_eq!(activity.expires_at, Some(1_500 + 6_000));
         assert!(queue.pop_at(1_500, false).is_none());
+    }
+
+    #[test]
+    fn removing_latest_notice_in_group_falls_back_to_previous_notice() {
+        let mut queue = NotificationQueue::default();
+        let mut first = notice(1, "chat");
+        first.title = "Alice".into();
+        first.body = "First".into();
+        let mut second = notice(2, "chat");
+        second.title = "Bob".into();
+        second.body = "Second".into();
+        queue.add_at(first, 0, false);
+        queue.add_at(second, 100, false);
+        queue.remove(2);
+
+        let popped = queue.pop_at(200, false).unwrap();
+        assert_eq!(popped.notice.id, 1);
+        assert_eq!(popped.notice.title, "Alice");
+        assert_eq!(popped.count, 1);
     }
 
     #[test]

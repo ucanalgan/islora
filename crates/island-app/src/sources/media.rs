@@ -203,6 +203,8 @@ impl Worker {
         let mut metadata = Metadata::default();
         let mut look_again: Option<Instant> = None;
         let mut retry_at: Option<Instant> = None;
+        let mut pending_session_retry = false;
+        let mut pending_metadata_retry = false;
         let mut policy = MediaReadPolicy::default();
 
         loop {
@@ -228,7 +230,7 @@ impl Worker {
             // Players send bursts of events; handle each burst once.
             let now_instant = Instant::now();
             let mut session_changed = false;
-            let mut metadata_changed = false;
+            let mut metadata_changed = pending_metadata_retry;
             if first.is_none() {
                 if look_again.is_some_and(|at| at <= now_instant) {
                     look_again = None;
@@ -237,7 +239,7 @@ impl Worker {
                 if retry_at.is_some_and(|at| at <= now_instant) {
                     retry_at = None;
                     metadata_changed = true;
-                    if tracked.is_none() {
+                    if pending_session_retry || tracked.is_none() {
                         session_changed = true;
                     }
                 }
@@ -263,17 +265,22 @@ impl Worker {
                         Ok(new_tracked) => {
                             tracked = Some(new_tracked);
                             metadata = Metadata::default();
+                            pending_session_retry = false;
                             metadata_changed = true;
                         }
                         Err(_) => {
+                            pending_session_retry = true;
                             transient_error = true;
                         }
                     },
                     Ok(None) => {
                         tracked = None;
                         metadata = Metadata::default();
+                        pending_session_retry = false;
+                        pending_metadata_retry = false;
                     }
                     Err(_) => {
+                        pending_session_retry = true;
                         transient_error = true;
                     }
                 }
@@ -287,6 +294,8 @@ impl Worker {
                     MediaAction::Clear => {
                         retry_at = None;
                         look_again = None;
+                        pending_session_retry = false;
+                        pending_metadata_retry = false;
                         tracked = None;
                         metadata = Metadata::default();
                         self.send(None);
@@ -299,6 +308,8 @@ impl Worker {
             let Some(session) = tracked.as_ref().map(|t| &t.session) else {
                 retry_at = None;
                 look_again = None;
+                pending_session_retry = false;
+                pending_metadata_retry = false;
                 policy.apply(ReadOutcome::<MediaSnapshot>::Ended);
                 self.send(None);
                 continue;
@@ -310,12 +321,14 @@ impl Worker {
                 let before = metadata.title.clone();
                 match read_metadata(session, &metadata) {
                     Ok(fresh) => {
+                        pending_metadata_retry = false;
                         if fresh.title != before {
                             look_again = Some(Instant::now() + ARTWORK_SETTLE);
                         }
                         metadata = fresh;
                     }
                     Err(_) => {
+                        pending_metadata_retry = true;
                         match policy.apply(ReadOutcome::<MediaSnapshot>::TransientError) {
                             MediaAction::KeepAndRetry => {
                                 retry_at =
@@ -324,6 +337,8 @@ impl Worker {
                             MediaAction::Clear => {
                                 retry_at = None;
                                 look_again = None;
+                                pending_session_retry = false;
+                                pending_metadata_retry = false;
                                 tracked = None;
                                 metadata = Metadata::default();
                                 self.send(None);
@@ -345,9 +360,12 @@ impl Worker {
                 Ok(None) => ReadOutcome::Ended,
                 Err(_) => ReadOutcome::TransientError,
             };
+            let was_transient = matches!(outcome, ReadOutcome::TransientError);
             match policy.apply(outcome) {
                 MediaAction::Publish(snapshot) => {
                     retry_at = None;
+                    pending_session_retry = false;
+                    pending_metadata_retry = false;
                     self.send(Some(snapshot));
                 }
                 MediaAction::KeepAndRetry => {
@@ -356,6 +374,12 @@ impl Worker {
                 MediaAction::Clear => {
                     retry_at = None;
                     look_again = None;
+                    pending_session_retry = false;
+                    pending_metadata_retry = false;
+                    if was_transient {
+                        tracked = None;
+                        metadata = Metadata::default();
+                    }
                     self.send(None);
                 }
             }

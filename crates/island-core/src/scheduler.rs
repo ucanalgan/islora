@@ -1075,7 +1075,7 @@ impl Island {
     /// if nothing is showing by itself.
     pub fn peek(&mut self, now: Millis) {
         self.update_derived(now);
-        if self.awake(now).is_none() {
+        if self.awake(now).is_none() && !self.visible_idle {
             self.peek_until = Some(now + PEEK_MS);
         }
     }
@@ -3917,6 +3917,9 @@ mod tests {
         assert_eq!(idle.presentation, Presentation::Compact);
         assert!(idle.activity.is_none());
         assert_eq!(idle.wake_at, None);
+
+        island.peek(150);
+        assert_eq!(island.frame(150).wake_at, None);
 
         island.set_suppressed(Suppression::Fullscreen, true, 200);
         assert_eq!(island.frame(200).presentation, Presentation::Hidden);

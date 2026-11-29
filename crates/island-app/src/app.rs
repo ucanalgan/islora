@@ -2409,8 +2409,8 @@ impl App {
     }
 
     fn sync_load_timer(&mut self) {
-        let want_cpu = !self.is_turned_off("cpu");
-        let want_mem = !self.is_turned_off("memory");
+        let want_cpu = !self.quiet && !self.is_turned_off("cpu");
+        let want_mem = !self.quiet && !self.is_turned_off("memory");
         if want_cpu || want_mem {
             if want_cpu && self.cpu_sample.is_none() {
                 self.cpu_sample = read_cpu_times();
