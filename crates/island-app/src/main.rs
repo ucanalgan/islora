@@ -8,5 +8,6 @@ mod settings_view;
 mod sources;
 
 fn main() -> windows::core::Result<()> {
+    platform::crash_log::install();
     app::run()
 }

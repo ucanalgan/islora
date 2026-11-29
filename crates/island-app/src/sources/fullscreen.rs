@@ -99,6 +99,15 @@ impl Presence {
             })
         }
     }
+
+    /// Re-registers the invisible appbar after Explorer restarts so fullscreen
+    /// notifications keep arriving.
+    pub fn reregister_appbar(&self) {
+        unsafe {
+            let mut bar = appbar(self.hwnd);
+            SHAppBarMessage(ABM_NEW, &mut bar);
+        }
+    }
 }
 
 impl Drop for Presence {

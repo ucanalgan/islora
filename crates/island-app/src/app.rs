@@ -215,8 +215,8 @@ struct App {
     selected_monitor: Option<String>,
     island: Island,
     renderer: Renderer,
-    tray: Tray,
-    _presence: Presence,
+    tray: Option<Tray>,
+    presence: Option<Presence>,
     native_osd: Option<native_osd::NativeOsd>,
     suppress_native_osd: bool,
     fullscreen: FullscreenWatch,
@@ -396,8 +396,8 @@ pub fn run() -> Result<()> {
     if !hotkey::register(island_window) {
         eprintln!("no global shortcut available, only the top edge will open the island");
     }
-    let tray = Tray::add(island_window)?;
-    let presence = Presence::start(island_window)?;
+    let tray = optional("system tray", Tray::add(island_window));
+    let presence = optional("fullscreen presence", Presence::start(island_window));
     let notices_off = stored_notices_off();
     let windows_notifications =
         stored_windows_notifications() && !std::env::args().any(|a| a == "--no-real-notices");
@@ -456,7 +456,7 @@ pub fn run() -> Result<()> {
         island,
         renderer,
         tray,
-        _presence: presence,
+        presence,
         native_osd,
         suppress_native_osd,
         fullscreen: fullscreen_watch,
@@ -3236,6 +3236,11 @@ impl App {
                     quick_updated = true;
                     self.tracker.volume_changed(percent, muted)
                 }
+                Indicator::Brightness { percent } => {
+                    self.island.set_quick_brightness(Some(percent.min(100)));
+                    quick_updated = true;
+                    Some(Indicator::Brightness { percent })
+                }
                 Indicator::Microphone { muted } => self.tracker.microphone_changed(muted),
                 other if other.is_about_network() && self.now() < self.network_quiet_until => None,
                 other => Some(other),
@@ -3257,7 +3262,14 @@ impl App {
         let indicator = match event {
             PowerEvent::Source { on_battery } => self.tracker.power_source_changed(on_battery),
             PowerEvent::Battery(percent) => self.tracker.battery_changed(percent),
-            PowerEvent::Brightness(percent) => self.tracker.brightness_changed(percent, now),
+            PowerEvent::Brightness(percent) => {
+                self.island.set_quick_brightness(Some(percent.min(100)));
+                let shown = self.tracker.brightness_changed(percent, now);
+                if shown.is_none() && self.island.quick_controls().is_some() {
+                    self.refresh();
+                }
+                shown
+            }
             PowerEvent::Saver { source, on } => {
                 let indicator = self.tracker.saver_changed(source, on, now);
                 self.battery_saver = self.tracker.saver_on();
@@ -4548,7 +4560,9 @@ unsafe extern "system" fn island_proc(
         WM_SETTINGCHANGE => {
             if tray::is_theme_change(lparam) {
                 with_app(|app| {
-                    app.tray.follow_theme();
+                    if let Some(tray) = &mut app.tray {
+                        tray.follow_theme();
+                    }
                     app.apply_material();
                 });
             }
@@ -4556,8 +4570,20 @@ unsafe extern "system" fn island_proc(
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
         }
-        _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            with_app(|app| app.tray.restore());
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            with_app(|app| {
+                if let Some(tray) = &app.tray {
+                    tray.restore();
+                } else {
+                    app.tray = optional("system tray", Tray::add(app.island_window));
+                }
+                if let Some(presence) = &app.presence {
+                    presence.reregister_appbar();
+                } else {
+                    app.presence =
+                        optional("fullscreen presence", Presence::start(app.island_window));
+                }
+            });
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

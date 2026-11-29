@@ -5,6 +5,7 @@ pub mod config_fs;
 pub(crate) mod config_migrate;
 pub(crate) mod config_recovery;
 pub(crate) mod config_store;
+pub mod crash_log;
 pub mod drop_target;
 pub mod hotkey;
 pub mod native_osd;
