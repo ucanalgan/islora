@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use island_core::media::RepeatMode;
+use island_core::media::{MEDIA_RETRY_MS, MediaAction, MediaReadPolicy, ReadOutcome, RepeatMode};
 use island_core::media_kind::{self, ArtShape, Reported, Signals, art_shape, display_artist};
 use island_core::{MediaButton, MediaSnapshot, Millis};
 use windows::Foundation::TypedEventHandler;
@@ -202,10 +202,16 @@ impl Worker {
         let mut tracked: Option<Tracked> = None;
         let mut metadata = Metadata::default();
         let mut look_again: Option<Instant> = None;
+        let mut retry_at: Option<Instant> = None;
+        let mut policy = MediaReadPolicy::default();
 
         loop {
-            // Asleep until something happens, or until the picture is due a second look.
-            let first = match look_again {
+            let next_wake = match (look_again, retry_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            // Asleep until something happens, or until a retry or artwork settle is due.
+            let first = match next_wake {
                 Some(at) => match self
                     .inbox
                     .recv_timeout(at.saturating_duration_since(Instant::now()))
@@ -219,12 +225,22 @@ impl Worker {
                     Err(_) => break,
                 },
             };
-            // Players send bursts of events; handle each burst once. A second
-            // look at the picture is a metadata change of its own.
+            // Players send bursts of events; handle each burst once.
+            let now_instant = Instant::now();
             let mut session_changed = false;
-            let mut metadata_changed = first.is_none();
+            let mut metadata_changed = false;
             if first.is_none() {
-                look_again = None;
+                if look_again.is_some_and(|at| at <= now_instant) {
+                    look_again = None;
+                    metadata_changed = true;
+                }
+                if retry_at.is_some_and(|at| at <= now_instant) {
+                    retry_at = None;
+                    metadata_changed = true;
+                    if tracked.is_none() {
+                        session_changed = true;
+                    }
+                }
             }
             let mut timeline_changed = false;
             let mut presses = Vec::new();
@@ -240,15 +256,50 @@ impl Worker {
                 }
             }
 
+            let mut transient_error = false;
             if session_changed {
-                tracked = self
-                    .followed_session(&manager)
-                    .and_then(|session| Tracked::new(session, &self.signals).ok());
-                metadata = Metadata::default();
-                metadata_changed = true;
+                match self.followed_session(&manager) {
+                    Ok(Some(session)) => match Tracked::new(session, &self.signals) {
+                        Ok(new_tracked) => {
+                            tracked = Some(new_tracked);
+                            metadata = Metadata::default();
+                            metadata_changed = true;
+                        }
+                        Err(_) => {
+                            transient_error = true;
+                        }
+                    },
+                    Ok(None) => {
+                        tracked = None;
+                        metadata = Metadata::default();
+                    }
+                    Err(_) => {
+                        transient_error = true;
+                    }
+                }
+            }
+
+            if transient_error {
+                match policy.apply(ReadOutcome::<MediaSnapshot>::TransientError) {
+                    MediaAction::KeepAndRetry => {
+                        retry_at = Some(Instant::now() + Duration::from_millis(MEDIA_RETRY_MS));
+                    }
+                    MediaAction::Clear => {
+                        retry_at = None;
+                        look_again = None;
+                        tracked = None;
+                        metadata = Metadata::default();
+                        self.send(None);
+                    }
+                    MediaAction::Publish(_) => {}
+                }
+                continue;
             }
 
             let Some(session) = tracked.as_ref().map(|t| &t.session) else {
+                retry_at = None;
+                look_again = None;
+                policy.apply(ReadOutcome::<MediaSnapshot>::Ended);
                 self.send(None);
                 continue;
             };
@@ -257,9 +308,30 @@ impl Worker {
             }
             if metadata_changed {
                 let before = metadata.title.clone();
-                metadata = read_metadata(session, &metadata).unwrap_or_default();
-                if metadata.title != before {
-                    look_again = Some(Instant::now() + ARTWORK_SETTLE);
+                match read_metadata(session, &metadata) {
+                    Ok(fresh) => {
+                        if fresh.title != before {
+                            look_again = Some(Instant::now() + ARTWORK_SETTLE);
+                        }
+                        metadata = fresh;
+                    }
+                    Err(_) => {
+                        match policy.apply(ReadOutcome::<MediaSnapshot>::TransientError) {
+                            MediaAction::KeepAndRetry => {
+                                retry_at =
+                                    Some(Instant::now() + Duration::from_millis(MEDIA_RETRY_MS));
+                            }
+                            MediaAction::Clear => {
+                                retry_at = None;
+                                look_again = None;
+                                tracked = None;
+                                metadata = Metadata::default();
+                                self.send(None);
+                            }
+                            MediaAction::Publish(_) => {}
+                        }
+                        continue;
+                    }
                 }
             }
             // Reading now would still return the old position. The player
@@ -268,24 +340,43 @@ impl Worker {
                 continue;
             }
             let new_position = timeline_changed || metadata_changed;
-            self.send(
-                self.snapshot(session, &metadata, new_position)
-                    .unwrap_or(None),
-            );
+            let outcome = match self.snapshot(session, &metadata, new_position) {
+                Ok(Some(snapshot)) => ReadOutcome::Active(snapshot),
+                Ok(None) => ReadOutcome::Ended,
+                Err(_) => ReadOutcome::TransientError,
+            };
+            match policy.apply(outcome) {
+                MediaAction::Publish(snapshot) => {
+                    retry_at = None;
+                    self.send(Some(snapshot));
+                }
+                MediaAction::KeepAndRetry => {
+                    retry_at = Some(Instant::now() + Duration::from_millis(MEDIA_RETRY_MS));
+                }
+                MediaAction::Clear => {
+                    retry_at = None;
+                    look_again = None;
+                    self.send(None);
+                }
+            }
         }
         Ok(())
     }
 
-    fn followed_session(&self, manager: &Manager) -> Option<Session> {
+    fn followed_session(&self, manager: &Manager) -> Result<Option<Session>> {
         let Some(only) = &self.only_session else {
-            return manager.GetCurrentSession().ok();
+            return match manager.GetCurrentSession() {
+                Ok(session) => Ok(Some(session)),
+                Err(error) if error.code().is_ok() => Ok(None),
+                Err(error) => Err(error),
+            };
         };
-        let sessions = manager.GetSessions().ok()?;
-        sessions.into_iter().find(|session| {
+        let sessions = manager.GetSessions()?;
+        Ok(sessions.into_iter().find(|session| {
             session
                 .SourceAppUserModelId()
                 .is_ok_and(|id| id == only.as_str())
-        })
+        }))
     }
 
     fn send(&self, update: Option<MediaSnapshot>) {

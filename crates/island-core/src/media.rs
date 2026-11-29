@@ -13,6 +13,67 @@ pub const JUMP_FORWARD_MS: u64 = 30_000;
 /// Players report their position roughly. A difference this small is that, not
 /// a jump, and following it would make the time on screen twitch.
 const POSITION_NOISE_MS: u64 = 3_000;
+/// Number of 1-second retries after an initial transient metadata/session read
+/// error before a persistent failure clears the active media session.
+pub const MEDIA_RETRY_LIMIT: u8 = 3;
+pub const MEDIA_RETRY_MS: Millis = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOutcome<T> {
+    /// A live session snapshot was read successfully.
+    Active(T),
+    /// No session is playing (absent, Closed/Stopped, or successful empty title).
+    Ended,
+    /// Reading failed transiently (WinRT/COM error).
+    TransientError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaAction<T> {
+    /// Publish the fresh snapshot and clear any pending retry.
+    Publish(T),
+    /// Keep the last known session view and retry after `MEDIA_RETRY_MS`.
+    KeepAndRetry,
+    /// Clear the session (real end or retry budget exhausted).
+    Clear,
+}
+
+/// Pure retry policy for transient media read failures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaReadPolicy {
+    has_session: bool,
+    consecutive_failures: u8,
+}
+
+impl MediaReadPolicy {
+    pub fn apply<T>(&mut self, outcome: ReadOutcome<T>) -> MediaAction<T> {
+        match outcome {
+            ReadOutcome::Active(value) => {
+                self.has_session = true;
+                self.consecutive_failures = 0;
+                MediaAction::Publish(value)
+            }
+            ReadOutcome::Ended => {
+                self.has_session = false;
+                self.consecutive_failures = 0;
+                MediaAction::Clear
+            }
+            ReadOutcome::TransientError => {
+                if !self.has_session {
+                    return MediaAction::Clear;
+                }
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures > MEDIA_RETRY_LIMIT {
+                    self.has_session = false;
+                    self.consecutive_failures = 0;
+                    MediaAction::Clear
+                } else {
+                    MediaAction::KeepAndRetry
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepeatMode {
@@ -335,5 +396,56 @@ mod tests {
         assert_eq!(format_time(0), "0:00");
         assert_eq!(format_time(161_000), "2:41");
         assert_eq!(format_time(3_761_000), "1:02:41");
+    }
+
+    #[test]
+    fn transient_media_errors_keep_session_until_retry_budget_exhausted() {
+        let mut policy = MediaReadPolicy::default();
+        assert_eq!(
+            policy.apply(ReadOutcome::<u32>::TransientError),
+            MediaAction::Clear
+        );
+        assert_eq!(
+            policy.apply(ReadOutcome::Active(1)),
+            MediaAction::Publish(1)
+        );
+        for _ in 0..MEDIA_RETRY_LIMIT {
+            assert_eq!(
+                policy.apply(ReadOutcome::<u32>::TransientError),
+                MediaAction::KeepAndRetry
+            );
+        }
+        assert_eq!(
+            policy.apply(ReadOutcome::<u32>::TransientError),
+            MediaAction::Clear
+        );
+    }
+
+    #[test]
+    fn media_recovery_resets_failures_and_real_end_clears_at_once() {
+        let mut policy = MediaReadPolicy::default();
+        assert_eq!(
+            policy.apply(ReadOutcome::Active(1)),
+            MediaAction::Publish(1)
+        );
+        assert_eq!(
+            policy.apply(ReadOutcome::<u32>::TransientError),
+            MediaAction::KeepAndRetry
+        );
+        assert_eq!(
+            policy.apply(ReadOutcome::Active(2)),
+            MediaAction::Publish(2)
+        );
+        for _ in 0..MEDIA_RETRY_LIMIT {
+            assert_eq!(
+                policy.apply(ReadOutcome::<u32>::TransientError),
+                MediaAction::KeepAndRetry
+            );
+        }
+        assert_eq!(
+            policy.apply(ReadOutcome::Active(3)),
+            MediaAction::Publish(3)
+        );
+        assert_eq!(policy.apply(ReadOutcome::<u32>::Ended), MediaAction::Clear);
     }
 }
