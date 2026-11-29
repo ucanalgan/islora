@@ -45,9 +45,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TME_CANCEL, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -874,9 +874,9 @@ impl App {
     }
 
     fn finish_hiding(&mut self) {
+        self.clear_pointer_hover();
         window::hide(self.island_window);
         self.window_visible = false;
-        self.pointer_inside = false;
         if let Err(error) = self.renderer.release_content() {
             eprintln!("release failed: {error}");
         }
@@ -2362,6 +2362,7 @@ impl App {
 
     /// Brings the pill back from nothing, after a change to how it is placed.
     fn reappear(&mut self) {
+        self.clear_pointer_hover();
         self.shown = Presentation::Hidden;
         self.window_visible = false;
         window::hide(self.island_window);
@@ -2425,6 +2426,11 @@ impl App {
 
     /// The pointer may have left during the drag without the island hearing.
     fn settle_hover(&mut self) {
+        if self.island.is_suppressed() || !self.window_visible || self.shown == Presentation::Hidden
+        {
+            self.clear_pointer_hover();
+            return;
+        }
         let mut cursor = POINT::default();
         let inside = unsafe {
             GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == self.island_window
@@ -2917,7 +2923,11 @@ impl App {
     }
 
     fn track_pointer(&mut self) {
-        if self.pointer_inside {
+        if self.pointer_inside
+            || self.island.is_suppressed()
+            || !self.window_visible
+            || self.shown == Presentation::Hidden
+        {
             return;
         }
         self.pointer_inside = true;
@@ -2934,7 +2944,31 @@ impl App {
         self.refresh();
     }
 
+    fn clear_pointer_hover(&mut self) {
+        if self.pointer_inside {
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_CANCEL | TME_LEAVE,
+                hwndTrack: self.island_window,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tracking);
+            }
+        }
+        self.pointer_inside = false;
+        self.island.clear_hover(self.now());
+    }
+
     fn on_pointer_left(&mut self) {
+        if self.island.is_suppressed() || !self.window_visible || self.shown == Presentation::Hidden
+        {
+            self.clear_pointer_hover();
+            return;
+        }
+        if !self.pointer_inside {
+            return;
+        }
         self.pointer_inside = false;
         if self.scrub.is_some() {
             return;
@@ -3185,6 +3219,9 @@ impl App {
             return;
         }
         self.out_for_fullscreen = active;
+        if active {
+            self.clear_pointer_hover();
+        }
         self.island.set_suppressed(Suppression::Fullscreen, active);
         if active {
             window::hide(self.edge_window);
@@ -3195,6 +3232,9 @@ impl App {
     }
 
     fn set_suppressed(&mut self, reason: Suppression, active: bool) {
+        if active {
+            self.clear_pointer_hover();
+        }
         self.island.set_suppressed(reason, active);
         self.refresh();
     }

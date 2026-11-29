@@ -850,6 +850,17 @@ impl Island {
         }
     }
 
+    /// Forget a pointer invalidated by hiding without creating a clock peek.
+    pub fn clear_hover(&mut self, now: Millis) {
+        if !self.hovered {
+            return;
+        }
+        self.hovered = false;
+        if (self.expanded || self.home || self.panel.is_some()) && !self.held_open() {
+            self.collapse_at = Some(now + COLLAPSE_DELAY_MS);
+        }
+    }
+
     /// Keyboard shortcut: show the clock, or open what is already showing.
     pub fn summon(&mut self, now: Millis) {
         self.update_derived(now);
@@ -2440,6 +2451,42 @@ mod tests {
 
         island.set_suppressed(Suppression::Fullscreen, false);
         assert_eq!(island.frame(0).presentation, Presentation::Compact);
+    }
+
+    #[test]
+    fn clearing_hover_for_hide_does_not_create_a_clock_peek() {
+        let mut island = Island::new();
+        island.set_hovered(true, 0);
+        island.set_suppressed(Suppression::Fullscreen, true);
+        island.clear_hover(100);
+        island.set_suppressed(Suppression::Fullscreen, false);
+        assert_eq!(island.frame(100).presentation, Presentation::Hidden);
+    }
+
+    #[test]
+    fn repeated_hide_hover_cleanup_does_not_postpone_collapse() {
+        let mut island = Island::new();
+        island.set_hovered(true, 0);
+        island.click(1);
+        island.clear_hover(100);
+        island.clear_hover(200);
+        assert!(island.frame(100 + COLLAPSE_DELAY_MS).home.is_none());
+    }
+
+    #[test]
+    fn cleared_hover_stays_cleared_across_overlapping_suppression() {
+        let mut island = Island::new();
+        island.set_hovered(true, 0);
+        island.set_suppressed(Suppression::Fullscreen, true);
+        island.clear_hover(10);
+        island.set_suppressed(Suppression::WindowDrag, true);
+        island.clear_hover(20);
+        island.set_suppressed(Suppression::Fullscreen, false);
+        assert_eq!(island.frame(30).presentation, Presentation::Hidden);
+        island.set_suppressed(Suppression::WindowDrag, false);
+        assert_eq!(island.frame(40).presentation, Presentation::Hidden);
+        island.set_hovered(true, 50);
+        assert_eq!(island.frame(50).presentation, Presentation::Compact);
     }
 
     #[test]
