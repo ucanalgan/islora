@@ -34,6 +34,18 @@ impl Kind {
         self == Kind::Critical
     }
 
+    pub fn holds_expiry(self) -> bool {
+        matches!(
+            self,
+            Kind::Critical
+                | Kind::Notification
+                | Kind::ExternalNotification
+                | Kind::TimerFinished
+                | Kind::ClockTimerFinished
+                | Kind::FocusFinished
+        )
+    }
+
     /// Transient kinds interrupt whatever is showing and leave on their own.
     pub fn is_transient(self) -> bool {
         matches!(

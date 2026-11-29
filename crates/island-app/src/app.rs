@@ -393,7 +393,7 @@ pub fn run() -> Result<()> {
     let reported = fullscreen::fullscreen_now();
     let mut fullscreen_watch = FullscreenWatch::default();
     fullscreen_watch.report(reported, fullscreen::covers_island(island_window));
-    island.set_suppressed(Suppression::Fullscreen, fullscreen_watch.active());
+    island.set_suppressed(Suppression::Fullscreen, fullscreen_watch.active(), 0);
     if !fullscreen_watch.active() {
         window::show(edge_window);
     }
@@ -528,7 +528,7 @@ pub fn run() -> Result<()> {
     if let Some(notice) = startup_notice {
         let now = app.now();
         app.island
-            .upsert(config_notice::startup_activity(notice, now));
+            .upsert_at(config_notice::startup_activity(notice, now), now);
         app.refresh();
     }
     if std::env::args().any(|a| a == "--demo-quick-controls") {
@@ -548,7 +548,7 @@ pub fn run() -> Result<()> {
         let mut activity = notice.activity(now);
         activity.expires_at = Some(now + 30_000);
         app.active_notification = Some((notice, now + 30_000));
-        app.island.upsert(activity);
+        app.island.upsert_at(activity, now);
         app.refresh();
     }
     if std::env::args().any(|a| a == "--demo") {
@@ -647,15 +647,14 @@ impl App {
     /// its next deadline. This is the only path that changes what is shown.
     fn refresh(&mut self) {
         let now = self.now();
-        if self
-            .active_notification
-            .as_ref()
-            .is_some_and(|(_, until)| now >= *until)
-        {
+        let mut frame = self.island.frame(now);
+        if self.active_notification.is_some() && !self.island.contains(Kind::ExternalNotification) {
             self.active_notification = None;
             self.show_next_notification(now);
+            let chime = frame.chime;
+            frame = self.island.frame(now);
+            frame.chime |= chime;
         }
-        let frame = self.island.frame(now);
         if self.island.quick_controls().is_none()
             && let Some(previous) = self.quick_previous_window.take()
         {
@@ -1588,7 +1587,7 @@ impl App {
             let activity = notice.activity(now);
             let until = activity.expires_at.unwrap_or(now);
             self.active_notification = Some((notice, until));
-            self.island.upsert(activity);
+            self.island.upsert_at(activity, now);
         }
     }
 
@@ -2886,16 +2885,19 @@ impl App {
                                 Some(reason) => format!("{} · {reason}", file_name(first)),
                                 None => file_name(first).to_owned(),
                             };
-                            self.island.upsert(Activity {
-                                title,
-                                detail,
-                                icon: Some(Icon::Convert),
-                                preview: done.preview.clone(),
-                                file: Some(first.clone()),
-                                reveal: true,
-                                expires_at: Some(now + CONVERTED_MS),
-                                ..Activity::new(Kind::Notification)
-                            });
+                            self.island.upsert_at(
+                                Activity {
+                                    title,
+                                    detail,
+                                    icon: Some(Icon::Convert),
+                                    preview: done.preview.clone(),
+                                    file: Some(first.clone()),
+                                    reveal: true,
+                                    expires_at: Some(now + CONVERTED_MS),
+                                    ..Activity::new(Kind::Notification)
+                                },
+                                now,
+                            );
                             self.converted = done.outputs;
                         }
                         None => {
@@ -2912,13 +2914,16 @@ impl App {
 
     fn notify(&mut self, title: &str, detail: &str, icon: Icon) {
         let now = self.now();
-        self.island.upsert(Activity {
-            title: title.to_owned(),
-            detail: detail.to_owned(),
-            icon: Some(icon),
-            expires_at: Some(now + NOTIFICATION_MS),
-            ..Activity::new(Kind::Notification)
-        });
+        self.island.upsert_at(
+            Activity {
+                title: title.to_owned(),
+                detail: detail.to_owned(),
+                icon: Some(icon),
+                expires_at: Some(now + NOTIFICATION_MS),
+                ..Activity::new(Kind::Notification)
+            },
+            now,
+        );
         self.refresh();
     }
 
@@ -3047,14 +3052,20 @@ impl App {
             eprintln!("{} ms: {indicator:?}", self.now());
         }
         let is_volume = matches!(&indicator, Indicator::Volume { .. });
-        let mut activity = indicator.into_activity(self.now());
+        let is_low_battery = matches!(&indicator, Indicator::LowBattery { .. });
+        let now = self.now();
+        let mut activity = indicator.into_activity(now);
         if is_volume
             && let Some(name) = self.tracker.audio_output()
             && let Some(context) = &mut activity.indicator_context
         {
             context.subtitle = Some(name.to_owned());
         }
-        self.island.upsert(activity);
+        if is_low_battery {
+            self.island.refresh_low_battery(activity, now);
+        } else {
+            self.island.upsert_at(activity, now);
+        }
         self.refresh();
     }
 
@@ -3219,10 +3230,12 @@ impl App {
             return;
         }
         self.out_for_fullscreen = active;
+        let now = self.now();
+        self.island
+            .set_suppressed(Suppression::Fullscreen, active, now);
         if active {
             self.clear_pointer_hover();
         }
-        self.island.set_suppressed(Suppression::Fullscreen, active);
         if active {
             window::hide(self.edge_window);
         } else {
@@ -3232,10 +3245,11 @@ impl App {
     }
 
     fn set_suppressed(&mut self, reason: Suppression, active: bool) {
+        let now = self.now();
+        self.island.set_suppressed(reason, active, now);
         if active {
             self.clear_pointer_hover();
         }
-        self.island.set_suppressed(reason, active);
         self.refresh();
     }
 
@@ -3377,15 +3391,18 @@ impl App {
                 }
             }
             12 => {
-                self.island.upsert(Activity {
-                    title: "Dönüştürüldü".into(),
-                    detail: "Kapadokya.png".into(),
-                    icon: Some(Icon::Convert),
-                    file: Some(r"C:\Demo\Kapadokya.png".into()),
-                    reveal: true,
-                    expires_at: Some(now + 60_000),
-                    ..Activity::new(Kind::Notification)
-                });
+                self.island.upsert_at(
+                    Activity {
+                        title: "Dönüştürüldü".into(),
+                        detail: "Kapadokya.png".into(),
+                        icon: Some(Icon::Convert),
+                        file: Some(r"C:\Demo\Kapadokya.png".into()),
+                        reveal: true,
+                        expires_at: Some(now + 60_000),
+                        ..Activity::new(Kind::Notification)
+                    },
+                    now,
+                );
             }
             14 => {
                 // A browser video: no tracks to skip, so the sides jump instead.

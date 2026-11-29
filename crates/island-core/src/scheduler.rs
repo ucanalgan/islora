@@ -165,6 +165,14 @@ pub struct Frame {
 pub struct Island {
     activities: Vec<Activity>,
     suppressed: u8,
+    now: Millis,
+    held: Vec<(Kind, Millis)>,
+    hover_kind: Option<Kind>,
+    hover_guard: Option<Millis>,
+    hover_used: Vec<(Kind, Millis)>,
+    hover_started: Option<Millis>,
+    visible_kind: Option<Kind>,
+    pending_chimes: Vec<Kind>,
     expanded: bool,
     hovered: bool,
     collapse_at: Option<Millis>,
@@ -591,12 +599,84 @@ impl Island {
     }
 
     pub fn upsert(&mut self, activity: Activity) {
-        self.remove(activity.kind);
+        self.upsert_at(activity, self.now);
+    }
+
+    pub fn upsert_at(&mut self, activity: Activity, now: Millis) {
+        self.upsert_event(activity, now, false);
+    }
+
+    /// Update an existing low-battery warning without renewing its hover guard.
+    pub fn refresh_low_battery(&mut self, activity: Activity, now: Millis) {
+        let refresh = activity.kind == Kind::Critical
+            && activity.icon == Some(Icon::BatteryLow)
+            && self
+                .activities
+                .iter()
+                .any(|old| old.kind == Kind::Critical && old.icon == Some(Icon::BatteryLow));
+        self.upsert_event(activity, now, refresh);
+    }
+
+    fn upsert_event(&mut self, mut activity: Activity, now: Millis, refresh: bool) {
+        self.advance_holds(now);
+        let kind = activity.kind;
+        // A refresh of the alert under the pointer is still the same visible
+        // alert: neither its remaining time nor its hover budget is renewed.
+        let preserve =
+            refresh && self.hovered && self.visible_kind == Some(kind) && kind.holds_expiry();
+        if !refresh && self.hover_kind == Some(kind) {
+            self.set_hover_target(None, now);
+        }
+        if !refresh || self.visible_kind != Some(kind) {
+            self.hover_used.retain(|(k, _)| *k != kind);
+        }
+        let old_expiry = self
+            .activities
+            .iter()
+            .find(|a| a.kind == kind)
+            .and_then(|a| a.expires_at);
+        let old_held = self.held.iter().find(|(k, _)| *k == kind).copied();
+        self.activities.retain(|a| a.kind != kind);
+        self.held.retain(|(k, _)| *k != kind);
+        self.pending_chimes.retain(|k| *k != kind);
+        if preserve && (old_expiry.is_some() || old_held.is_some()) {
+            activity.expires_at = old_expiry;
+            if let Some(held) = old_held {
+                self.held.push(held);
+            }
+        } else if kind.holds_expiry()
+            && (self.is_suppressed() || self.visible_kind != Some(kind))
+            && activity.expires_at.is_some_and(|at| at > now)
+        {
+            let at = activity.expires_at.take().unwrap();
+            self.held.push((kind, at - now));
+        }
         self.activities.push(activity);
+        if !refresh
+            && self.hovered
+            && !self.is_suppressed()
+            && self.visible_kind == Some(kind)
+            && kind.holds_expiry()
+        {
+            self.set_hover_target(Some(kind), now);
+            self.sync_holds(now);
+        }
+    }
+
+    pub fn contains(&self, kind: Kind) -> bool {
+        self.activities.iter().any(|activity| activity.kind == kind)
     }
 
     pub fn remove(&mut self, kind: Kind) {
         self.activities.retain(|a| a.kind != kind);
+        self.held.retain(|(held, _)| *held != kind);
+        self.pending_chimes.retain(|pending| *pending != kind);
+        self.hover_used.retain(|(k, _)| *k != kind);
+        if self.hover_kind == Some(kind) {
+            self.hover_kind = None;
+            self.hover_guard = None;
+            self.hover_started = None;
+        }
     }
 
     /// Replaces the media activity. A session that stays paused keeps its
@@ -797,11 +877,78 @@ impl Island {
         self.collapse_at = None;
     }
 
-    pub fn set_suppressed(&mut self, reason: Suppression, active: bool) {
+    pub fn set_suppressed(&mut self, reason: Suppression, active: bool, now: Millis) {
+        self.advance_holds(now);
         if active {
             self.suppressed |= reason as u8;
         } else {
             self.suppressed &= !(reason as u8);
+        }
+        self.sync_holds(now);
+    }
+
+    fn advance_holds(&mut self, now: Millis) {
+        self.now = now;
+        if self.hover_guard.is_some_and(|at| at <= now) {
+            let guard = self.hover_guard.take().unwrap();
+            self.set_hover_target(None, guard);
+            self.sync_holds(guard);
+        }
+    }
+
+    fn set_hover_target(&mut self, target: Option<Kind>, now: Millis) {
+        if target == self.hover_kind {
+            return;
+        }
+        if let (Some(kind), Some(start)) = (self.hover_kind, self.hover_started.take()) {
+            let used = self.hover_used.iter_mut().find(|(k, _)| *k == kind);
+            if let Some((_, used)) = used {
+                *used = used.saturating_add(now.saturating_sub(start)).min(300_000);
+            } else {
+                self.hover_used
+                    .push((kind, now.saturating_sub(start).min(300_000)));
+            }
+        }
+        self.hover_kind = target.filter(|kind| {
+            self.hover_used
+                .iter()
+                .find(|(k, _)| k == kind)
+                .is_none_or(|(_, used)| *used < 300_000)
+        });
+        self.hover_started = self.hover_kind.map(|_| now);
+        self.hover_guard = self.hover_kind.map(|kind| {
+            let used = self
+                .hover_used
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map_or(0, |(_, used)| *used);
+            now.saturating_add(300_000 - used)
+        });
+    }
+
+    fn sync_holds(&mut self, now: Millis) {
+        for activity in &mut self.activities {
+            if !activity.kind.holds_expiry() {
+                continue;
+            }
+            let should_hold = self.suppressed != 0
+                || self.visible_kind != Some(activity.kind)
+                || self.hover_kind == Some(activity.kind);
+            let held = self
+                .held
+                .iter()
+                .position(|(kind, _)| *kind == activity.kind);
+            match (should_hold, held, activity.expires_at) {
+                (true, None, Some(at)) if at > now => {
+                    self.held.push((activity.kind, at - now));
+                    activity.expires_at = None;
+                }
+                (false, Some(index), _) => {
+                    let (_, remaining) = self.held.remove(index);
+                    activity.expires_at = Some(now.saturating_add(remaining));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -832,7 +979,14 @@ impl Island {
 
     /// Pointer entered or left the pill.
     pub fn set_hovered(&mut self, hovered: bool, now: Millis) {
+        self.advance_holds(now);
+        if hovered && !self.hovered && !self.is_suppressed() {
+            self.set_hover_target(self.visible_kind.filter(|k| k.holds_expiry()), now);
+        } else if !hovered {
+            self.set_hover_target(None, now);
+        }
         self.hovered = hovered;
+        self.sync_holds(now);
         if let Some(controls) = &mut self.quick_controls {
             controls.touch(now);
         }
@@ -855,7 +1009,10 @@ impl Island {
         if !self.hovered {
             return;
         }
+        self.advance_holds(now);
         self.hovered = false;
+        self.set_hover_target(None, now);
+        self.sync_holds(now);
         if (self.expanded || self.home || self.panel.is_some()) && !self.held_open() {
             self.collapse_at = Some(now + COLLAPSE_DELAY_MS);
         }
@@ -904,6 +1061,7 @@ impl Island {
 
     /// Applies everything due by `now` and returns what to show.
     pub fn frame(&mut self, now: Millis) -> Frame {
+        self.advance_holds(now);
         self.update_derived(now);
         self.expire(now);
         if self
@@ -936,7 +1094,7 @@ impl Island {
             || self.panel.is_some()
             || self.quick_controls.is_some()
             || (self.expanded && lasting.first().is_some_and(|a| a.kind == Kind::Transfer));
-        let (top, level) = match top {
+        let (mut top, level) = match top {
             Some(level) if level.level.is_some() && task_open => {
                 (lasting.first().cloned(), Some(level))
             }
@@ -1036,7 +1194,28 @@ impl Island {
         // The time left only shows while the task has the pill or is open.
         let transfer_counts = transfer_shown
             && matches!(presentation, Presentation::Compact | Presentation::Expanded);
+        let visible_kind = (presentation != Presentation::Hidden && !in_home && panel.is_none())
+            .then(|| top.as_ref().map(|a| a.kind))
+            .flatten();
+        self.visible_kind = visible_kind;
+        let hover_target = if self.hovered && !self.is_suppressed() {
+            visible_kind.filter(|kind| kind.holds_expiry())
+        } else {
+            None
+        };
+        self.set_hover_target(hover_target, now);
+        self.sync_holds(now);
+        if let Some(shown) = &mut top
+            && let Some(current) = self.activities.iter().find(|a| a.kind == shown.kind)
+        {
+            shown.expires_at = current.expires_at;
+        }
         let wake_at = self.next_deadline(now, timer_in_pill, transfer_counts);
+        let completion_chime = visible_kind
+            .and_then(|kind| self.pending_chimes.iter().position(|k| *k == kind))
+            .map(|index| self.pending_chimes.remove(index))
+            .is_some();
+        let other_chime = std::mem::take(&mut self.chime);
         Frame {
             presentation,
             activity: if presentation == Presentation::Hidden || in_home || panel.is_some() {
@@ -1054,7 +1233,7 @@ impl Island {
                 presets: self.presets,
             }),
             panel,
-            chime: std::mem::take(&mut self.chime),
+            chime: completion_chime || other_chime,
             wake_at,
         }
     }
@@ -1074,6 +1253,7 @@ impl Island {
     /// Keeps the activities that depend on time up to date, and raises what
     /// falls due: a finished timer, or an event that is starting.
     fn update_derived(&mut self, now: Millis) {
+        self.advance_holds(now);
         if let Some(transfer) = &self.transfer {
             let (over, finished) = match transfer.stage {
                 Stage::Waiting { until } => (until <= now, false),
@@ -1094,7 +1274,6 @@ impl Island {
 
         if self.timer.is_some_and(|timer| timer.is_finished(now)) {
             self.timer = None;
-            self.chime = true;
             self.upsert(Activity {
                 title: "Süre doldu".into(),
                 detail: "Zamanlayıcı bitti".into(),
@@ -1102,6 +1281,7 @@ impl Island {
                 icon: Some(Icon::Timer),
                 ..Activity::new(Kind::TimerFinished)
             });
+            self.pending_chimes.push(Kind::TimerFinished);
         }
         match self.timer {
             Some(timer) => self.upsert(timer.activity(now)),
@@ -1153,7 +1333,6 @@ impl Island {
 
         if self.focus.is_some_and(|focus| focus.is_finished(now)) {
             self.focus = None;
-            self.chime = true;
             self.upsert(Activity {
                 title: "Odak bitti".into(),
                 detail: "Odak oturumu tamamlandı".into(),
@@ -1161,6 +1340,7 @@ impl Island {
                 icon: Some(Icon::Focus),
                 ..Activity::new(Kind::FocusFinished)
             });
+            self.pending_chimes.push(Kind::FocusFinished);
         }
         match self.focus {
             Some(focus) => self.upsert(focus.focus_activity(now, self.focus_break)),
@@ -1265,8 +1445,15 @@ impl Island {
     }
 
     fn expire(&mut self, now: Millis) {
-        self.activities
-            .retain(|a| a.expires_at.is_none_or(|at| at > now));
+        let expired: Vec<Kind> = self
+            .activities
+            .iter()
+            .filter(|a| a.expires_at.is_some_and(|at| at <= now))
+            .map(|a| a.kind)
+            .collect();
+        for kind in expired {
+            self.remove(kind);
+        }
     }
 
     fn next_deadline(
@@ -1332,6 +1519,7 @@ impl Island {
                     .and_then(QuickControls::deadline),
             )
             .chain(self.peek_until)
+            .chain(self.hover_guard)
             .min()
     }
 }
@@ -2272,7 +2460,11 @@ mod tests {
         let mut island = Island::new();
         island.upsert(Indicator::CapsLock { on: true }.into_activity(0));
         island.upsert(Indicator::LowBattery { percent: 20 }.into_activity(0));
-        island.upsert(Indicator::LowBattery { percent: 10 }.into_activity(1_000));
+        island.frame(0);
+        island.upsert_at(
+            Indicator::LowBattery { percent: 10 }.into_activity(1_000),
+            1_000,
+        );
         let battery = island.frame(1_000).activity.unwrap();
         assert_eq!(battery.kind, Kind::Critical);
         assert_eq!(battery.indicator_percent, Some(10));
@@ -2440,16 +2632,16 @@ mod tests {
     fn suppression_hides_everything_and_restores_it() {
         let mut island = Island::new();
         island.upsert(activity(Kind::Media));
-        island.set_suppressed(Suppression::Fullscreen, true);
-        island.set_suppressed(Suppression::WindowDrag, true);
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        island.set_suppressed(Suppression::WindowDrag, true, 0);
         let frame = island.frame(0);
         assert_eq!(frame.presentation, Presentation::Hidden);
         assert_eq!(frame.activity, None);
 
-        island.set_suppressed(Suppression::WindowDrag, false);
+        island.set_suppressed(Suppression::WindowDrag, false, 0);
         assert_eq!(island.frame(0).presentation, Presentation::Hidden);
 
-        island.set_suppressed(Suppression::Fullscreen, false);
+        island.set_suppressed(Suppression::Fullscreen, false, 0);
         assert_eq!(island.frame(0).presentation, Presentation::Compact);
     }
 
@@ -2457,9 +2649,9 @@ mod tests {
     fn clearing_hover_for_hide_does_not_create_a_clock_peek() {
         let mut island = Island::new();
         island.set_hovered(true, 0);
-        island.set_suppressed(Suppression::Fullscreen, true);
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
         island.clear_hover(100);
-        island.set_suppressed(Suppression::Fullscreen, false);
+        island.set_suppressed(Suppression::Fullscreen, false, 0);
         assert_eq!(island.frame(100).presentation, Presentation::Hidden);
     }
 
@@ -2477,26 +2669,344 @@ mod tests {
     fn cleared_hover_stays_cleared_across_overlapping_suppression() {
         let mut island = Island::new();
         island.set_hovered(true, 0);
-        island.set_suppressed(Suppression::Fullscreen, true);
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
         island.clear_hover(10);
-        island.set_suppressed(Suppression::WindowDrag, true);
+        island.set_suppressed(Suppression::WindowDrag, true, 0);
         island.clear_hover(20);
-        island.set_suppressed(Suppression::Fullscreen, false);
+        island.set_suppressed(Suppression::Fullscreen, false, 0);
         assert_eq!(island.frame(30).presentation, Presentation::Hidden);
-        island.set_suppressed(Suppression::WindowDrag, false);
+        island.set_suppressed(Suppression::WindowDrag, false, 0);
         assert_eq!(island.frame(40).presentation, Presentation::Hidden);
         island.set_hovered(true, 50);
         assert_eq!(island.frame(50).presentation, Presentation::Compact);
     }
 
     #[test]
+    fn hover_keeps_a_shown_notification_until_its_remaining_time_runs() {
+        let mut island = Island::new();
+        island.upsert(expiring(Kind::Notification, 1_000));
+        assert_eq!(shown(&island.frame(0)), Some(Kind::Notification));
+        island.set_hovered(true, 100);
+        assert_eq!(shown(&island.frame(2_000)), Some(Kind::Notification));
+        island.set_hovered(false, 2_000);
+        assert_eq!(shown(&island.frame(2_899)), Some(Kind::Notification));
+        assert_eq!(shown(&island.frame(2_900)), None);
+    }
+
+    #[test]
+    fn timer_chime_waits_until_the_finished_timer_is_visible() {
+        let mut island = Island::new();
+        island.start_timer(MINUTE, 0);
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        assert!(!island.frame(MINUTE).chime);
+        island.set_suppressed(Suppression::Fullscreen, false, MINUTE + 1);
+        assert!(island.frame(MINUTE + 1).chime);
+        assert!(!island.frame(MINUTE + 2).chime);
+    }
+    #[test]
+    fn notification_keeps_remaining_time_while_suppressed() {
+        let mut island = Island::default();
+        island.upsert(expiring(Kind::Notification, 1_000));
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        assert_eq!(island.frame(2_000).presentation, Presentation::Hidden);
+        island.set_suppressed(Suppression::Fullscreen, false, 2_000);
+        assert_eq!(
+            island.frame(2_000).activity.unwrap().kind,
+            Kind::Notification
+        );
+    }
+    #[test]
+    fn overlapping_reasons_and_arrivals_keep_their_remaining_time() {
+        for reason in [
+            Suppression::Fullscreen,
+            Suppression::WindowDrag,
+            Suppression::DisplayOff,
+            Suppression::SessionLocked,
+        ] {
+            let mut island = Island::new();
+            island.upsert_at(expiring(Kind::Critical, 1_000), 0);
+            let other = if matches!(reason, Suppression::Fullscreen) {
+                Suppression::WindowDrag
+            } else {
+                Suppression::Fullscreen
+            };
+            island.frame(0);
+            island.set_suppressed(reason, true, 100);
+            island.set_suppressed(other, true, 200);
+            island.upsert_at(expiring(Kind::Notification, 1_500), 500);
+            island.set_suppressed(reason, false, 700);
+            island.set_suppressed(other, false, 800);
+            assert_eq!(shown(&island.frame(1_699)), Some(Kind::Critical));
+            assert_eq!(shown(&island.frame(1_700)), Some(Kind::Notification));
+            assert_eq!(shown(&island.frame(2_699)), Some(Kind::Notification));
+            assert_eq!(shown(&island.frame(2_700)), None);
+        }
+    }
+
+    #[test]
+    fn hover_guard_resumes_remaining_time_without_a_wake_loop() {
+        let mut island = Island::new();
+        island.upsert(expiring(Kind::Notification, 1_000));
+        island.frame(0);
+        island.set_hovered(true, 100);
+        assert_eq!(island.frame(200).wake_at, Some(300_100));
+        assert_eq!(island.frame(300_100).wake_at, Some(301_000));
+        assert_eq!(shown(&island.frame(301_000)), None);
+    }
+
+    #[test]
+    fn replacement_and_removal_discard_old_held_state() {
+        let mut island = Island::new();
+        island.set_suppressed(Suppression::DisplayOff, true, 0);
+        island.upsert_at(expiring(Kind::Notification, 1_000), 0);
+        island.upsert_at(expiring(Kind::Notification, 2_500), 500);
+        island.set_suppressed(Suppression::DisplayOff, false, 1_000);
+        assert_eq!(shown(&island.frame(2_999)), Some(Kind::Notification));
+        island.remove(Kind::Notification);
+        assert_eq!(shown(&island.frame(3_000)), None);
+    }
+
+    #[test]
+    fn completion_chime_waits_behind_critical_and_is_cancelled_on_removal() {
+        let mut island = Island::new();
+        island.start_timer(MINUTE, 0);
+        island.upsert_at(expiring(Kind::Critical, MINUTE + 500), 0);
+        island.frame(0);
+        assert!(!island.frame(MINUTE).chime);
+        assert!(island.frame(MINUTE + 500).chime);
+        assert!(!island.frame(MINUTE + 501).chime);
+
+        let mut island = Island::new();
+        island.start_timer(MINUTE, 0);
+        island.set_suppressed(Suppression::SessionLocked, true, 0);
+        assert!(!island.frame(MINUTE).chime);
+        island.remove(Kind::TimerFinished);
+        island.set_suppressed(Suppression::SessionLocked, false, MINUTE + 1);
+        assert!(!island.frame(MINUTE + 1).chime);
+    }
+
+    #[test]
+    fn completion_waits_its_full_duration_behind_a_long_critical_alert() {
+        let mut island = Island::new();
+        island.start_timer(MINUTE, 0);
+        island.upsert_at(expiring(Kind::Critical, MINUTE + 60_000), 0);
+        island.frame(0);
+        assert!(!island.frame(MINUTE).chime);
+        let frame = island.frame(MINUTE + 60_000);
+        assert_eq!(shown(&frame), Some(Kind::TimerFinished));
+        assert!(frame.chime);
+        assert!(!island.frame(MINUTE + 60_001).chime);
+        assert_eq!(
+            shown(&island.frame(MINUTE + 60_000 + TIMER_DONE_MS - 1)),
+            Some(Kind::TimerFinished)
+        );
+        assert_eq!(shown(&island.frame(MINUTE + 60_000 + TIMER_DONE_MS)), None);
+    }
+
+    #[test]
+    fn distinct_same_kind_events_get_fresh_time_and_hover_budget() {
+        for kind in [
+            Kind::Critical,
+            Kind::Notification,
+            Kind::ExternalNotification,
+            Kind::TimerFinished,
+        ] {
+            for hovered in [true, false] {
+                let mut island = Island::new();
+                island.upsert_at(expiring(kind, 1_000), 0);
+                island.frame(0);
+                island.set_hovered(true, 999);
+                island.frame(200_999);
+                if !hovered {
+                    island.set_hovered(false, 200_999);
+                }
+                island.upsert_at(expiring(kind, 202_999), 200_999);
+                island.frame(200_999);
+                if !hovered {
+                    island.set_hovered(true, 201_000);
+                    island.frame(201_000);
+                }
+                let guard = if hovered { 500_999 } else { 501_000 };
+                assert_eq!(
+                    island.frame(guard - 1).wake_at,
+                    Some(guard),
+                    "{kind:?}, hovered={hovered}"
+                );
+                island.set_hovered(false, guard - 1);
+                let expires = guard + if hovered { 1_999 } else { 1_998 };
+                assert_eq!(
+                    shown(&island.frame(expires - 1)),
+                    Some(kind),
+                    "{kind:?}, hovered={hovered}"
+                );
+                assert_eq!(
+                    shown(&island.frame(expires)),
+                    None,
+                    "{kind:?}, hovered={hovered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_timer_completion_replaces_expired_hovered_predecessor_and_chimes_once() {
+        let mut island = Island::new();
+        island.start_timer(1, 0);
+        assert!(island.frame(1).chime);
+        island.set_hovered(true, 2);
+        island.frame(300_002);
+        island.start_timer(1, 400_000);
+        let new = island.frame(400_001);
+        assert_eq!(shown(&new), Some(Kind::TimerFinished));
+        assert!(new.chime);
+        assert!(!island.frame(400_002).chime);
+    }
+
+    #[test]
+    fn new_events_replace_expired_predecessors_under_pointer() {
+        for kind in [
+            Kind::Critical,
+            Kind::Notification,
+            Kind::ExternalNotification,
+        ] {
+            let mut island = Island::new();
+            island.upsert_at(expiring(kind, 1_000), 0);
+            island.frame(0);
+            island.set_hovered(true, 100);
+            island.frame(300_100);
+            island.upsert_at(expiring(kind, 402_000), 400_000);
+            assert_eq!(shown(&island.frame(400_000)), Some(kind));
+            assert_eq!(island.frame(400_001).wake_at, Some(700_000));
+            island.set_hovered(false, 400_001);
+            assert_eq!(shown(&island.frame(402_000)), Some(kind));
+            assert_eq!(shown(&island.frame(402_001)), None);
+        }
+    }
+
+    #[test]
+    fn hovered_replacements_do_not_reset_guard_or_remaining_time() {
+        use crate::indicator::Indicator;
+        let mut island = Island::new();
+        island.upsert_at(Indicator::LowBattery { percent: 20 }.into_activity(0), 0);
+        island.frame(0);
+        island.set_hovered(true, 100);
+        island.refresh_low_battery(
+            Indicator::LowBattery { percent: 10 }.into_activity(200),
+            200,
+        );
+        assert_eq!(island.frame(200).wake_at, Some(300_100));
+        island.refresh_low_battery(
+            Indicator::LowBattery { percent: 5 }.into_activity(300_000),
+            300_000,
+        );
+        assert_eq!(island.frame(300_100).wake_at, Some(305_000));
+        island.refresh_low_battery(
+            Indicator::LowBattery { percent: 4 }.into_activity(304_000),
+            304_000,
+        );
+        assert_eq!(shown(&island.frame(305_000)), None);
+    }
+
+    #[test]
+    fn new_visible_kind_gets_a_guard_after_previous_guard_fires() {
+        let mut island = Island::new();
+        island.upsert_at(expiring(Kind::Critical, 1_000), 0);
+        island.frame(0);
+        island.set_hovered(true, 100);
+        island.upsert_at(expiring(Kind::Notification, 1_000), 200);
+        island.frame(300_100);
+        assert_eq!(shown(&island.frame(301_000)), Some(Kind::Notification));
+        assert_eq!(island.frame(301_001).wake_at, Some(601_000));
+        island.set_hovered(false, 302_000);
+        assert_eq!(shown(&island.frame(302_799)), Some(Kind::Notification));
+        assert_eq!(shown(&island.frame(302_800)), None);
+    }
+
+    #[test]
+    fn hover_budget_is_not_renewed_by_leaving_and_returning() {
+        let mut island = Island::new();
+        island.upsert_at(expiring(Kind::Notification, 100_000), 0);
+        island.frame(0);
+        island.set_hovered(true, 100);
+        island.set_hovered(false, 200_100);
+        island.set_hovered(true, 200_200);
+        assert_eq!(island.frame(200_200).wake_at, Some(300_200));
+        assert_eq!(island.frame(300_200).wake_at, Some(400_000));
+    }
+
+    #[test]
+    fn queued_external_notification_waits_behind_critical() {
+        let mut island = Island::new();
+        island.upsert_at(expiring(Kind::Critical, 10_000), 0);
+        island.frame(0);
+        island.upsert_at(expiring(Kind::ExternalNotification, 1_100), 100);
+        assert_eq!(
+            shown(&island.frame(10_000)),
+            Some(Kind::ExternalNotification)
+        );
+        assert!(island.contains(Kind::ExternalNotification));
+        assert_eq!(shown(&island.frame(11_000)), None);
+        assert!(!island.contains(Kind::ExternalNotification));
+    }
+
+    #[test]
+    fn hover_then_suppression_preserves_remaining_time() {
+        let mut island = Island::new();
+        island.upsert_at(expiring(Kind::Notification, 1_000), 0);
+        island.frame(0);
+        island.set_hovered(true, 100);
+        island.set_suppressed(Suppression::Fullscreen, true, 500);
+        island.clear_hover(500);
+        island.frame(5_000);
+        island.set_suppressed(Suppression::Fullscreen, false, 5_000);
+        island.frame(5_000);
+        assert_eq!(shown(&island.frame(5_899)), Some(Kind::Notification));
+        assert_eq!(shown(&island.frame(5_900)), None);
+    }
+
+    #[test]
+    fn hover_uses_rendered_drop_panel_not_covered_alert() {
+        let mut island = Island::new();
+        island.upsert_at(expiring(Kind::Notification, 1_000), 0);
+        island.drag_over(drop_view());
+        assert!(island.frame(0).panel.is_some());
+        island.set_hovered(true, 100);
+        assert_eq!(island.frame(100).wake_at, None);
+        island.drag_ended();
+        assert_eq!(shown(&island.frame(2_000)), Some(Kind::Notification));
+        assert_eq!(island.frame(2_001).wake_at, Some(302_000));
+    }
+
+    #[test]
+    fn clock_and_focus_completions_wait_behind_critical() {
+        let mut island = Island::new();
+        island.set_clock_timer(clock_timer(MINUTE), 0);
+        island.upsert_at(expiring(Kind::Critical, MINUTE + 60_000), 0);
+        island.frame(0);
+        assert!(!island.frame(MINUTE).chime);
+        let frame = island.frame(MINUTE + 60_000);
+        assert_eq!(shown(&frame), Some(Kind::ClockTimerFinished));
+        assert!(!frame.chime);
+
+        let mut island = Island::new();
+        island.set_focus(focus(MINUTE, MINUTE), 0);
+        island.upsert_at(expiring(Kind::Critical, MINUTE + 60_000), 0);
+        island.frame(0);
+        assert!(!island.frame(MINUTE).chime);
+        let frame = island.frame(MINUTE + 60_000);
+        assert_eq!(shown(&frame), Some(Kind::FocusFinished));
+        assert!(frame.chime);
+        assert!(!island.frame(MINUTE + 60_001).chime);
+    }
+
+    #[test]
     fn transients_still_expire_while_suppressed() {
         let mut island = Island::new();
         island.upsert(expiring(Kind::Alert, 1_000));
-        island.set_suppressed(Suppression::Fullscreen, true);
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
         assert_eq!(island.frame(0).wake_at, Some(1_000));
         island.frame(1_000);
-        island.set_suppressed(Suppression::Fullscreen, false);
+        island.set_suppressed(Suppression::Fullscreen, false, 0);
         assert_eq!(island.frame(1_000).presentation, Presentation::Hidden);
     }
 
