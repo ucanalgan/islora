@@ -631,7 +631,7 @@ impl Island {
         if !refresh && self.hover_kind == Some(kind) {
             self.set_hover_target(None, now);
         }
-        if !refresh || self.visible_kind != Some(kind) {
+        if !refresh {
             self.hover_used.retain(|(k, _)| *k != kind);
         }
         let old_expiry = self
@@ -2948,6 +2948,27 @@ mod tests {
             304_000,
         );
         assert_eq!(shown(&island.frame(305_000)), None);
+    }
+
+    #[test]
+    fn low_battery_refresh_while_hidden_preserves_hover_budget() {
+        use crate::indicator::Indicator;
+        let mut island = Island::new();
+        island.upsert_at(Indicator::LowBattery { percent: 20 }.into_activity(0), 0);
+        island.frame(0);
+        island.set_hovered(true, 100);
+        island.set_suppressed(Suppression::Fullscreen, true, 200_100);
+        island.clear_hover(200_100);
+        island.frame(200_100);
+        island.refresh_low_battery(
+            Indicator::LowBattery { percent: 10 }.into_activity(201_000),
+            201_000,
+        );
+        island.set_suppressed(Suppression::Fullscreen, false, 202_000);
+        assert_eq!(shown(&island.frame(202_000)), Some(Kind::Critical));
+        island.set_hovered(true, 202_100);
+        assert_eq!(island.frame(202_100).wake_at, Some(302_100));
+        assert_eq!(shown(&island.frame(302_100)), Some(Kind::Critical));
     }
 
     #[test]
