@@ -16,6 +16,7 @@ pub struct Appearance {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemIndicators {
     pub indicator_style: Option<IndicatorStyle>,
+    pub suppress_native_osd: Option<bool>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MusicPlayer {
@@ -100,6 +101,7 @@ impl Settings {
                 indicator_style: IndicatorStyle::ALL
                     .into_iter()
                     .find(|v| indicator.as_deref() == Some(v.setting())),
+                suppress_native_osd: boolean(text, "suppress_native_osd"),
             },
             music: MusicPlayer {
                 media_layout: MediaLayout::ALL
@@ -174,6 +176,11 @@ impl Appearance {
     }
     pub fn visible_idle(&self) -> bool {
         self.visible_idle.unwrap_or(false)
+    }
+}
+impl SystemIndicators {
+    pub fn suppress_native_osd(&self) -> bool {
+        self.suppress_native_osd.unwrap_or(false)
     }
 }
 impl MusicPlayer {
@@ -336,7 +343,7 @@ impl Feature {
     pub fn keys(self) -> &'static [&'static str] {
         match self {
             Self::Appearance => &["island_style", "material", "reduced_motion", "visible_idle"],
-            Self::SystemIndicators => &["indicator_style"],
+            Self::SystemIndicators => &["indicator_style", "suppress_native_osd"],
             Self::MusicPlayer => &[
                 "media_layout",
                 "sound_wave",

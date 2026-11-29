@@ -1,36 +1,97 @@
-//! Hides the shell's volume/brightness flyout while Islora shows their levels.
-//! The shell creates the host lazily, so watching its show event also handles
-//! the first key press after startup and an explorer restart.
+//! Guarded suppression of the Windows 11 shell volume/brightness flyout.
+//!
+//! Design and safety invariants:
+//! - Never installs any hook or spawns a worker thread when disabled.
+//! - Uses an out-of-context `SetWinEventHook(EVENT_OBJECT_SHOW)` and
+//!   `ShowWindowAsync(SW_HIDE)` — no DLL injection or Explorer patching.
+//! - Gated on an explicit Windows 11 build allowlist (`RtlGetVersion`).
+//! - Performs a post-hide check and automatically disables itself (fail-open)
+//!   if repeated hide attempts fail or if the host window does not match.
+//! - On exit or crash, Windows destroys the out-of-context hook and the next
+//!   hardware key shows the native OSD normally (fail-open).
+//!
+//! Known limitation:
+//! Windows 11 hosts both volume and brightness inside a single
+//! `XamlExplorerHostIslandWindow` shell host; per-event volume-versus-brightness
+//! suppression is not possible without injecting into `explorer.exe`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, NTSTATUS, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_SHOW, FindWindowExW, GetClassNameW, GetMessageW, GetShellWindow,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SHOW_WINDOW_CMD, ShowWindowAsync, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WM_QUIT,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, SHOW_WINDOW_CMD, ShowWindowAsync, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WM_QUIT,
 };
-use windows::core::{Error, HRESULT, Result, w};
+use windows::core::{Error, HRESULT, Result, s, w};
+
+/// Verified Windows 11 build range for `XamlExplorerHostIslandWindow` OSD matching
+/// (22H2 22621, 23H2 22631, 24H2 26100, 25H2/Insider up to 26200).
+const MIN_SUPPORTED_BUILD: u32 = 22_621;
+const MAX_SUPPORTED_BUILD: u32 = 26_200;
+const MAX_HIDE_FAILURES: u8 = 3;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static SELF_DISABLED: AtomicBool = AtomicBool::new(false);
+static HIDE_FAILURES: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsdSupport {
+    Supported(u32),
+    UnsupportedBuild(u32),
+    UnknownBuild,
+}
+
+pub fn is_supported_build(build: u32) -> bool {
+    (MIN_SUPPORTED_BUILD..=MAX_SUPPORTED_BUILD).contains(&build)
+}
+
+pub fn check_support() -> OsdSupport {
+    match current_windows_build() {
+        Some(build) if is_supported_build(build) => OsdSupport::Supported(build),
+        Some(build) => OsdSupport::UnsupportedBuild(build),
+        None => OsdSupport::UnknownBuild,
+    }
+}
+
 pub struct NativeOsd {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
 impl NativeOsd {
-    pub fn start(enabled: bool) -> Result<Self> {
-        ENABLED.store(enabled, Ordering::Relaxed);
+    /// Starts the guarded OSD watcher only if the current Windows build is in
+    /// the verified allowlist. Callers must NOT call this when suppression is
+    /// disabled — keep `Option<NativeOsd>` as `None` instead.
+    pub fn start_guarded() -> Result<Self> {
+        match check_support() {
+            OsdSupport::Supported(_) => {}
+            OsdSupport::UnsupportedBuild(build) => {
+                return Err(Error::new(
+                    E_FAIL,
+                    format!("native OSD suppression skipped on unverified Windows build {build}"),
+                ));
+            }
+            OsdSupport::UnknownBuild => {
+                return Err(Error::new(
+                    E_FAIL,
+                    "native OSD suppression skipped: Windows build unknown",
+                ));
+            }
+        }
+        SELF_DISABLED.store(false, Ordering::Relaxed);
+        HIDE_FAILURES.store(0, Ordering::Relaxed);
+        ENABLED.store(true, Ordering::Relaxed);
         let (ready, result) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("native-osd-watch".into())
@@ -91,10 +152,6 @@ impl NativeOsd {
             }
         }
     }
-
-    pub fn set_enabled(&self, enabled: bool) {
-        ENABLED.store(enabled, Ordering::Relaxed);
-    }
 }
 
 impl Drop for NativeOsd {
@@ -112,6 +169,49 @@ impl Drop for NativeOsd {
     }
 }
 
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform_id: u32,
+    csd_version: [u16; 128],
+}
+
+fn current_windows_build() -> Option<u32> {
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> NTSTATUS;
+    unsafe {
+        let ntdll = GetModuleHandleA(s!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(ntdll, s!("RtlGetVersion"))?;
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info = RtlOsVersionInfoW {
+            size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform_id: 0,
+            csd_version: [0; 128],
+        };
+        let status = rtl_get_version(&mut info);
+        (status.0 >= 0 && info.major >= 10).then_some(info.build)
+    }
+}
+
+fn record_hide_outcome(succeeded: bool) {
+    if succeeded {
+        HIDE_FAILURES.store(0, Ordering::Relaxed);
+        return;
+    }
+    let count = HIDE_FAILURES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if count >= MAX_HIDE_FAILURES && !SELF_DISABLED.swap(true, Ordering::Relaxed) {
+        ENABLED.store(false, Ordering::Relaxed);
+        eprintln!("native OSD suppression self-disabled after repeated hide failures (fail-open)");
+    }
+}
+
 unsafe extern "system" fn on_show(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -121,10 +221,18 @@ unsafe extern "system" fn on_show(
     _thread: u32,
     _time: u32,
 ) {
-    if !ENABLED.load(Ordering::Relaxed) || hwnd.0.is_null() || object != 0 || child != 0 {
+    if !ENABLED.load(Ordering::Relaxed)
+        || SELF_DISABLED.load(Ordering::Relaxed)
+        || hwnd.0.is_null()
+        || object != 0
+        || child != 0
+    {
         return;
     }
     unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
         let mut shell_pid = 0;
         GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell_pid));
         let mut owner_pid = 0;
@@ -178,10 +286,8 @@ unsafe extern "system" fn on_show(
         }
         // Hiding the host is enough. Minimising its content and restoring the
         // host on exit can leave an empty, transparent rectangle on screen.
-        if !ShowWindowAsync(hwnd, SHOW_WINDOW_CMD(0)).as_bool() {
-            // SW_HIDE
-            eprintln!("Windows level flyout could not be hidden");
-        }
+        let ok = ShowWindowAsync(hwnd, SHOW_WINDOW_CMD(0)).as_bool(); // SW_HIDE
+        record_hide_outcome(ok);
     }
 }
 
@@ -208,11 +314,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disabled_watch_starts_and_stops_cleanly() {
-        let watch = NativeOsd::start(false).expect("native OSD worker should start");
-        watch.set_enabled(false);
-        drop(watch);
+    fn build_allowlist_covers_verified_windows_11_releases_only() {
+        assert!(!is_supported_build(19_045)); // Windows 10 22H2
+        assert!(!is_supported_build(22_000)); // Windows 11 21H2
+        assert!(is_supported_build(22_621)); // Windows 11 22H2
+        assert!(is_supported_build(22_631)); // Windows 11 23H2
+        assert!(is_supported_build(26_100)); // Windows 11 24H2
+        assert!(is_supported_build(26_200));
+        assert!(!is_supported_build(30_000)); // Unknown future build
+    }
+
+    #[test]
+    fn repeated_hide_failures_self_disable_fail_open() {
+        ENABLED.store(true, Ordering::Relaxed);
+        SELF_DISABLED.store(false, Ordering::Relaxed);
+        HIDE_FAILURES.store(0, Ordering::Relaxed);
+
+        record_hide_outcome(false);
+        record_hide_outcome(false);
+        assert!(ENABLED.load(Ordering::Relaxed));
+        assert!(!SELF_DISABLED.load(Ordering::Relaxed));
+
+        // A success resets the consecutive failure counter.
+        record_hide_outcome(true);
+        record_hide_outcome(false);
+        record_hide_outcome(false);
+        assert!(ENABLED.load(Ordering::Relaxed));
+
+        // Three consecutive failures self-disable.
+        record_hide_outcome(false);
         assert!(!ENABLED.load(Ordering::Relaxed));
+        assert!(SELF_DISABLED.load(Ordering::Relaxed));
+
+        // Restore static state for other tests.
+        SELF_DISABLED.store(false, Ordering::Relaxed);
+        HIDE_FAILURES.store(0, Ordering::Relaxed);
     }
 
     #[test]

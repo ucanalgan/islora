@@ -217,6 +217,7 @@ struct App {
     tray: Tray,
     _presence: Presence,
     native_osd: Option<native_osd::NativeOsd>,
+    suppress_native_osd: bool,
     fullscreen: FullscreenWatch,
     /// Whether the island is out of the way for a full screen app right now.
     out_for_fullscreen: bool,
@@ -400,7 +401,8 @@ pub fn run() -> Result<()> {
         stored_windows_notifications() && !std::env::args().any(|a| a == "--no-real-notices");
     // The shell uses one host for both levels, while brightness event delivery
     // is not guaranteed for every display. Leave Windows' fallback available.
-    let native_osd = optional("Windows level flyout", native_osd::NativeOsd::start(false));
+    let suppress_native_osd = stored_suppress_native_osd();
+    let native_osd = None;
 
     let mut island = Island::new();
     if std::env::args().any(|a| a == "--local-timers") {
@@ -454,6 +456,7 @@ pub fn run() -> Result<()> {
         tray,
         _presence: presence,
         native_osd,
+        suppress_native_osd,
         fullscreen: fullscreen_watch,
         out_for_fullscreen: fullscreen_watch.active(),
         settings: None,
@@ -550,6 +553,7 @@ pub fn run() -> Result<()> {
     app.apply_material();
     app.island.set_visible_idle(app.visible_idle);
     app.sync_load_timer();
+    app.update_native_osd();
     app.notification_queue.set_muted(app.muted_apps.clone());
     app.notification_queue
         .set_high_priority(stored_high_priority_apps());
@@ -1804,6 +1808,7 @@ impl App {
                 clear_external_notification(&mut self.island, &mut self.active_notification);
             }
         }
+        self.suppress_native_osd = stored_suppress_native_osd();
         self.update_native_osd();
         self.sync_load_timer();
         self.calendar.set_address(calendar_address());
@@ -2393,6 +2398,7 @@ impl App {
     fn toggle_notice(&mut self, name: &str) {
         let previous = self.notices_off.clone();
         self.notices_off = toggled_notice(&self.notices_off, name);
+        self.suppress_native_osd = stored_suppress_native_osd();
         self.update_native_osd();
         self.sync_load_timer();
         self.island
@@ -2445,9 +2451,19 @@ impl App {
         }
     }
 
-    fn update_native_osd(&self) {
-        if let Some(osd) = &self.native_osd {
-            osd.set_enabled(false);
+    fn update_native_osd(&mut self) {
+        let want = !self.quiet
+            && self.suppress_native_osd
+            && (!self.is_turned_off("volume") || !self.is_turned_off("brightness"));
+        if want {
+            if self.native_osd.is_none() {
+                self.native_osd = optional(
+                    "Windows level flyout",
+                    native_osd::NativeOsd::start_guarded(),
+                );
+            }
+        } else {
+            self.native_osd = None;
         }
     }
 
@@ -3920,6 +3936,14 @@ fn stored_visible_idle() -> bool {
         island_core::settings::Settings::read(&text)
             .appearance
             .visible_idle()
+    })
+}
+
+fn stored_suppress_native_osd() -> bool {
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .indicators
+            .suppress_native_osd()
     })
 }
 
