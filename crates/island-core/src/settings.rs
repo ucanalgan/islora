@@ -6,12 +6,125 @@ use crate::layout::{
 };
 use crate::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 
+/// Theme for the Settings window, separate from the Island's own material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTheme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl SettingsTheme {
+    pub const ALL: [Self; 3] = [Self::System, Self::Dark, Self::Light];
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Sistem",
+            Self::Dark => "Koyu",
+            Self::Light => "Açık",
+        }
+    }
+}
+
+/// Source indicator for a single setting (Smart Override Indicators).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreferenceSource {
+    Default,
+    Custom,
+    Automatic,
+}
+
+impl PreferenceSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Varsayılan",
+            Self::Custom => "Özel",
+            Self::Automatic => "Otomatik",
+        }
+    }
+}
+
+pub fn preference_source(explicit: bool, constrained: bool) -> PreferenceSource {
+    if constrained {
+        PreferenceSource::Automatic
+    } else if explicit {
+        PreferenceSource::Custom
+    } else {
+        PreferenceSource::Default
+    }
+}
+
+/// User-facing health state derived from the configuration engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthState {
+    Healthy,
+    Limited,
+    ReadOnly,
+    RecoveryRequired,
+}
+
+impl HealthState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Healthy => "Sağlıklı",
+            Self::Limited => "Kısıtlı",
+            Self::ReadOnly => "Salt okunur",
+            Self::RecoveryRequired => "Kurtarma gerekli",
+        }
+    }
+}
+
+/// Rectangle in screen pixels for Settings window state persistence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl WindowBounds {
+    /// Clamps a saved window rectangle so it always remains visible and usable
+    /// inside `work_area` after monitor removal, resolution, or DPI changes.
+    pub fn clamp_to_work_area(
+        self,
+        work_area: WindowBounds,
+        min_width: i32,
+        min_height: i32,
+    ) -> WindowBounds {
+        let max_w = work_area.width.max(1);
+        let max_h = work_area.height.max(1);
+        let width = self.width.clamp(min_width.min(max_w), max_w);
+        let height = self.height.clamp(min_height.min(max_h), max_h);
+        let max_x = work_area.x + work_area.width - width;
+        let max_y = work_area.y + work_area.height - height;
+        let x = self.x.clamp(work_area.x, max_x.max(work_area.x));
+        let y = self.y.clamp(work_area.y, max_y.max(work_area.y));
+        WindowBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Appearance {
     pub island_style: Option<IslandStyle>,
     pub material: Option<Material>,
     pub reduced_motion: Option<bool>,
     pub visible_idle: Option<bool>,
+    pub settings_theme: Option<SettingsTheme>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemIndicators {
@@ -84,6 +197,7 @@ fn list(text: &str, key: &str) -> Option<Vec<String>> {
 }
 impl Settings {
     pub fn read(text: &str) -> Self {
+        let settings_theme = config::read_value(text, "settings_theme");
         let indicator = config::read_value(text, "indicator_style");
         let media = config::read_value(text, "media_layout");
         let wave = config::read_value(text, "wave_style");
@@ -97,6 +211,9 @@ impl Settings {
                 material: config::read_material(text),
                 reduced_motion: boolean(text, "reduced_motion"),
                 visible_idle: boolean(text, "visible_idle"),
+                settings_theme: SettingsTheme::ALL
+                    .into_iter()
+                    .find(|v| settings_theme.as_deref() == Some(v.setting())),
             },
             indicators: SystemIndicators {
                 indicator_style: IndicatorStyle::ALL
@@ -178,6 +295,9 @@ impl Appearance {
     }
     pub fn visible_idle(&self) -> bool {
         self.visible_idle.unwrap_or(false)
+    }
+    pub fn settings_theme(&self) -> SettingsTheme {
+        self.settings_theme.unwrap_or_default()
     }
 }
 impl SystemIndicators {
@@ -344,7 +464,13 @@ impl Feature {
     ];
     pub fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Appearance => &["island_style", "material", "reduced_motion", "visible_idle"],
+            Self::Appearance => &[
+                "island_style",
+                "material",
+                "reduced_motion",
+                "visible_idle",
+                "settings_theme",
+            ],
             Self::SystemIndicators => &["indicator_style", "suppress_native_osd"],
             Self::MusicPlayer => &[
                 "media_layout",
@@ -533,5 +659,67 @@ mod tests {
             MediaLayout::Informative
         );
         assert!(all.contains("token=secret#x"));
+    }
+
+    #[test]
+    fn settings_theme_round_trips_and_defaults_to_system() {
+        assert_eq!(
+            Settings::read("").appearance.settings_theme(),
+            SettingsTheme::System
+        );
+        for theme in SettingsTheme::ALL {
+            let text = format!("settings_theme = \"{}\"\n", theme.setting());
+            assert_eq!(Settings::read(&text).appearance.settings_theme, Some(theme));
+            assert_eq!(Settings::read(&text).appearance.settings_theme(), theme);
+        }
+        assert_eq!(
+            Settings::read("settings_theme = \"neon\"")
+                .appearance
+                .settings_theme,
+            None
+        );
+    }
+
+    #[test]
+    fn preference_source_prioritizes_runtime_constraint_over_override() {
+        assert_eq!(preference_source(false, false), PreferenceSource::Default);
+        assert_eq!(preference_source(true, false), PreferenceSource::Custom);
+        assert_eq!(preference_source(false, true), PreferenceSource::Automatic);
+        assert_eq!(preference_source(true, true), PreferenceSource::Automatic);
+    }
+
+    #[test]
+    fn window_bounds_clamp_keeps_window_inside_work_area() {
+        let work = WindowBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let offscreen = WindowBounds {
+            x: 3200,
+            y: -200,
+            width: 2400,
+            height: 300,
+        };
+        let clamped = offscreen.clamp_to_work_area(work, 520, 420);
+        assert_eq!(
+            clamped,
+            WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 420,
+            }
+        );
+
+        let tiny_work = WindowBounds {
+            x: 100,
+            y: 50,
+            width: 400,
+            height: 300,
+        };
+        let clamped_tiny = offscreen.clamp_to_work_area(tiny_work, 520, 420);
+        assert_eq!(clamped_tiny, tiny_work);
     }
 }
