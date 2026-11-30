@@ -380,6 +380,17 @@ impl SettingsWindow {
         }
     }
 
+    pub fn address_has_focus(&self) -> bool {
+        self.focus == Some(Focus::Address)
+            || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.address }
+    }
+
+    pub fn leave_address_focus(&mut self) {
+        self.focus = None;
+        self.take_focus();
+        self.repaint();
+    }
+
     /// The colours of the address box, which Windows asks for on every paint of it.
     pub fn color_field(&self, dc: HDC) -> LRESULT {
         unsafe {

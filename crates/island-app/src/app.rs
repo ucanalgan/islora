@@ -177,7 +177,9 @@ thread_local! {
 /// Runs `f` on the app unless it is already borrowed. Win32 delivers some
 /// messages synchronously from inside calls the app itself makes.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+    let result = APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f));
+    settings::flush_pending_errors();
+    result
 }
 
 /// What the expanded pill shows, which decides what a click on it means.
@@ -259,6 +261,8 @@ struct App {
     notification_source: Option<NotificationSource>,
     active_notification: Option<Notice>,
     notification_note: Option<&'static str>,
+    confirm_action: Option<Action>,
+    escape_warned_calendar: bool,
     shown_notification: bool,
     /// Until when news about the network is left unsaid.
     network_quiet_until: Millis,
@@ -504,6 +508,8 @@ pub fn run() -> Result<()> {
             }),
         active_notification: None,
         notification_note: None,
+        confirm_action: None,
+        escape_warned_calendar: false,
         shown_notification: false,
         network_quiet_until: 0,
         clipboard_quiet_until: 0,
@@ -1954,6 +1960,7 @@ impl App {
             demo_running: self.demo_step.is_some(),
             calendar_note: None,
             notification_note: self.notification_note,
+            confirm_action: self.confirm_action,
             config_status: config_store::snapshot()
                 .and_then(|s| {
                     config_notice::status(
@@ -1996,12 +2003,48 @@ impl App {
         }
     }
 
+    fn on_settings_escape(&mut self) -> bool {
+        let Some(window) = &mut self.settings else {
+            return true;
+        };
+        if window.address_has_focus() {
+            window.leave_address_focus();
+            self.escape_warned_calendar = false;
+            return false;
+        }
+        let page = window.state().page;
+        if page == Page::Calendar {
+            let typed = window.address();
+            let saved = calendar_address().unwrap_or_default();
+            if typed != saved && !self.escape_warned_calendar {
+                self.escape_warned_calendar = true;
+                let state = SettingsState {
+                    calendar_note: Some(
+                        "Kaydedilmemiş takvim adresi var; kapatmak için tekrar Esc'ye basın",
+                    ),
+                    ..self.settings_state(page)
+                };
+                if let Some(window) = &mut self.settings {
+                    window.update(state);
+                }
+                return false;
+            }
+        }
+        self.confirm_action = None;
+        self.escape_warned_calendar = false;
+        true
+    }
+
     /// Every change takes effect at once, and the window then shows what is true.
     fn on_settings_action(&mut self, action: Action) {
         let Some(mut page) = self.settings.as_ref().map(|window| window.state().page) else {
             return;
         };
         let mut calendar_note = None;
+        self.escape_warned_calendar = false;
+        if self.confirm_action.is_some() && self.confirm_action != Some(action) {
+            self.confirm_action = None;
+        }
         match action {
             Action::Open(chosen) => page = chosen,
             Action::Material(material) => self.choose_material(material),
@@ -2284,15 +2327,20 @@ impl App {
                 );
             }
             Action::ClearMutedApps => {
-                let previous = self.muted_apps.clone();
-                let previous_queue = self.notification_queue.clone();
-                self.muted_apps.clear();
-                self.notification_queue.set_muted(Vec::new());
-                settings::persist_or_rollback("muted_apps", "", || {
-                    self.muted_apps = previous;
-                    self.notification_queue = previous_queue;
-                    true
-                });
+                if self.confirm_action != Some(Action::ClearMutedApps) {
+                    self.confirm_action = Some(Action::ClearMutedApps);
+                } else {
+                    self.confirm_action = None;
+                    let previous = self.muted_apps.clone();
+                    let previous_queue = self.notification_queue.clone();
+                    self.muted_apps.clear();
+                    self.notification_queue.set_muted(Vec::new());
+                    settings::persist_or_rollback("muted_apps", "", || {
+                        self.muted_apps = previous;
+                        self.notification_queue = previous_queue;
+                        true
+                    });
+                }
             }
             Action::Preset { index, longer } => {
                 let mut presets = self.island.presets();
@@ -4336,10 +4384,15 @@ unsafe extern "system" fn island_proc(
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            let repeated = (lparam.0 & (1 << 30)) != 0;
+            if repeated && matches!(key, VK_SPACE | VK_RETURN) {
+                return LRESULT(0);
+            }
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             if with_app(|app| {
                 if app.island.quick_controls().is_some() {
-                    app.on_quick_controls_key(VIRTUAL_KEY(wparam.0 as u16), shift);
+                    app.on_quick_controls_key(key, shift);
                     true
                 } else {
                     false
@@ -4627,12 +4680,22 @@ unsafe extern "system" fn settings_proc(
                 return brush;
             }
         }
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+            let repeated = (lparam.0 & (1 << 30)) != 0;
+            if !repeated && with_app(App::on_settings_escape) != Some(false) {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
         WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            let repeated = (lparam.0 & (1 << 30)) != 0;
+            if repeated && matches!(key, VK_SPACE | VK_RETURN) {
+                return LRESULT(0);
+            }
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-            with_app(|app| app.on_settings_key(VIRTUAL_KEY(wparam.0 as u16), shift));
+            with_app(|app| app.on_settings_key(key, shift));
             return LRESULT(0);
         }
         WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && wparam.0 == hwnd.0 as usize => {

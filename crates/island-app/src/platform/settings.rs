@@ -530,11 +530,42 @@ pub(crate) fn report_persistence_failure(failure: SaveFailure) {
     report_error(persistence_failure_message(failure));
 }
 
+const MAX_PENDING_ERRORS: usize = 8;
+
+thread_local! {
+    static PENDING_ERRORS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queues a modal error message to be shown once the caller releases any
+/// active `App` borrow, preventing Win32 modal message-pump re-entrancy.
 pub fn report_error(message: &str) {
+    PENDING_ERRORS.with(|slot| {
+        let mut queue = slot.borrow_mut();
+        if queue.len() < MAX_PENDING_ERRORS && !queue.iter().any(|existing| existing == message) {
+            queue.push(message.to_owned());
+        }
+    });
+}
+
+/// Displays any queued error dialogs. Call only outside `APP` borrows.
+pub fn flush_pending_errors() {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    unsafe {
-        let message = HSTRING::from(message);
-        MessageBoxW(None, &message, w!("Islora"), MB_OK | MB_ICONERROR);
+    loop {
+        let next = PENDING_ERRORS.with(|slot| {
+            let mut queue = slot.borrow_mut();
+            if queue.is_empty() {
+                None
+            } else {
+                Some(queue.remove(0))
+            }
+        });
+        let Some(message) = next else {
+            break;
+        };
+        unsafe {
+            let message = HSTRING::from(message);
+            MessageBoxW(None, &message, w!("Islora"), MB_OK | MB_ICONERROR);
+        }
     }
 }
 

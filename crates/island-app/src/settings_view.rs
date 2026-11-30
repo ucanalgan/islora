@@ -201,6 +201,8 @@ pub struct SettingsState {
     pub calendar_note: Option<&'static str>,
     /// Access denial or worker failure for Windows notifications, if any.
     pub notification_note: Option<&'static str>,
+    /// Action waiting for a second click/press to confirm a destructive reset.
+    pub confirm_action: Option<Action>,
     /// What is wrong with the settings file and what to do, two lines; None while settings work normally.
     pub config_status: Option<(&'static str, &'static str)>,
 }
@@ -642,12 +644,12 @@ fn notices(view: &mut View, state: &SettingsState) {
             width: 210.0,
             height: 36.0,
         };
-        view.control(
-            Action::ClearMutedApps,
-            Look::Button,
-            clear,
-            format!("Sessiz uygulamaları sıfırla ({})", state.muted_app_count),
-        );
+        let label = if state.confirm_action == Some(Action::ClearMutedApps) {
+            format!("Sıfırlamayı onayla ({})", state.muted_app_count)
+        } else {
+            format!("Sessiz uygulamaları sıfırla ({})", state.muted_app_count)
+        };
+        view.control(Action::ClearMutedApps, Look::Button, clear, label);
     }
     view.caption(
         state.notification_note.unwrap_or(
@@ -949,6 +951,7 @@ mod tests {
             demo_running: false,
             calendar_note: Some("Kaydedildi"),
             notification_note: None,
+            confirm_action: None,
             config_status: None,
         }
     }
