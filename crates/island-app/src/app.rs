@@ -231,8 +231,10 @@ fn read_bounded_backup(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     let result = APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f));
-    settings::flush_pending_errors();
-    flush_pending_file_dialog();
+    if result.is_some() {
+        settings::flush_pending_errors();
+        flush_pending_file_dialog();
+    }
     result
 }
 
@@ -1905,6 +1907,7 @@ impl App {
     }
 
     fn reload(&mut self) {
+        self.preview_restore = None;
         let outcome = config_store::reload();
         self.migration_report = report_after_reload(self.migration_report.take(), &outcome);
         apply_settings(&mut self.island);
@@ -2189,6 +2192,9 @@ impl App {
                         BackupError::UnsupportedKey(_) => {
                             "Yedek desteklenmeyen veya taşınamaz bir anahtar içeriyor."
                         }
+                        BackupError::InvalidValue(_) => {
+                            "Yedek geçersiz veya yasaklı karakter içeren bir değer barındırıyor."
+                        }
                     };
                     self.backup_note = Some(msg.to_owned());
                 }
@@ -2300,14 +2306,22 @@ impl App {
         self.refresh();
     }
 
-    fn clear_settings_preview(&mut self) {
+    fn restore_settings_preview_visuals(&mut self) -> bool {
         if let Some(saved) = self.preview_restore.take() {
             self.apply_visual_state(saved);
-            if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
-                let state = self.settings_state(page);
-                if let Some(window) = &mut self.settings {
-                    window.update(state);
-                }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_settings_preview(&mut self) {
+        if self.restore_settings_preview_visuals()
+            && let Some(page) = self.settings.as_ref().map(|w| w.state().page)
+        {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
             }
         }
     }
@@ -2385,7 +2399,7 @@ impl App {
                     }
                 }
             }
-            Action::SearchJump(section) => {
+            Action::SearchJump { section, .. } => {
                 page = Page::from_section(section);
                 self.last_settings_page = page;
                 self.search_query.clear();
@@ -2762,7 +2776,7 @@ impl App {
                     .settings
                     .as_ref()
                     .map_or(self.island_window, SettingsWindow::hwnd);
-                let (default_name, _) = crate::platform::file_dialog::backup_timestamps();
+                let default_name = crate::platform::file_dialog::backup_filename();
                 let current = config_store::text().unwrap_or_default();
                 let json = island_core::backup::export_json(&current);
                 queue_file_dialog(PendingFileDialog::Export {
@@ -2813,6 +2827,9 @@ impl App {
                 } else {
                     self.confirm_action = None;
                     if settings::transform_or_report(island_core::settings::reset_all) {
+                        if autostart::is_on() {
+                            let _ = autostart::set(false);
+                        }
                         self.reload();
                     }
                 }
@@ -5138,6 +5155,12 @@ unsafe extern "system" fn island_proc(
                         tray.follow_theme();
                     }
                     app.apply_material();
+                    if let Some(page) = app.settings.as_ref().map(|w| w.state().page) {
+                        let state = app.settings_state(page);
+                        if let Some(window) = &mut app.settings {
+                            window.update(state);
+                        }
+                    }
                 });
             }
         }
@@ -5209,6 +5232,20 @@ unsafe extern "system" fn settings_proc(
             let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if control_id == settings_window::SEARCH_CONTROL_ID && notify == EN_CHANGE {
                 with_app(App::on_settings_search_changed);
+            } else if notify == EN_SETFOCUS {
+                if control_id == settings_window::SEARCH_CONTROL_ID {
+                    with_app(|app| {
+                        app.settings
+                            .as_mut()
+                            .map(|w| w.on_edit_focus(crate::settings_view::Focus::Search))
+                    });
+                } else if control_id == settings_window::ADDRESS_CONTROL_ID {
+                    with_app(|app| {
+                        app.settings
+                            .as_mut()
+                            .map(|w| w.on_edit_focus(crate::settings_view::Focus::Address))
+                    });
+                }
             }
         }
         WM_CTLCOLOREDIT => {
@@ -5284,7 +5321,9 @@ unsafe extern "system" fn settings_proc(
         }
         WM_DESTROY => {
             with_app(|app| {
-                app.clear_settings_preview();
+                app.restore_settings_preview_visuals();
+                app.confirm_action = None;
+                app.escape_warned_calendar = false;
                 app.search_query.clear();
                 app.pending_import = None;
                 app.backup_note = None;

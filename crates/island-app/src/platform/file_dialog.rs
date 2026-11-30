@@ -6,7 +6,10 @@
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -15,22 +18,37 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-/// Default timestamped backup filename (`islora-settings-YYYY-MM-DD-HHMM.json`)
-/// and ISO-8601 local timestamp (`YYYY-MM-DDTHH:MM:SS`).
-pub fn backup_timestamps() -> (String, String) {
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Default timestamped backup filename (`islora-settings-YYYY-MM-DD-HHMM.json`).
+pub fn backup_filename() -> String {
     let st = unsafe { GetLocalTime() };
-    let filename = format!(
-        "islora-settings-{:04}-{:02}-{:02}-{:02}{:02}.json",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
-    );
-    let iso = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    );
-    (filename, iso)
+    island_core::backup::suggested_filename(
+        i32::from(st.wYear),
+        u32::from(st.wMonth),
+        u32::from(st.wDay),
+        u32::from(st.wHour),
+        u32::from(st.wMinute),
+    )
 }
 
 pub fn pick_save_json(owner: HWND, default_name: &str) -> Option<PathBuf> {
+    let _com = ComGuard::init();
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -55,6 +73,7 @@ pub fn pick_save_json(owner: HWND, default_name: &str) -> Option<PathBuf> {
 }
 
 pub fn pick_open_json(owner: HWND) -> Option<PathBuf> {
+    let _com = ComGuard::init();
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;

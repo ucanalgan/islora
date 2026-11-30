@@ -12,7 +12,7 @@ Settings are written to the same `config.toml`, with a synced draft and backup. 
 
 | Owner | Keys | Default or fallback |
 | --- | --- | --- |
-| Appearance | `island_style`, `material`, `reduced_motion`, `visible_idle` | island, black, off, off |
+| Appearance | `island_style`, `material`, `reduced_motion`, `visible_idle`, `settings_theme` | island, black, off, off, system |
 | System Indicators | `indicator_style`, `suppress_native_osd` | edge or legacy density, off |
 | Music Player | `media_layout`, `sound_wave`, `wave_style`, `wave_shape`, `wave_pattern` | standard or legacy density, on, normal, fluid_wave, drift |
 | Activities | `task_layout`, `progress_style`, `timer_presets`, `start_mode` | bubble, ring, 5/10/15/25 minutes, focus |
@@ -45,4 +45,4 @@ The shared save helper reports whether rollback succeeded; it does not claim a c
 
 The writer syncs a draft, creates a synced backup copy, then replaces the primary file using the platform's rename behavior. Interrupted-write recovery uses the backup when the primary is absent. This is not a guarantee against every power-loss or filesystem failure. Tests cover draft/backup failures without changing the primary, missing paths, recovery, save and rollback outcomes, shared start-mode logic, and wave constraint precedence. The tests do not exercise actual Windows UI, registry, display devices, consent, or every low-level write/sync failure; these require manual verification or additional fault injection.
 
-Step 3 owns migration; Step 4 owns reset controls and confirmations; future media and wave designs remain separate work.
+Step 3 owns migration; Step 4 (Phase E) delivers the 7-section resizable Settings UI (`Görünüm`, `Sistem Göstergeleri`, `Müzik Çalar`, `Etkinlikler`, `Sistem ve Bildirimler`, `Hızlı Kontroller`, `Genel`), collapsible sidebar (`< 680 DIP`), `System`/`Dark`/`Light` Settings theme, local ranked search (`island_core::settings_search`), Smart Override Indicators (`Varsayılan`/`Özel`/`Otomatik`), live hover try-and-commit previews, two-step confirmed per-feature and reset-all controls, Adaptive Health Dashboard, and SHA-256 verified portable JSON backup / Smart Merge restore (`island_core::backup`, excluding `calendar_ics_url`, `monitor`, and `autostart`).

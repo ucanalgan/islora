@@ -221,7 +221,7 @@ pub enum Action {
     ImportBackup,
     ConfirmImport,
     CancelImport,
-    SearchJump(Section),
+    SearchJump { section: Section, key: &'static str },
     ClearSearch,
     ResetFeature(Feature),
     ResetAll,
@@ -633,7 +633,10 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
         let y = TOP + index as f32 * 60.0;
         let label = format!("{}  ·  {}", item.entry.name, item.entry.section.label());
         view.control(
-            Action::SearchJump(item.entry.section),
+            Action::SearchJump {
+                section: item.entry.section,
+                key: item.entry.key,
+            },
             Look::Button,
             Rect {
                 x: m.left,
@@ -1654,11 +1657,23 @@ mod tests {
         let v = view(&current);
         assert!(v.preview.is_none());
         assert!(v.controls.iter().any(|c| c.action == Action::ClearSearch));
-        assert!(
-            v.controls
-                .iter()
-                .any(|c| c.action == Action::SearchJump(Section::MusicPlayer))
-        );
+        assert!(v.controls.iter().any(|c| matches!(
+            c.action,
+            Action::SearchJump {
+                section: Section::MusicPlayer,
+                ..
+            }
+        )));
+        // Ensure Tab traversal visits every control in search view without looping on duplicate sections.
+        let order = v.focus_order(current.page);
+        let mut cursor = v.step_focus(current.page, None, true);
+        let mut visited = Vec::new();
+        for _ in 0..order.len() {
+            visited.push(cursor.unwrap());
+            cursor = v.step_focus(current.page, cursor, true);
+        }
+        assert_eq!(visited, order);
+        assert_eq!(cursor, Some(order[0]));
         let mut rects: Vec<Rect> = v.controls.iter().map(|c| c.bounds).collect();
         rects.extend(v.labels.iter().map(|l| l.bounds));
         if let Some(search) = v.search_field {

@@ -166,7 +166,9 @@ static OWNER: AtomicIsize = AtomicIsize::new(0);
 static FIELD: AtomicIsize = AtomicIsize::new(0);
 /// The sidebar search box, whose keys the message loop also routes first.
 static SEARCH_FIELD: AtomicIsize = AtomicIsize::new(0);
-/// Control ID for the sidebar search box (`WM_COMMAND` / `EN_CHANGE`).
+/// Control ID for the calendar address box (`WM_COMMAND` / `EN_SETFOCUS`).
+pub const ADDRESS_CONTROL_ID: usize = 1001;
+/// Control ID for the sidebar search box (`WM_COMMAND` / `EN_CHANGE` / `EN_SETFOCUS`).
 pub const SEARCH_CONTROL_ID: usize = 1002;
 
 pub struct SettingsWindow {
@@ -176,6 +178,7 @@ pub struct SettingsWindow {
     address: HWND,
     search: HWND,
     address_font: HFONT,
+    address_font_scale: f32,
     field_brush: HBRUSH,
     scale: f32,
     client_width: f32,
@@ -300,6 +303,7 @@ impl SettingsWindow {
                 address,
                 search,
                 address_font: HFONT::default(),
+                address_font_scale: 0.0,
                 field_brush,
                 scale,
                 client_width,
@@ -461,9 +465,29 @@ impl SettingsWindow {
         self.view = view_in(&self.state, self.client_width, self.client_height);
         self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
         self.transition = None;
+        self.reconcile_focus();
         self.fit_address_field();
         self.show_search_field();
         self.repaint();
+    }
+
+    pub fn on_edit_focus(&mut self, target: Focus) {
+        self.focus = Some(target);
+        self.ring = false;
+        self.repaint();
+    }
+
+    fn reconcile_focus(&mut self) {
+        if self
+            .focus
+            .is_some_and(|focus| !self.view.focus_order(self.state.page).contains(&focus))
+        {
+            let was_edit = matches!(self.focus, Some(Focus::Search | Focus::Address));
+            self.focus = None;
+            if was_edit {
+                self.take_focus();
+            }
+        }
     }
 
     pub fn on_get_min_max_info(&self, info: &mut MINMAXINFO) {
@@ -483,12 +507,24 @@ impl SettingsWindow {
             VK_DOWN | VK_RIGHT => self.move_focus(true),
             VK_UP | VK_LEFT => self.move_focus(false),
             VK_RETURN | VK_SPACE => {
+                if self.search_has_focus() {
+                    return if key == VK_RETURN {
+                        self.view.controls.iter().find_map(|c| {
+                            matches!(c.action, Action::SearchJump { .. }).then_some(c.action)
+                        })
+                    } else {
+                        None
+                    };
+                }
+                if self.address_has_focus() {
+                    return (key == VK_RETURN).then_some(Action::SaveCalendar);
+                }
                 return match self.focus {
                     Some(Focus::Control(action)) => Some(action),
                     Some(Focus::Address) => Some(Action::SaveCalendar),
                     Some(Focus::Search) if key == VK_RETURN => {
                         self.view.controls.iter().find_map(|c| {
-                            matches!(c.action, Action::SearchJump(_)).then_some(c.action)
+                            matches!(c.action, Action::SearchJump { .. }).then_some(c.action)
                         })
                     }
                     Some(Focus::Search) | None => None,
@@ -500,7 +536,14 @@ impl SettingsWindow {
     }
 
     fn move_focus(&mut self, forward: bool) {
-        self.focus = self.view.step_focus(self.state.page, self.focus, forward);
+        let current = if self.search_has_focus() {
+            Some(Focus::Search)
+        } else if self.address_has_focus() {
+            Some(Focus::Address)
+        } else {
+            self.focus
+        };
+        self.focus = self.view.step_focus(self.state.page, current, forward);
         self.ring = true;
         let target = match self.focus {
             Some(Focus::Address) => self.address,
@@ -671,7 +714,9 @@ impl SettingsWindow {
         }
         self.view = view_in(&self.state, self.client_width, self.client_height);
         self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
+        self.reconcile_focus();
         self.fit_address_field();
+        self.show_search_field();
         self.repaint();
     }
 
@@ -679,38 +724,41 @@ impl SettingsWindow {
     fn fit_address_field(&mut self) {
         let scale = self.scale;
         unsafe {
-            let font = CreateFontW(
-                -((FIELD_FONT_SIZE * scale).round() as i32),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                0,
-                w!("Segoe UI Variable Text"),
-            );
-            SendMessageW(
-                self.address,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            SendMessageW(
-                self.search,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            if !self.address_font.is_invalid() {
-                let _ = DeleteObject(self.address_font.into());
+            if (self.address_font_scale - scale).abs() > 0.001 || self.address_font.is_invalid() {
+                let font = CreateFontW(
+                    -((FIELD_FONT_SIZE * scale).round() as i32),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    0,
+                    w!("Segoe UI Variable Text"),
+                );
+                SendMessageW(
+                    self.address,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                SendMessageW(
+                    self.search,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                if !self.address_font.is_invalid() {
+                    let _ = DeleteObject(self.address_font.into());
+                }
+                self.address_font = font;
+                self.address_font_scale = scale;
             }
-            self.address_font = font;
             if let Some(field) = self.view.address_field {
                 let _ = SetWindowPos(
                     self.address,
@@ -1430,7 +1478,7 @@ fn create_address_field(
             1,
             1,
             Some(parent),
-            None,
+            Some(HMENU(std::ptr::without_provenance_mut(ADDRESS_CONTROL_ID))),
             Some(instance),
             None,
         )

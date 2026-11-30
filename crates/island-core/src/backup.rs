@@ -60,6 +60,7 @@ pub enum BackupError {
     MissingField(&'static str),
     IntegrityMismatch,
     UnsupportedKey(String),
+    InvalidValue(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,9 +183,15 @@ pub fn parse_and_verify(bytes: &[u8]) -> Result<PortableBackup, BackupError> {
     let sha256 = sha256.ok_or(BackupError::MissingField("sha256"))?;
     let settings = settings.ok_or(BackupError::MissingField("settings"))?;
 
-    for key in settings.keys() {
+    for (key, value) in &settings {
         if !PORTABLE_KEYS.contains(&key.as_str()) {
             return Err(BackupError::UnsupportedKey(key.clone()));
+        }
+        if value
+            .chars()
+            .any(|c| c == '"' || c == '\n' || c == '\r' || c.is_control())
+        {
+            return Err(BackupError::InvalidValue(key.clone()));
         }
     }
 
@@ -606,5 +613,22 @@ visible_idle = \"on\"
             "islora-settings-2026-11-30-0905.json"
         );
         assert!(all_portable_keys_owned());
+    }
+
+    #[test]
+    fn parse_rejects_control_chars_and_toml_injection_even_with_valid_sha256() {
+        let mut malicious = BTreeMap::new();
+        malicious.insert(
+            "material".to_owned(),
+            "black\"\ncalendar_ics_url = \"https://evil.test".to_owned(),
+        );
+        let canonical = canonical_settings_json(&malicious);
+        let digest = sha256_hex(canonical.as_bytes());
+        let json =
+            format!("{{\"format_version\":1,\"sha256\":\"{digest}\",\"settings\":{canonical}}}");
+        assert_eq!(
+            parse_and_verify(json.as_bytes()),
+            Err(BackupError::InvalidValue("material".to_owned()))
+        );
     }
 }
