@@ -1337,6 +1337,7 @@ impl App {
                         targets.extend(StartMode::ALL.into_iter().map(QuickTarget::TimerMode));
                     }
                     targets.extend((0..4).map(QuickTarget::TimerPreset));
+                    targets.push(QuickTarget::Privacy);
                     targets.push(QuickTarget::Settings);
                     targets
                 }
@@ -1345,6 +1346,7 @@ impl App {
                     if self.island.quick_calendar().state == CalendarState::NotSet {
                         targets.push(QuickTarget::CalendarSetup);
                     }
+                    targets.push(QuickTarget::Privacy);
                     targets.push(QuickTarget::Settings);
                     targets
                 }
@@ -1353,12 +1355,14 @@ impl App {
                     if self.island.quick_volume().is_some() {
                         targets.push(QuickTarget::Mute);
                     }
+                    targets.push(QuickTarget::Privacy);
                     targets.push(QuickTarget::Settings);
                     targets
                 }
                 QuickPage::Brightness => vec![
                     QuickTarget::Back,
                     QuickTarget::Slider,
+                    QuickTarget::Privacy,
                     QuickTarget::Settings,
                 ],
             };
@@ -2506,7 +2510,8 @@ impl App {
     fn update_native_osd(&mut self) {
         let want = !self.quiet
             && self.suppress_native_osd
-            && (!self.is_turned_off("volume") || !self.is_turned_off("brightness"));
+            && !self.is_turned_off("volume")
+            && !self.is_turned_off("brightness");
         if want {
             if self.native_osd.is_none() {
                 self.native_osd = optional(

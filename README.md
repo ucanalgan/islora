@@ -82,6 +82,8 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `reduced_motion` | `on` minimizes transitions and keeps the sound wave still. Also available under **Genel**. | `off` |
 | `visible_idle` | `on` keeps the compact clock pill visible while nothing else is active (still hides on fullscreen, lock, or display off). Also available under **Genel**. | `off` |
 | `high_priority_apps` | Comma-separated Windows app IDs whose notifications get high priority (8–12 s duration and overflow protection). | empty |
+| `private_apps` | Comma-separated Windows app IDs whose notification title, body, and logo are hidden (shows only the app name and `"Yeni bildirim"`). | empty |
+| `suppress_native_osd` | `on` enables guarded suppression of the Windows 11 volume/brightness flyout on verified builds (fail-open; single shell host means volume and brightness cannot be suppressed separately). | `off` |
 | `ui_density` | Interface density: `minimal`, `balanced`, or `detailed`. Also available under **Görünüm**. | `balanced` |
 | `quick_controls_timeout` | Inactivity before Quick Controls closes: `5`, `8`, `15`, `30`, or `60` seconds; `0` keeps it open. Also available under **Genel**. | `8` |
 | `autostart` | `on` starts Islora with Windows. A new copy turns it on by itself until you turn it off on the Genel page. | `on` |
@@ -110,11 +112,10 @@ Two explicit exceptions apply:
 
 ## Known limits
 
-- Notification access requires permission in Windows; some real-app notification
-  scenarios still need hands-on validation.
+- Notification access requires permission in Windows; real-time events require Windows package identity (MSIX), so an unpackaged `.exe` uses a bounded 5-second poll while enabled. Windows toast banners are not suppressed by `UserNotificationListener`.
 - Display selection is available, but reconnect and multi-monitor behavior still
   need broader hardware validation.
-- Windows notification banners and the Windows volume and brightness flyout may appear beside the island. The Windows flyout remains enabled because brightness events are not reliable on every display.
+- Windows volume and brightness flyout suppression (`suppress_native_osd`) is opt-in and guarded by a Windows 11 build allowlist with automatic fail-open. Because Windows 11 hosts both volume and brightness in one shell window (`XamlExplorerHostIslandWindow`), per-event volume-versus-brightness suppression is not possible without Explorer injection.
 - The first time you send to a phone, Windows asks whether Islora may use the network. Allow it, or the phone cannot connect. The open code says so when the firewall turns phones away on the network you are on.
 - **Doğrudan bağlan** needs a Wi-Fi card that supports Wi-Fi Direct, as most laptops have. The phone shows that its network has no internet while it is joined, which is expected. With Windows' Mobile Hotspot on, the phone has to be on the hotspot already, as Islora cannot read its password to offer a code for joining it.
 - Telling songs from videos rests on what each site sends. A page that sends nothing counts as a video, and an odd title can be misread.

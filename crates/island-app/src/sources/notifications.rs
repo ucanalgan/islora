@@ -21,7 +21,9 @@ use windows::UI::Notifications::{
 use windows::Win32::Foundation::{HWND, LPARAM, NTSTATUS, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+use windows::Win32::UI::Shell::{
+    QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{Result, s};
 use windows_future::{AsyncOperationCompletedHandler, AsyncStatus};
@@ -202,7 +204,7 @@ fn is_windows_dnd() -> bool {
     }
     unsafe {
         SHQueryUserNotificationState()
-            .map(|state| state != QUNS_ACCEPTS_NOTIFICATIONS)
+            .map(|state| matches!(state, QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME))
             .unwrap_or(false)
     }
 }

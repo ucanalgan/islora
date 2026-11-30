@@ -15,7 +15,7 @@
 //! `XamlExplorerHostIslandWindow` shell host; per-event volume-versus-brightness
 //! suppression is not possible without injecting into `explorer.exe`.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -29,9 +29,9 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_SHOW, FindWindowExW, GetClassNameW, GetMessageW, GetShellWindow,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MSG, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SHOW_WINDOW_CMD, ShowWindowAsync, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
+    MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SHOW_WINDOW_CMD, SetTimer, ShowWindowAsync,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER,
 };
 use windows::core::{Error, HRESULT, Result, s, w};
 
@@ -40,10 +40,14 @@ use windows::core::{Error, HRESULT, Result, s, w};
 const MIN_SUPPORTED_BUILD: u32 = 22_621;
 const MAX_SUPPORTED_BUILD: u32 = 26_200;
 const MAX_HIDE_FAILURES: u8 = 3;
+const POST_HIDE_VERIFY_MS: u32 = 50;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SELF_DISABLED: AtomicBool = AtomicBool::new(false);
 static HIDE_FAILURES: AtomicU8 = AtomicU8::new(0);
+static WORKER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static PENDING_VERIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_VERIFY_TIMER: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OsdSupport {
@@ -116,6 +120,7 @@ impl NativeOsd {
                     return;
                 }
                 if ready.send(Ok(thread_id)).is_ok() {
+                    WORKER_THREAD_ID.store(thread_id, Ordering::Relaxed);
                     loop {
                         let status = GetMessageW(&mut message, None, 0, 0).0;
                         if status < 0 {
@@ -125,10 +130,30 @@ impl NativeOsd {
                         if status == 0 {
                             break;
                         }
+                        if message.message == WM_TIMER {
+                            let timer_id = PENDING_VERIFY_TIMER.swap(0, Ordering::Relaxed);
+                            if timer_id != 0 {
+                                let _ = KillTimer(None, timer_id as usize);
+                            }
+                            let raw_hwnd = PENDING_VERIFY_HWND.swap(0, Ordering::Relaxed);
+                            if raw_hwnd != 0 {
+                                let hwnd = HWND(raw_hwnd as _);
+                                let hidden = !IsWindow(Some(hwnd)).as_bool()
+                                    || !IsWindowVisible(hwnd).as_bool();
+                                record_hide_outcome(hidden);
+                            }
+                            continue;
+                        }
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
                     }
                 }
+                let timer_id = PENDING_VERIFY_TIMER.swap(0, Ordering::Relaxed);
+                if timer_id != 0 {
+                    let _ = KillTimer(None, timer_id as usize);
+                }
+                PENDING_VERIFY_HWND.store(0, Ordering::Relaxed);
+                WORKER_THREAD_ID.store(0, Ordering::Relaxed);
                 let _ = UnhookWinEvent(hook);
             })
             .map_err(|error| Error::new(E_FAIL, format!("native OSD worker failed: {error}")))?;
@@ -208,6 +233,10 @@ fn record_hide_outcome(succeeded: bool) {
         .saturating_add(1);
     if count >= MAX_HIDE_FAILURES && !SELF_DISABLED.swap(true, Ordering::Relaxed) {
         ENABLED.store(false, Ordering::Relaxed);
+        let thread_id = WORKER_THREAD_ID.load(Ordering::Relaxed);
+        if thread_id != 0 {
+            let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
         eprintln!("native OSD suppression self-disabled after repeated hide failures (fail-open)");
     }
 }
@@ -287,7 +316,19 @@ unsafe extern "system" fn on_show(
         // Hiding the host is enough. Minimising its content and restoring the
         // host on exit can leave an empty, transparent rectangle on screen.
         let ok = ShowWindowAsync(hwnd, SHOW_WINDOW_CMD(0)).as_bool(); // SW_HIDE
-        record_hide_outcome(ok);
+        if !ok {
+            record_hide_outcome(false);
+        } else {
+            PENDING_VERIFY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            let old = PENDING_VERIFY_TIMER.swap(0, Ordering::Relaxed);
+            if old != 0 {
+                let _ = KillTimer(None, old as usize);
+            }
+            let timer = SetTimer(None, 0, POST_HIDE_VERIFY_MS, None);
+            if timer != 0 {
+                PENDING_VERIFY_TIMER.store(timer as isize, Ordering::Relaxed);
+            }
+        }
     }
 }
 

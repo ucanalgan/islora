@@ -78,8 +78,16 @@ pub fn format_panic_record(version: &str, thread: &str, location: &str, message:
 }
 
 pub fn redact_sensitive(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for word in input.split_whitespace() {
+    let mut text = input.to_owned();
+    for env_key in ["USERPROFILE", "USERNAME"] {
+        if let Ok(secret) = std::env::var(env_key)
+            && !secret.is_empty()
+        {
+            text = replace_case_insensitive(&text, &secret, "[redacted]");
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -92,6 +100,24 @@ pub fn redact_sensitive(input: &str) -> String {
             out.push_str(word);
         }
     }
+    out
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if lower_needle.is_empty() {
+        return haystack.to_owned();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0;
+    while let Some(pos) = lower_hay[cursor..].find(&lower_needle) {
+        let end = cursor + pos;
+        out.push_str(&haystack[cursor..end]);
+        out.push_str(replacement);
+        cursor = end + lower_needle.len();
+    }
+    out.push_str(&haystack[cursor..]);
     out
 }
 
