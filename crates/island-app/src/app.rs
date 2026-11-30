@@ -176,9 +176,63 @@ thread_local! {
 
 /// Runs `f` on the app unless it is already borrowed. Win32 delivers some
 /// messages synchronously from inside calls the app itself makes.
+enum PendingFileDialog {
+    Export {
+        owner: HWND,
+        default_name: String,
+        json: String,
+    },
+    Import {
+        owner: HWND,
+    },
+}
+
+thread_local! {
+    static PENDING_FILE_DIALOG: RefCell<Option<PendingFileDialog>> = const { RefCell::new(None) };
+}
+
+fn queue_file_dialog(dialog: PendingFileDialog) {
+    PENDING_FILE_DIALOG.with(|slot| *slot.borrow_mut() = Some(dialog));
+}
+
+fn flush_pending_file_dialog() {
+    let pending = PENDING_FILE_DIALOG.with(|slot| slot.borrow_mut().take());
+    let Some(dialog) = pending else {
+        return;
+    };
+    match dialog {
+        PendingFileDialog::Export {
+            owner,
+            default_name,
+            json,
+        } => {
+            if let Some(path) = crate::platform::file_dialog::pick_save_json(owner, &default_name) {
+                let outcome = std::fs::write(&path, json.as_bytes());
+                with_app(|app| app.finish_backup_export(outcome));
+            }
+        }
+        PendingFileDialog::Import { owner } => {
+            if let Some(path) = crate::platform::file_dialog::pick_open_json(owner) {
+                let outcome = read_bounded_backup(&path);
+                with_app(|app| app.prepare_backup_import(outcome));
+            }
+        }
+    }
+}
+
+fn read_bounded_backup(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let limit = (island_core::backup::MAX_BACKUP_BYTES + 1) as u64;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     let result = APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f));
     settings::flush_pending_errors();
+    flush_pending_file_dialog();
     result
 }
 
@@ -242,6 +296,9 @@ struct App {
     last_settings_page: Page,
     last_settings_bounds: Option<island_core::settings::WindowBounds>,
     preview_restore: Option<PreviewRestore>,
+    search_query: String,
+    backup_note: Option<String>,
+    pending_import: Option<(island_core::backup::PortableBackup, String)>,
     /// What the user chose, which Energy Saver can overrule for a while.
     material: Material,
     preferences: island_core::presentation::PresentationPreferences,
@@ -486,6 +543,9 @@ pub fn run() -> Result<()> {
         last_settings_page: Page::default(),
         last_settings_bounds: None,
         preview_restore: None,
+        search_query: String::new(),
+        backup_note: None,
+        pending_import: None,
         material: stored_material(),
         preferences,
         sound_wave,
@@ -1993,6 +2053,13 @@ impl App {
             notification_note: self.notification_note,
             confirm_action: self.confirm_action,
             overrides: self.override_badges(),
+            search_query: self.search_query.clone(),
+            health: self.health_state(),
+            backup_note: self.backup_note.clone(),
+            import_preview: self
+                .pending_import
+                .as_ref()
+                .map(|(_, summary)| summary.clone()),
             config_status: config_store::snapshot()
                 .and_then(|s| {
                     config_notice::status(
@@ -2035,10 +2102,121 @@ impl App {
         }
     }
 
+    fn health_state(&self) -> island_core::settings::HealthState {
+        use crate::config_notice::ConfigStatus;
+        use island_core::settings::HealthState;
+        let Some(snapshot) = config_store::snapshot() else {
+            return HealthState::ReadOnly;
+        };
+        let status = config_notice::status(
+            self.migration_report.as_ref(),
+            snapshot.mode(),
+            snapshot.writes_allowed(),
+        );
+        match status {
+            Some(ConfigStatus::Recovery | ConfigStatus::MigrationFailed) => {
+                HealthState::RecoveryRequired
+            }
+            Some(ConfigStatus::ReadOnly | ConfigStatus::RestartNeeded) => HealthState::ReadOnly,
+            Some(ConfigStatus::Legacy) => HealthState::Limited,
+            None if snapshot.writes_allowed() => HealthState::Healthy,
+            None => HealthState::ReadOnly,
+        }
+    }
+
+    fn on_settings_search_changed(&mut self) {
+        let Some(query) = self.settings.as_ref().map(SettingsWindow::search_text) else {
+            return;
+        };
+        if query == self.search_query {
+            return;
+        }
+        self.clear_settings_preview();
+        self.search_query = query;
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
+    fn finish_backup_export(&mut self, outcome: std::io::Result<()>) {
+        self.backup_note = Some(match outcome {
+            Ok(()) => "Yedek başarıyla dışa aktarıldı (takvim adresi dahil edilmedi).".to_owned(),
+            Err(_) => "Yedek dosyası yazılamadı.".to_owned(),
+        });
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
+    fn prepare_backup_import(&mut self, outcome: std::io::Result<Vec<u8>>) {
+        self.pending_import = None;
+        match outcome {
+            Err(_) => {
+                self.backup_note = Some("Yedek dosyası okunamadı.".to_owned());
+            }
+            Ok(bytes) => match island_core::backup::parse_and_verify(&bytes) {
+                Ok(backup) => {
+                    let current = config_store::text().unwrap_or_default();
+                    let preview = island_core::backup::preview_merge(&current, &backup);
+                    let summary = format!(
+                        "Önizleme: {} eklenecek, {} değişecek, {} aynı (takvim adresi korunur)",
+                        preview.added_count(),
+                        preview.changed_count(),
+                        preview.unchanged_count(),
+                    );
+                    self.backup_note = None;
+                    self.pending_import = Some((backup, summary));
+                }
+                Err(err) => {
+                    use island_core::backup::BackupError;
+                    let msg = match err {
+                        BackupError::Oversized(_) => "Yedek dosyası çok büyük (en fazla 64 KB).",
+                        BackupError::InvalidJson(_) | BackupError::MissingField(_) => {
+                            "Geçersiz JSON yedek dosyası."
+                        }
+                        BackupError::UnsupportedFutureVersion(_) => {
+                            "Bu yedek sürümü desteklenmiyor."
+                        }
+                        BackupError::IntegrityMismatch => {
+                            "Yedek bütünlük doğrulaması (SHA-256) başarısız."
+                        }
+                        BackupError::UnsupportedKey(_) => {
+                            "Yedek desteklenmeyen veya taşınamaz bir anahtar içeriyor."
+                        }
+                    };
+                    self.backup_note = Some(msg.to_owned());
+                }
+            },
+        }
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
     fn on_settings_escape(&mut self) -> bool {
         let Some(window) = &mut self.settings else {
             return true;
         };
+        if window.search_has_focus() || !self.search_query.is_empty() {
+            self.search_query.clear();
+            window.clear_search();
+            window.leave_search_focus();
+            let page = window.state().page;
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+            return false;
+        }
         if window.address_has_focus() {
             window.leave_address_focus();
             self.escape_warned_calendar = false;
@@ -2200,6 +2378,28 @@ impl App {
             Action::Open(chosen) => {
                 page = chosen;
                 self.last_settings_page = chosen;
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    if let Some(window) = &mut self.settings {
+                        window.clear_search();
+                    }
+                }
+            }
+            Action::SearchJump(section) => {
+                page = Page::from_section(section);
+                self.last_settings_page = page;
+                self.search_query.clear();
+                if let Some(window) = &mut self.settings {
+                    window.clear_search();
+                    window.leave_search_focus();
+                }
+            }
+            Action::ClearSearch => {
+                self.search_query.clear();
+                if let Some(window) = &mut self.settings {
+                    window.clear_search();
+                    window.leave_search_focus();
+                }
             }
             Action::Material(material) => self.choose_material(material),
             Action::SettingsTheme(theme) => {
@@ -2557,6 +2757,44 @@ impl App {
             Action::Demo => self.toggle_demo(),
             Action::Reload => self.reload(),
             Action::EditFile => settings::open_in_editor(),
+            Action::ExportBackup => {
+                let owner = self
+                    .settings
+                    .as_ref()
+                    .map_or(self.island_window, SettingsWindow::hwnd);
+                let (default_name, _) = crate::platform::file_dialog::backup_timestamps();
+                let current = config_store::text().unwrap_or_default();
+                let json = island_core::backup::export_json(&current);
+                queue_file_dialog(PendingFileDialog::Export {
+                    owner,
+                    default_name,
+                    json,
+                });
+            }
+            Action::ImportBackup => {
+                let owner = self
+                    .settings
+                    .as_ref()
+                    .map_or(self.island_window, SettingsWindow::hwnd);
+                queue_file_dialog(PendingFileDialog::Import { owner });
+            }
+            Action::ConfirmImport => {
+                if let Some((backup, _)) = self.pending_import.take() {
+                    if settings::transform_or_report(|text| {
+                        island_core::backup::apply_merge(text, &backup)
+                    }) {
+                        self.reload();
+                        self.backup_note = Some("Yedek içe aktarıldı.".to_owned());
+                    } else {
+                        self.backup_note =
+                            Some("Yedek uygulanamadı; mevcut ayarlar korundu.".to_owned());
+                    }
+                }
+            }
+            Action::CancelImport => {
+                self.pending_import = None;
+                self.backup_note = Some("İçe aktarma iptal edildi.".to_owned());
+            }
             Action::ResetFeature(feature) => {
                 if self.confirm_action != Some(action) {
                     self.confirm_action = Some(action);
@@ -4966,6 +5204,13 @@ unsafe extern "system" fn settings_proc(
             let (x, y) = pointer_position(lparam);
             with_app(|app| app.on_settings_click(x, y));
         }
+        WM_COMMAND => {
+            let control_id = wparam.0 & 0xFFFF;
+            let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if control_id == settings_window::SEARCH_CONTROL_ID && notify == EN_CHANGE {
+                with_app(App::on_settings_search_changed);
+            }
+        }
         WM_CTLCOLOREDIT => {
             let dc = HDC(wparam.0 as _);
             if let Some(Some(brush)) =
@@ -5040,6 +5285,9 @@ unsafe extern "system" fn settings_proc(
         WM_DESTROY => {
             with_app(|app| {
                 app.clear_settings_preview();
+                app.search_query.clear();
+                app.pending_import = None;
+                app.backup_note = None;
                 if let Some(window) = &app.settings {
                     app.last_settings_page = window.state().page;
                     if let Some(bounds) = window.window_bounds() {

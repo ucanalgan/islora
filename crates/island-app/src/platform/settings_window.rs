@@ -164,12 +164,17 @@ const ICON_MUSIC: &str = "\u{E8D6}";
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 /// The address box, whose keys the message loop has to look at first.
 static FIELD: AtomicIsize = AtomicIsize::new(0);
+/// The sidebar search box, whose keys the message loop also routes first.
+static SEARCH_FIELD: AtomicIsize = AtomicIsize::new(0);
+/// Control ID for the sidebar search box (`WM_COMMAND` / `EN_CHANGE`).
+pub const SEARCH_CONTROL_ID: usize = 1002;
 
 pub struct SettingsWindow {
     hwnd: HWND,
     target: ID2D1HwndRenderTarget,
     context: ID2D1DeviceContext,
     address: HWND,
+    search: HWND,
     address_font: HFONT,
     field_brush: HBRUSH,
     scale: f32,
@@ -283,6 +288,8 @@ impl SettingsWindow {
             let context = target.cast()?;
             let address = create_address_field(hwnd, instance.into(), address)?;
             FIELD.store(address.0 as isize, Ordering::Relaxed);
+            let search = create_search_field(hwnd, instance.into())?;
+            SEARCH_FIELD.store(search.0 as isize, Ordering::Relaxed);
             let field_brush = CreateSolidBrush(palette.field_bg);
             let view = view_in(&state, client_width, client_height);
             let shapes = preview_shapes(&state, view.preview.map_or(0.0, |r| r.width));
@@ -291,6 +298,7 @@ impl SettingsWindow {
                 target,
                 context,
                 address,
+                search,
                 address_font: HFONT::default(),
                 field_brush,
                 scale,
@@ -308,6 +316,7 @@ impl SettingsWindow {
             };
             window.fit_address_field();
             window.show_address_on_its_page();
+            window.show_search_field();
             let show = if hidden_away {
                 SW_SHOWNOACTIVATE
             } else {
@@ -325,6 +334,10 @@ impl SettingsWindow {
             }
             Ok(window)
         }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     pub fn window_bounds(&self) -> Option<WindowBounds> {
@@ -407,6 +420,7 @@ impl SettingsWindow {
         }
         self.fit_address_field();
         self.show_address_on_its_page();
+        self.show_search_field();
         self.repaint();
     }
 
@@ -428,6 +442,7 @@ impl SettingsWindow {
                 }
             }
             let _ = InvalidateRect(Some(self.address), None, true);
+            let _ = InvalidateRect(Some(self.search), None, true);
         }
     }
 
@@ -447,6 +462,7 @@ impl SettingsWindow {
         self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
         self.transition = None;
         self.fit_address_field();
+        self.show_search_field();
         self.repaint();
     }
 
@@ -470,7 +486,12 @@ impl SettingsWindow {
                 return match self.focus {
                     Some(Focus::Control(action)) => Some(action),
                     Some(Focus::Address) => Some(Action::SaveCalendar),
-                    None => None,
+                    Some(Focus::Search) if key == VK_RETURN => {
+                        self.view.controls.iter().find_map(|c| {
+                            matches!(c.action, Action::SearchJump(_)).then_some(c.action)
+                        })
+                    }
+                    Some(Focus::Search) | None => None,
                 };
             }
             _ => {}
@@ -481,10 +502,10 @@ impl SettingsWindow {
     fn move_focus(&mut self, forward: bool) {
         self.focus = self.view.step_focus(self.state.page, self.focus, forward);
         self.ring = true;
-        let target = if self.focus == Some(Focus::Address) {
-            self.address
-        } else {
-            self.hwnd
+        let target = match self.focus {
+            Some(Focus::Address) => self.address,
+            Some(Focus::Search) => self.search,
+            _ => self.hwnd,
         };
         unsafe {
             let _ = SetFocus(Some(target));
@@ -511,7 +532,7 @@ impl SettingsWindow {
     }
 
     fn show_address_on_its_page(&self) {
-        let shown = if self.state.page.has_address_field() {
+        let shown = if self.view.address_field.is_some() {
             SW_SHOWNA
         } else {
             SW_HIDE
@@ -519,6 +540,43 @@ impl SettingsWindow {
         unsafe {
             let _ = ShowWindow(self.address, shown);
         }
+    }
+
+    fn show_search_field(&self) {
+        let shown = if self.view.search_field.is_some() {
+            SW_SHOWNA
+        } else {
+            SW_HIDE
+        };
+        unsafe {
+            let _ = ShowWindow(self.search, shown);
+        }
+    }
+
+    pub fn search_text(&self) -> String {
+        unsafe {
+            let length = GetWindowTextLengthW(self.search).max(0) as usize;
+            let mut text = vec![0_u16; length + 1];
+            let copied = GetWindowTextW(self.search, &mut text).max(0) as usize;
+            String::from_utf16_lossy(&text[..copied]).trim().to_owned()
+        }
+    }
+
+    pub fn clear_search(&mut self) {
+        unsafe {
+            let _ = SetWindowTextW(self.search, w!(""));
+        }
+    }
+
+    pub fn search_has_focus(&self) -> bool {
+        self.focus == Some(Focus::Search)
+            || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.search }
+    }
+
+    pub fn leave_search_focus(&mut self) {
+        self.focus = None;
+        self.take_focus();
+        self.repaint();
     }
 
     pub fn address(&self) -> String {
@@ -643,6 +701,12 @@ impl SettingsWindow {
                 Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
+            SendMessageW(
+                self.search,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
             if !self.address_font.is_invalid() {
                 let _ = DeleteObject(self.address_font.into());
             }
@@ -654,6 +718,18 @@ impl SettingsWindow {
                     ((field.x + FIELD_INSET) * scale) as i32,
                     ((field.y + (field.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
                     ((field.width - FIELD_INSET * 2.0).max(40.0) * scale) as i32,
+                    (FIELD_TEXT_HEIGHT * scale) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Some(search) = self.view.search_field {
+                let inset = 10.0;
+                let _ = SetWindowPos(
+                    self.search,
+                    None,
+                    ((search.x + inset) * scale) as i32,
+                    ((search.y + (search.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
+                    ((search.width - inset * 2.0).max(40.0) * scale) as i32,
                     (FIELD_TEXT_HEIGHT * scale) as i32,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
@@ -712,6 +788,14 @@ impl SettingsWindow {
         if self.view.preview.is_some() {
             self.preview(&mut painting);
         }
+        if let Some(search_rect) = self.view.search_field {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(search_rect),
+                radius: 8.0 * self.scale,
+                fill: self.palette.surface,
+                border: Some((self.palette.hairline, self.scale)),
+            });
+        }
         if let Some(address_rect) = self.view.address_field {
             painting.shapes.push(ShapeRun {
                 bounds: self.bounds(address_rect),
@@ -726,6 +810,7 @@ impl SettingsWindow {
         let focused = match self.focus {
             Some(Focus::Control(action)) => self.view.bounds_of(action),
             Some(Focus::Address) => self.view.address_field,
+            Some(Focus::Search) => self.view.search_field,
             None => None,
         };
         if let Some(rect) = focused.filter(|_| self.ring) {
@@ -1223,11 +1308,12 @@ impl Drop for SettingsWindow {
     }
 }
 
-/// The keys that the address box would otherwise swallow or beep at.
+/// The keys that the address or search boxes would otherwise swallow or beep at.
 pub fn is_dialog_key(message: &MSG) -> bool {
     let field = FIELD.load(Ordering::Relaxed);
-    field != 0
-        && message.hwnd.0 as isize == field
+    let search = SEARCH_FIELD.load(Ordering::Relaxed);
+    let hwnd = message.hwnd.0 as isize;
+    ((field != 0 && hwnd == field) || (search != 0 && hwnd == search))
         && message.message == WM_KEYDOWN
         && [VK_TAB, VK_RETURN, VK_ESCAPE]
             .iter()
@@ -1237,6 +1323,7 @@ pub fn is_dialog_key(message: &MSG) -> bool {
 /// Tells the app the window is gone. Called while it is being destroyed.
 pub fn notify_closed() {
     FIELD.store(0, Ordering::Relaxed);
+    SEARCH_FIELD.store(0, Ordering::Relaxed);
     let owner = HWND(OWNER.load(Ordering::Relaxed) as _);
     unsafe {
         let _ = PostMessageW(Some(owner), MSG_SETTINGS_CLOSED, WPARAM(0), LPARAM(0));
@@ -1347,6 +1434,38 @@ fn create_address_field(
             Some(instance),
             None,
         )
+    }
+}
+
+fn create_search_field(
+    parent: HWND,
+    instance: windows::Win32::Foundation::HINSTANCE,
+) -> Result<HWND> {
+    let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32;
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("EDIT"),
+            w!(""),
+            WINDOW_STYLE(style),
+            0,
+            0,
+            1,
+            1,
+            Some(parent),
+            Some(HMENU(std::ptr::without_provenance_mut(SEARCH_CONTROL_ID))),
+            Some(instance),
+            None,
+        )?;
+        // EM_SETCUEBANNER (0x1501): placeholder hint when empty.
+        let hint = w!("Ayar ara...");
+        SendMessageW(
+            hwnd,
+            0x1501,
+            Some(WPARAM(1)),
+            Some(LPARAM(hint.as_ptr() as isize)),
+        );
+        Ok(hwnd)
     }
 }
 

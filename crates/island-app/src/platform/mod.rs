@@ -7,6 +7,7 @@ pub(crate) mod config_recovery;
 pub(crate) mod config_store;
 pub mod crash_log;
 pub mod drop_target;
+pub mod file_dialog;
 pub mod hotkey;
 pub mod native_osd;
 pub mod settings;

@@ -6,8 +6,8 @@ use island_core::layout::{
     IslandStyle, Material, ProgressStyle, StartMode, TaskLayout, WavePattern, WaveShape, WaveStyle,
 };
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
-use island_core::settings::{Feature, PreferenceSource, SettingsTheme};
-use island_core::settings_search::Section;
+use island_core::settings::{Feature, HealthState, PreferenceSource, SettingsTheme};
+use island_core::settings_search::{Section, search};
 
 pub const WINDOW_WIDTH: f32 = 840.0;
 pub const WINDOW_HEIGHT: f32 = 600.0;
@@ -22,7 +22,6 @@ const TOP: f32 = 66.0;
 const GAP: f32 = 10.0;
 const ROW_HEIGHT: f32 = 42.0;
 const CHOICE_HEIGHT: f32 = 38.0;
-const BUTTON_HEIGHT: f32 = 38.0;
 const STEP_SIZE: f32 = 32.0;
 
 /// How far one press of a duration's buttons moves it, in minutes.
@@ -218,14 +217,21 @@ pub enum Action {
     Demo,
     Reload,
     EditFile,
+    ExportBackup,
+    ImportBackup,
+    ConfirmImport,
+    CancelImport,
+    SearchJump(Section),
+    ClearSearch,
     ResetFeature(Feature),
     ResetAll,
     Quit,
 }
 
-/// What the keyboard is on: a control, or the box for the calendar address.
+/// What the keyboard is on: a control, the search box, or the box for the calendar address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
+    Search,
     Control(Action),
     Address,
 }
@@ -301,6 +307,14 @@ pub struct SettingsState {
     pub confirm_action: Option<Action>,
     /// Smart Override Indicators for primary settings.
     pub overrides: OverrideBadges,
+    /// Current local search query in the Settings sidebar.
+    pub search_query: String,
+    /// Adaptive Health Dashboard state from the configuration engine.
+    pub health: HealthState,
+    /// Result message from the last backup export or import attempt.
+    pub backup_note: Option<String>,
+    /// Pending Smart Merge import summary waiting for explicit confirmation.
+    pub import_preview: Option<String>,
     /// What is wrong with the settings file and what to do, two lines; None while settings work normally.
     pub config_status: Option<(&'static str, &'static str)>,
 }
@@ -311,6 +325,7 @@ pub struct View {
     pub labels: Vec<Label>,
     pub sidebar_width: f32,
     pub sidebar_compact: bool,
+    pub search_field: Option<Rect>,
     pub preview: Option<Rect>,
     pub address_field: Option<Rect>,
 }
@@ -330,14 +345,18 @@ impl View {
             .map(|control| control.bounds)
     }
 
-    /// What Tab walks through, in reading order: the pages, then the page.
+    /// What Tab walks through, in reading order: search (if visible), pages, then the page.
     pub fn focus_order(&self, page: Page) -> Vec<Focus> {
-        let mut order: Vec<Focus> = self
-            .controls
-            .iter()
-            .map(|control| Focus::Control(control.action))
-            .collect();
-        if page.has_address_field() {
+        let mut order: Vec<Focus> = Vec::with_capacity(self.controls.len() + 2);
+        if self.search_field.is_some() {
+            order.push(Focus::Search);
+        }
+        order.extend(
+            self.controls
+                .iter()
+                .map(|control| Focus::Control(control.action)),
+        );
+        if page.has_address_field() && self.address_field.is_some() {
             let save = order
                 .iter()
                 .position(|focus| *focus == Focus::Control(Action::SaveCalendar));
@@ -476,28 +495,35 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
             text: "Islora".to_owned(),
             bounds: Rect {
                 x: 24.0,
-                y: 20.0,
+                y: 18.0,
                 width: sidebar_width - 36.0,
-                height: 32.0,
+                height: 30.0,
             },
             size: 20.0,
             bold: true,
             opacity: 1.0,
             centered: false,
         });
+        view.search_field = Some(Rect {
+            x: 12.0,
+            y: 54.0,
+            width: sidebar_width - 24.0,
+            height: 32.0,
+        });
     }
 
+    let tab_top = if sidebar_compact { 66.0 } else { 96.0 };
     for (index, page) in Page::ALL.into_iter().enumerate() {
         let bounds = Rect {
             x: if sidebar_compact { 10.0 } else { 12.0 },
-            y: 66.0 + index as f32 * 42.0,
+            y: tab_top + index as f32 * 42.0,
             width: sidebar_width - if sidebar_compact { 20.0 } else { 24.0 },
             height: 38.0,
         };
         view.control(
             Action::Open(page),
             Look::Tab {
-                selected: page == state.page,
+                selected: page == state.page && state.search_query.trim().is_empty(),
                 compact: sidebar_compact,
                 icon: page.icon(),
             },
@@ -507,6 +533,35 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
     }
 
     let reset_w = 164.0;
+    if !state.search_query.trim().is_empty() {
+        view.labels.push(Label {
+            text: "Arama sonuçları".to_owned(),
+            bounds: Rect {
+                x: left,
+                y: 20.0,
+                width: (width - reset_w - 12.0).max(80.0),
+                height: 36.0,
+            },
+            size: 22.0,
+            bold: true,
+            opacity: 1.0,
+            centered: false,
+        });
+        search_results(&mut view, state, metrics);
+        view.control(
+            Action::ClearSearch,
+            Look::Button,
+            Rect {
+                x: left + width - reset_w,
+                y: 22.0,
+                width: reset_w,
+                height: 30.0,
+            },
+            "Aramayı temizle",
+        );
+        return view;
+    }
+
     view.labels.push(Label {
         text: state.page.label().to_owned(),
         bounds: Rect {
@@ -560,6 +615,36 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
     );
 
     view
+}
+
+fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
+    let matches = search(&state.search_query);
+    if matches.is_empty() {
+        view.caption_in(
+            "Eşleşen ayar bulunamadı. Başka bir anahtar kelime deneyin.",
+            m.left,
+            TOP,
+            m.width,
+        );
+        return;
+    }
+    let max_rows = (((m.height - TOP - 24.0) / 60.0).floor() as usize).clamp(1, 7);
+    for (index, item) in matches.into_iter().take(max_rows).enumerate() {
+        let y = TOP + index as f32 * 60.0;
+        let label = format!("{}  ·  {}", item.entry.name, item.entry.section.label());
+        view.control(
+            Action::SearchJump(item.entry.section),
+            Look::Button,
+            Rect {
+                x: m.left,
+                y,
+                width: m.width,
+                height: 34.0,
+            },
+            label,
+        );
+        view.caption_in(item.entry.description, m.left, y + 38.0, m.width);
+    }
 }
 
 fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
@@ -1171,14 +1256,14 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
             x: m.left,
             y: TOP,
             width: m.width,
-            height: ROW_HEIGHT,
+            height: 38.0,
         },
         "Windows ile başlat",
     );
 
-    let mon_y = TOP + ROW_HEIGHT + 16.0;
+    let mon_y = TOP + 48.0;
     view.caption_in("Island'ın görüneceği ekran", m.left, mon_y, m.width);
-    let step_y = mon_y + 22.0;
+    let step_y = mon_y + 20.0;
     view.control(
         Action::MonitorStep { next: false },
         Look::Step,
@@ -1215,7 +1300,7 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
         centered: true,
     });
 
-    let btn_y = step_y + STEP_SIZE + 22.0;
+    let btn_y = step_y + STEP_SIZE + 14.0;
     let half = (m.width - GAP) / 2.0;
     let demo = if state.demo_running {
         "Demoyu durdur"
@@ -1233,11 +1318,71 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
         let row = index / 2;
         let bounds = Rect {
             x: m.left + col as f32 * (half + GAP),
-            y: btn_y + row as f32 * (BUTTON_HEIGHT + GAP),
+            y: btn_y + row as f32 * 42.0,
             width: half,
-            height: BUTTON_HEIGHT,
+            height: 34.0,
         };
         view.control(action, Look::Button, bounds, label);
+    }
+
+    let data_y = btn_y + 92.0;
+    view.caption_in(
+        format!("Veri ve Kurtarma · Durum: {}", state.health.label()),
+        m.left,
+        data_y,
+        m.width,
+    );
+    let io_y = data_y + 22.0;
+    view.control(
+        Action::ExportBackup,
+        Look::Button,
+        Rect {
+            x: m.left,
+            y: io_y,
+            width: half,
+            height: 36.0,
+        },
+        "Yedeği dışa aktar (JSON)",
+    );
+    view.control(
+        Action::ImportBackup,
+        Look::Button,
+        Rect {
+            x: m.left + half + GAP,
+            y: io_y,
+            width: half,
+            height: 36.0,
+        },
+        "Yedekten içe aktar",
+    );
+
+    if let Some(summary) = &state.import_preview {
+        view.caption_in(summary.clone(), m.left, io_y + 42.0, m.width);
+        let confirm_y = io_y + 64.0;
+        view.control(
+            Action::ConfirmImport,
+            Look::Button,
+            Rect {
+                x: m.left,
+                y: confirm_y,
+                width: half,
+                height: 34.0,
+            },
+            "İçe aktarmayı onayla",
+        );
+        view.control(
+            Action::CancelImport,
+            Look::Button,
+            Rect {
+                x: m.left + half + GAP,
+                y: confirm_y,
+                width: half,
+                height: 34.0,
+            },
+            "İptal",
+        );
+    } else if let Some(note) = &state.backup_note {
+        view.caption_in(note.clone(), m.left, io_y + 42.0, m.width);
     }
 
     let version_y = m.height - 34.0;
@@ -1334,7 +1479,11 @@ mod tests {
             notification_note: None,
             confirm_action: None,
             overrides: OverrideBadges::default(),
-            config_status: None,
+            search_query: String::new(),
+            health: HealthState::Healthy,
+            backup_note: None,
+            import_preview: Some("3 eklenecek, 1 değişecek, 2 aynı".to_owned()),
+            config_status: Some(("Durum", "Öneri")),
         }
     }
 
@@ -1433,6 +1582,9 @@ mod tests {
                 if let Some(address) = view.address_field {
                     rects.push(address);
                 }
+                if let Some(search) = view.search_field {
+                    rects.push(search);
+                }
                 for (index, rect) in rects.iter().enumerate() {
                     assert!(
                         rect.x >= 0.0 && rect.x + rect.width <= width,
@@ -1482,16 +1634,43 @@ mod tests {
         let current = state(Page::Appearance);
         let view = view(&current);
         let first = view.step_focus(current.page, None, true);
-        assert_eq!(first, Some(Focus::Control(Action::Open(Page::Appearance))));
+        assert_eq!(first, Some(Focus::Search));
         let order = view.focus_order(current.page);
+        assert_eq!(order[1], Focus::Control(Action::Open(Page::Appearance)));
         assert_eq!(
-            order[Page::ALL.len()],
+            order[1 + Page::ALL.len()],
             Focus::Control(Action::Material(Material::Black))
         );
         let last = *order.last().unwrap();
         assert_eq!(view.step_focus(current.page, Some(last), true), first);
         assert_eq!(view.step_focus(current.page, first, false), Some(last));
         assert_eq!(view.step_focus(current.page, None, false), Some(last));
+    }
+
+    #[test]
+    fn search_view_ranks_results_and_fits_without_overlaps() {
+        let mut current = state(Page::Appearance);
+        current.search_query = "dalga".to_owned();
+        let v = view(&current);
+        assert!(v.preview.is_none());
+        assert!(v.controls.iter().any(|c| c.action == Action::ClearSearch));
+        assert!(
+            v.controls
+                .iter()
+                .any(|c| c.action == Action::SearchJump(Section::MusicPlayer))
+        );
+        let mut rects: Vec<Rect> = v.controls.iter().map(|c| c.bounds).collect();
+        rects.extend(v.labels.iter().map(|l| l.bounds));
+        if let Some(search) = v.search_field {
+            rects.push(search);
+        }
+        for (i, a) in rects.iter().enumerate() {
+            assert!(a.x >= 0.0 && a.x + a.width <= WINDOW_WIDTH);
+            assert!(a.y >= 0.0 && a.y + a.height <= WINDOW_HEIGHT);
+            for b in &rects[i + 1..] {
+                assert!(!overlaps(*a, *b), "{a:?} {b:?}");
+            }
+        }
     }
 
     #[test]
