@@ -226,6 +226,9 @@ struct App {
     out_for_fullscreen: bool,
     /// Only there while open, so that it costs nothing the rest of the time.
     settings: Option<SettingsWindow>,
+    settings_theme: island_core::settings::SettingsTheme,
+    last_settings_page: Page,
+    last_settings_bounds: Option<island_core::settings::WindowBounds>,
     /// What the user chose, which Energy Saver can overrule for a while.
     material: Material,
     preferences: island_core::presentation::PresentationPreferences,
@@ -466,6 +469,9 @@ pub fn run() -> Result<()> {
         fullscreen: fullscreen_watch,
         out_for_fullscreen: fullscreen_watch.active(),
         settings: None,
+        settings_theme: stored_settings_theme(),
+        last_settings_page: Page::default(),
+        last_settings_bounds: None,
         material: stored_material(),
         preferences,
         sound_wave,
@@ -1253,7 +1259,7 @@ impl App {
                     self.island.close_views();
                     self.refresh();
                     self.open_settings();
-                    self.on_settings_action(Action::Open(Page::Calendar));
+                    self.on_settings_action(Action::Open(Page::Activities));
                     return;
                 }
             }
@@ -1891,6 +1897,7 @@ impl App {
             eprintln!("wave pattern failed: {error}");
         }
         self.apply_wave();
+        self.settings_theme = stored_settings_theme();
         self.material = stored_material();
         self.apply_material();
         self.set_style(stored_style());
@@ -1915,17 +1922,25 @@ impl App {
         let address = config_store::text()
             .and_then(|text| config::read_value(&text, "calendar_ics_url"))
             .unwrap_or_default();
+        let hidden_away = std::env::args().any(|a| a == "--settings-offscreen");
+        if !hidden_away && self.last_settings_bounds.is_none() {
+            let (saved_page, saved_bounds) = load_settings_window_state();
+            if let Some(saved_page) = saved_page {
+                self.last_settings_page = saved_page;
+            }
+            self.last_settings_bounds = saved_bounds;
+        }
         let page = argument_after("--settings-page")
             .and_then(|page| page.parse::<usize>().ok())
             .and_then(|page| Page::ALL.get(page).copied())
-            .unwrap_or_default();
-        let hidden_away = std::env::args().any(|a| a == "--settings-offscreen");
+            .unwrap_or(self.last_settings_page);
         let state = self.settings_state(page);
         match SettingsWindow::open(
             self.island_window,
             Some(settings_proc),
             state,
             &address,
+            self.last_settings_bounds,
             hidden_away,
         ) {
             Ok(window) => self.settings = Some(window),
@@ -1936,6 +1951,7 @@ impl App {
     fn settings_state(&self, page: Page) -> SettingsState {
         SettingsState {
             page,
+            settings_theme: self.settings_theme,
             material: self.material,
             preferences: self.preferences,
             style: self.placement.style,
@@ -1945,6 +1961,7 @@ impl App {
             sound_wave: self.sound_wave,
             reduced_motion: self.reduced_motion,
             visible_idle: self.visible_idle,
+            suppress_native_osd: self.suppress_native_osd,
             quick_timeout: self.quick_timeout,
             battery_saver: self.battery_saver,
             wave_style: self.wave_style,
@@ -2013,7 +2030,7 @@ impl App {
             return false;
         }
         let page = window.state().page;
-        if page == Page::Calendar {
+        if page.has_address_field() {
             let typed = window.address();
             let saved = calendar_address().unwrap_or_default();
             if typed != saved && !self.escape_warned_calendar {
@@ -2046,8 +2063,37 @@ impl App {
             self.confirm_action = None;
         }
         match action {
-            Action::Open(chosen) => page = chosen,
+            Action::Open(chosen) => {
+                page = chosen;
+                self.last_settings_page = chosen;
+            }
             Action::Material(material) => self.choose_material(material),
+            Action::SettingsTheme(theme) => {
+                let previous = self.settings_theme;
+                self.settings_theme = theme;
+                settings::persist_or_rollback("settings_theme", theme.setting(), || {
+                    self.settings_theme = previous;
+                    true
+                });
+            }
+            Action::SuppressNativeOsd => {
+                let previous = self.suppress_native_osd;
+                self.suppress_native_osd = !self.suppress_native_osd;
+                self.update_native_osd();
+                settings::persist_or_rollback(
+                    "suppress_native_osd",
+                    if self.suppress_native_osd {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    || {
+                        self.suppress_native_osd = previous;
+                        self.update_native_osd();
+                        true
+                    },
+                );
+            }
             Action::IndicatorStyle(style) => {
                 let previous = self.preferences;
                 self.preferences.indicator_style = style;
@@ -4074,6 +4120,82 @@ fn stored_suppress_native_osd() -> bool {
     })
 }
 
+fn stored_settings_theme() -> island_core::settings::SettingsTheme {
+    config_store::text().map_or_else(island_core::settings::SettingsTheme::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .appearance
+            .settings_theme()
+    })
+}
+
+fn settings_window_state_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("Islora")
+            .join("settings_window.txt"),
+    )
+}
+
+fn load_settings_window_state() -> (Option<Page>, Option<island_core::settings::WindowBounds>) {
+    let Some(path) = settings_window_state_path() else {
+        return (None, None);
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut page = None;
+    let mut x = None;
+    let mut y = None;
+    let mut width = None;
+    let mut height = None;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
+            match k.trim() {
+                "page" => page = Page::from_id(v),
+                "x" => x = v.parse::<i32>().ok(),
+                "y" => y = v.parse::<i32>().ok(),
+                "width" => width = v.parse::<i32>().ok(),
+                "height" => height = v.parse::<i32>().ok(),
+                _ => {}
+            }
+        }
+    }
+    let bounds = match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) if width > 0 && height > 0 => {
+            Some(island_core::settings::WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            })
+        }
+        _ => None,
+    };
+    (page, bounds)
+}
+
+fn save_settings_window_state(page: Page, bounds: Option<island_core::settings::WindowBounds>) {
+    if std::env::args().any(|a| a == "--settings-offscreen") {
+        return;
+    }
+    let Some(path) = settings_window_state_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = format!("page={}\n", page.id());
+    if let Some(b) = bounds {
+        out.push_str(&format!(
+            "x={}\ny={}\nwidth={}\nheight={}\n",
+            b.x, b.y, b.width, b.height
+        ));
+    }
+    let _ = std::fs::write(path, out);
+}
+
 fn stored_quick_timeout() -> u64 {
     config_store::text().map_or(8, |text| {
         island_core::settings::Settings::read(&text)
@@ -4709,6 +4831,27 @@ unsafe extern "system" fn settings_proc(
                 return LRESULT(1);
             }
         }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                with_app(|app| {
+                    app.settings
+                        .as_ref()
+                        .map(|window| window.on_get_min_max_info(info))
+                });
+                return LRESULT(0);
+            }
+        }
+        WM_SIZE => {
+            let width = (lparam.0 & 0xFFFF) as u32;
+            let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            with_app(|app| {
+                app.settings
+                    .as_mut()
+                    .map(|window| window.on_size(width, height))
+            });
+            return LRESULT(0);
+        }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
             let suggested = unsafe { *(lparam.0 as *const RECT) };
@@ -4722,7 +4865,18 @@ unsafe extern "system" fn settings_proc(
             with_app(|app| app.settings.as_mut().map(SettingsWindow::on_timer));
             return LRESULT(0);
         }
-        WM_DESTROY => settings_window::notify_closed(),
+        WM_DESTROY => {
+            with_app(|app| {
+                if let Some(window) = &app.settings {
+                    app.last_settings_page = window.state().page;
+                    if let Some(bounds) = window.window_bounds() {
+                        app.last_settings_bounds = Some(bounds);
+                    }
+                    save_settings_window_state(app.last_settings_page, app.last_settings_bounds);
+                }
+            });
+            settings_window::notify_closed();
+        }
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

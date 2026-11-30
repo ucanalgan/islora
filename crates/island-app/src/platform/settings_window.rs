@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::settings_view::{
-    ADDRESS_FIELD, Action, Control, Focus, Look, PREVIEW, Page, Rect, SIDEBAR_WIDTH, SettingsState,
-    View, WINDOW_HEIGHT, WINDOW_WIDTH, view,
+    Action, Control, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page, Rect, SettingsState,
+    View, WINDOW_HEIGHT, WINDOW_WIDTH, view_in,
 };
+use island_core::settings::{SettingsTheme, WindowBounds};
 use island_core::{IslandStyle, Material, ProgressStyle, TaskLayout};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{
@@ -28,10 +29,11 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH,
-    HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    PAINTSTRUCT, SetBkColor, SetTextColor,
+    HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE,
@@ -52,21 +54,110 @@ pub const MSG_SETTINGS_CLOSED: u32 = WM_APP + 18;
 
 /// Resource number from app.rc.
 const APP_ICON: usize = 1;
-const STYLE: WINDOW_STYLE =
-    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0
+        | WS_THICKFRAME.0,
+);
 const FIELD_INSET: f32 = 12.0;
 const FIELD_TEXT_HEIGHT: f32 = 20.0;
 const FIELD_FONT_SIZE: f32 = 14.0;
 
-const BACKGROUND: [f32; 4] = [0.078, 0.078, 0.094, 1.0];
-const SIDEBAR: [f32; 4] = [0.055, 0.055, 0.071, 1.0];
-const SURFACE: [f32; 4] = [0.122, 0.122, 0.149, 1.0];
-const HAIRLINE: [f32; 4] = [1.0, 1.0, 1.0, 0.08];
-const ACCENT: [f32; 4] = [1.0, 0.624, 0.039, 1.0];
-const SWITCH_OFF: [f32; 4] = [0.267, 0.267, 0.306, 1.0];
-const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-const FIELD_COLOR: COLORREF = COLORREF(0x0026_1F1F);
-const FIELD_TEXT: COLORREF = COLORREF(0x00FF_FFFF);
+#[derive(Clone, Copy, PartialEq)]
+struct ThemePalette {
+    dark: bool,
+    background: [f32; 4],
+    sidebar: [f32; 4],
+    surface: [f32; 4],
+    surface_hover: [f32; 4],
+    hairline: [f32; 4],
+    accent: [f32; 4],
+    switch_off: [f32; 4],
+    knob: [f32; 4],
+    focus_ring: [f32; 4],
+    text_rgb: [f32; 3],
+    wash_rgb: [f32; 3],
+    field_bg: COLORREF,
+    field_text: COLORREF,
+}
+
+impl ThemePalette {
+    fn dark() -> Self {
+        Self {
+            dark: true,
+            background: [0.078, 0.078, 0.094, 1.0],
+            sidebar: [0.055, 0.055, 0.071, 1.0],
+            surface: [0.122, 0.122, 0.149, 1.0],
+            surface_hover: [0.157, 0.157, 0.192, 1.0],
+            hairline: [1.0, 1.0, 1.0, 0.08],
+            accent: [1.0, 0.624, 0.039, 1.0],
+            switch_off: [0.267, 0.267, 0.306, 1.0],
+            knob: [1.0, 1.0, 1.0, 1.0],
+            focus_ring: [1.0, 1.0, 1.0, 1.0],
+            text_rgb: [1.0, 1.0, 1.0],
+            wash_rgb: [1.0, 1.0, 1.0],
+            field_bg: COLORREF(0x0026_1F1F),
+            field_text: COLORREF(0x00FF_FFFF),
+        }
+    }
+
+    fn light() -> Self {
+        Self {
+            dark: false,
+            background: [0.957, 0.961, 0.973, 1.0],
+            sidebar: [0.918, 0.925, 0.941, 1.0],
+            surface: [1.0, 1.0, 1.0, 1.0],
+            surface_hover: [0.945, 0.949, 0.961, 1.0],
+            hairline: [0.08, 0.08, 0.10, 0.12],
+            accent: [0.878, 0.490, 0.0, 1.0],
+            switch_off: [0.745, 0.757, 0.784, 1.0],
+            knob: [1.0, 1.0, 1.0, 1.0],
+            focus_ring: [0.10, 0.10, 0.12, 1.0],
+            text_rgb: [0.09, 0.09, 0.11],
+            wash_rgb: [0.08, 0.08, 0.10],
+            field_bg: COLORREF(0x00FF_FFFF),
+            field_text: COLORREF(0x001C_1818),
+        }
+    }
+
+    fn resolve(theme: SettingsTheme) -> Self {
+        match theme {
+            SettingsTheme::Dark => Self::dark(),
+            SettingsTheme::Light => Self::light(),
+            SettingsTheme::System => {
+                if system_uses_dark_theme() {
+                    Self::dark()
+                } else {
+                    Self::light()
+                }
+            }
+        }
+    }
+
+    fn wash(&self, alpha: f32) -> [f32; 4] {
+        [self.wash_rgb[0], self.wash_rgb[1], self.wash_rgb[2], alpha]
+    }
+}
+
+fn system_uses_dark_theme() -> bool {
+    let mut value: u32 = 0;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    if status.is_ok() { value == 0 } else { true }
+}
 
 const ICON_MUSIC: &str = "\u{E8D6}";
 
@@ -82,6 +173,9 @@ pub struct SettingsWindow {
     address_font: HFONT,
     field_brush: HBRUSH,
     scale: f32,
+    client_width: f32,
+    client_height: f32,
+    palette: ThemePalette,
     state: SettingsState,
     view: View,
     hovered: Option<Action>,
@@ -102,6 +196,7 @@ impl SettingsWindow {
         wnd_proc: WNDPROC,
         state: SettingsState,
         address: &str,
+        initial_bounds: Option<WindowBounds>,
         hidden_away: bool,
     ) -> Result<Self> {
         OWNER.store(owner.0 as isize, Ordering::Relaxed);
@@ -134,7 +229,8 @@ impl SettingsWindow {
                 Some(instance.into()),
                 None,
             )?;
-            let dark: i32 = 1;
+            let palette = ThemePalette::resolve(state.settings_theme);
+            let dark: i32 = i32::from(palette.dark);
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -143,35 +239,53 @@ impl SettingsWindow {
             );
             let dpi = GetDpiForWindow(hwnd);
             let scale = dpi as f32 / 96.0;
-            let (width, height) = client_size(scale);
-            let mut frame = RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
-            };
-            AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE::default(), dpi)?;
-            let (frame_width, frame_height) = (frame.right - frame.left, frame.bottom - frame.top);
-            let (x, y) = if hidden_away {
-                (-8000, 100)
+            let (default_w, default_h) = client_size(WINDOW_WIDTH, WINDOW_HEIGHT, scale);
+            let (frame_default_w, frame_default_h) = frame_size(default_w, default_h, dpi)?;
+            let (min_w_px, min_h_px) = client_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, scale);
+            let (min_frame_w, min_frame_h) = frame_size(min_w_px, min_h_px, dpi)?;
+            let bounds = if hidden_away {
+                WindowBounds {
+                    x: -8000,
+                    y: 100,
+                    width: frame_default_w,
+                    height: frame_default_h,
+                }
+            } else if let Some(saved) = initial_bounds {
+                let work = work_area_for(saved.x + saved.width / 2, saved.y + saved.height / 2)?;
+                saved.clamp_to_work_area(work, min_frame_w, min_frame_h)
             } else {
-                centered(frame_width, frame_height)?
+                let (x, y) = centered(frame_default_w, frame_default_h)?;
+                WindowBounds {
+                    x,
+                    y,
+                    width: frame_default_w,
+                    height: frame_default_h,
+                }
             };
             SetWindowPos(
                 hwnd,
                 None,
-                x,
-                y,
-                frame_width,
-                frame_height,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
+
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let width = (client.right - client.left).max(1) as u32;
+            let height = (client.bottom - client.top).max(1) as u32;
+            let client_width = (width as f32 / scale).max(MIN_WINDOW_WIDTH);
+            let client_height = (height as f32 / scale).max(MIN_WINDOW_HEIGHT);
 
             let target = create_target(hwnd, width, height)?;
             let context = target.cast()?;
             let address = create_address_field(hwnd, instance.into(), address)?;
             FIELD.store(address.0 as isize, Ordering::Relaxed);
-            let field_brush = CreateSolidBrush(FIELD_COLOR);
+            let field_brush = CreateSolidBrush(palette.field_bg);
+            let view = view_in(&state, client_width, client_height);
+            let shapes = preview_shapes(&state, view.preview.map_or(0.0, |r| r.width));
             let mut window = Self {
                 hwnd,
                 target,
@@ -180,8 +294,11 @@ impl SettingsWindow {
                 address_font: HFONT::default(),
                 field_brush,
                 scale,
-                view: view(&state),
-                shapes: preview_shapes(&state),
+                client_width,
+                client_height,
+                palette,
+                view,
+                shapes,
                 state,
                 hovered: None,
                 tracking_pointer: false,
@@ -207,6 +324,22 @@ impl SettingsWindow {
                 let _ = SetForegroundWindow(hwnd);
             }
             Ok(window)
+        }
+    }
+
+    pub fn window_bounds(&self) -> Option<WindowBounds> {
+        unsafe {
+            if !IsWindow(Some(self.hwnd)).as_bool() || IsIconic(self.hwnd).as_bool() {
+                return None;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(self.hwnd, &mut rect).ok()?;
+            Some(WindowBounds {
+                x: rect.left,
+                y: rect.top,
+                width: (rect.right - rect.left).max(1),
+                height: (rect.bottom - rect.top).max(1),
+            })
         }
     }
 
@@ -241,8 +374,12 @@ impl SettingsWindow {
     }
 
     pub fn update(&mut self, state: SettingsState) {
-        self.view = view(&state);
-        let shapes = preview_shapes(&state);
+        let palette = ThemePalette::resolve(state.settings_theme);
+        if palette != self.palette {
+            self.apply_palette(palette);
+        }
+        self.view = view_in(&state, self.client_width, self.client_height);
+        let shapes = preview_shapes(&state, self.view.preview.map_or(0.0, |r| r.width));
         // A new choice on the same page moves the preview there. Another page
         // simply shows its own.
         if !state.reduced_motion
@@ -268,8 +405,58 @@ impl SettingsWindow {
         {
             self.focus = None;
         }
+        self.fit_address_field();
         self.show_address_on_its_page();
         self.repaint();
+    }
+
+    fn apply_palette(&mut self, palette: ThemePalette) {
+        self.palette = palette;
+        unsafe {
+            let dark: i32 = i32::from(palette.dark);
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark).cast(),
+                size_of::<i32>() as u32,
+            );
+            let brush = CreateSolidBrush(palette.field_bg);
+            if !brush.is_invalid() {
+                let old = std::mem::replace(&mut self.field_brush, brush);
+                if !old.is_invalid() {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+            let _ = InvalidateRect(Some(self.address), None, true);
+        }
+    }
+
+    pub fn on_size(&mut self, width_px: u32, height_px: u32) {
+        if width_px == 0 || height_px == 0 {
+            return;
+        }
+        self.client_width = (width_px as f32 / self.scale).max(MIN_WINDOW_WIDTH);
+        self.client_height = (height_px as f32 / self.scale).max(MIN_WINDOW_HEIGHT);
+        unsafe {
+            let _ = self.target.Resize(&D2D_SIZE_U {
+                width: width_px,
+                height: height_px,
+            });
+        }
+        self.view = view_in(&self.state, self.client_width, self.client_height);
+        self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
+        self.transition = None;
+        self.fit_address_field();
+        self.repaint();
+    }
+
+    pub fn on_get_min_max_info(&self, info: &mut MINMAXINFO) {
+        let dpi = (self.scale * 96.0).round().max(96.0) as u32;
+        let (min_w, min_h) = client_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, self.scale);
+        if let Ok((fw, fh)) = frame_size(min_w, min_h, dpi) {
+            info.ptMinTrackSize.x = fw;
+            info.ptMinTrackSize.y = fh;
+        }
     }
 
     /// Tab and the arrows move the focus, and Enter or Space press what it is on.
@@ -324,7 +511,7 @@ impl SettingsWindow {
     }
 
     fn show_address_on_its_page(&self) {
-        let shown = if self.state.page == Page::Calendar {
+        let shown = if self.state.page.has_address_field() {
             SW_SHOWNA
         } else {
             SW_HIDE
@@ -394,15 +581,14 @@ impl SettingsWindow {
     /// The colours of the address box, which Windows asks for on every paint of it.
     pub fn color_field(&self, dc: HDC) -> LRESULT {
         unsafe {
-            SetTextColor(dc, FIELD_TEXT);
-            SetBkColor(dc, FIELD_COLOR);
+            SetTextColor(dc, self.palette.field_text);
+            SetBkColor(dc, self.palette.field_bg);
         }
         LRESULT(self.field_brush.0 as isize)
     }
 
     pub fn on_dpi_changed(&mut self, dpi: u32, suggested: &RECT) {
         self.scale = dpi as f32 / 96.0;
-        let (width, height) = client_size(self.scale);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -413,8 +599,16 @@ impl SettingsWindow {
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let mut client = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut client);
+            let width = (client.right - client.left).max(1) as u32;
+            let height = (client.bottom - client.top).max(1) as u32;
+            self.client_width = (width as f32 / self.scale).max(MIN_WINDOW_WIDTH);
+            self.client_height = (height as f32 / self.scale).max(MIN_WINDOW_HEIGHT);
             let _ = self.target.Resize(&D2D_SIZE_U { width, height });
         }
+        self.view = view_in(&self.state, self.client_width, self.client_height);
+        self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
         self.fit_address_field();
         self.repaint();
     }
@@ -449,16 +643,17 @@ impl SettingsWindow {
                 let _ = DeleteObject(self.address_font.into());
             }
             self.address_font = font;
-            let field = ADDRESS_FIELD;
-            let _ = SetWindowPos(
-                self.address,
-                None,
-                ((field.x + FIELD_INSET) * scale) as i32,
-                ((field.y + (field.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
-                ((field.width - FIELD_INSET * 2.0) * scale) as i32,
-                (FIELD_TEXT_HEIGHT * scale) as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if let Some(field) = self.view.address_field {
+                let _ = SetWindowPos(
+                    self.address,
+                    None,
+                    ((field.x + FIELD_INSET) * scale) as i32,
+                    ((field.y + (field.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
+                    ((field.width - FIELD_INSET * 2.0).max(40.0) * scale) as i32,
+                    (FIELD_TEXT_HEIGHT * scale) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -472,7 +667,7 @@ impl SettingsWindow {
         let mut paint = PAINTSTRUCT::default();
         unsafe {
             BeginPaint(self.hwnd, &mut paint);
-            let [r, g, b, a] = BACKGROUND;
+            let [r, g, b, a] = self.palette.background;
             self.target.BeginDraw();
             self.target.Clear(Some(&D2D1_COLOR_F { r, g, b, a }));
             if let Err(error) = painter.draw_on(&self.context, &self.painting()) {
@@ -487,7 +682,7 @@ impl SettingsWindow {
     }
 
     fn recreate_target(&mut self) {
-        let (width, height) = client_size(self.scale);
+        let (width, height) = client_size(self.client_width, self.client_height, self.scale);
         let Ok(target) = create_target(self.hwnd, width, height) else {
             return;
         };
@@ -503,29 +698,30 @@ impl SettingsWindow {
             bounds: self.bounds(Rect {
                 x: 0.0,
                 y: 0.0,
-                width: SIDEBAR_WIDTH,
-                height: WINDOW_HEIGHT,
+                width: self.view.sidebar_width,
+                height: self.client_height,
             }),
             radius: 0.0,
-            fill: SIDEBAR,
+            fill: self.palette.sidebar,
             border: None,
         });
-        match self.state.page {
-            page if page.has_preview() => self.preview(&mut painting),
-            Page::Calendar => painting.shapes.push(ShapeRun {
-                bounds: self.bounds(ADDRESS_FIELD),
+        if self.view.preview.is_some() {
+            self.preview(&mut painting);
+        }
+        if let Some(address_rect) = self.view.address_field {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(address_rect),
                 radius: 10.0 * self.scale,
-                fill: SURFACE,
-                border: Some((HAIRLINE, self.scale)),
-            }),
-            _ => {}
+                fill: self.palette.surface,
+                border: Some((self.palette.hairline, self.scale)),
+            });
         }
         for control in &self.view.controls {
             self.control(&mut painting, control);
         }
         let focused = match self.focus {
             Some(Focus::Control(action)) => self.view.bounds_of(action),
-            Some(Focus::Address) => Some(ADDRESS_FIELD),
+            Some(Focus::Address) => self.view.address_field,
             None => None,
         };
         if let Some(rect) = focused.filter(|_| self.ring) {
@@ -540,24 +736,27 @@ impl SettingsWindow {
                 bounds: self.bounds(around),
                 radius: 12.0 * self.scale,
                 fill: [0.0; 4],
-                border: Some((WHITE, 2.0 * self.scale)),
+                border: Some((self.palette.focus_ring, 2.0 * self.scale)),
             });
         }
         for label in &self.view.labels {
-            painting.texts.push(TextRun {
-                text: &label.text,
-                bounds: self.bounds(label.bounds),
-                size: label.size * self.scale,
-                bold: label.bold,
-                opacity: label.opacity,
-                align: if label.centered {
-                    Align::Center
-                } else {
-                    Align::Leading
+            painting.colored.push((
+                TextRun {
+                    text: &label.text,
+                    bounds: self.bounds(label.bounds),
+                    size: label.size * self.scale,
+                    bold: label.bold,
+                    opacity: label.opacity,
+                    align: if label.centered {
+                        Align::Center
+                    } else {
+                        Align::Leading
+                    },
+                    font: Font::Text,
+                    even_digits: false,
                 },
-                font: Font::Text,
-                even_digits: false,
-            });
+                self.palette.text_rgb,
+            ));
         }
         painting
     }
@@ -576,18 +775,28 @@ impl SettingsWindow {
         let bounds = self.bounds(control.bounds);
         let hovered = self.hovered == Some(control.action);
         let radius = 10.0 * self.scale;
-        let text = |bounds, size, bold, opacity, align| TextRun {
-            text: &control.label,
-            bounds,
-            size: size * self.scale,
-            bold,
-            opacity,
-            align,
-            font: Font::Text,
-            even_digits: false,
+        let text_rgb = self.palette.text_rgb;
+        let text = |bounds, size, bold, opacity, align| {
+            (
+                TextRun {
+                    text: &control.label,
+                    bounds,
+                    size: size * self.scale,
+                    bold,
+                    opacity,
+                    align,
+                    font: Font::Text,
+                    even_digits: false,
+                },
+                text_rgb,
+            )
         };
         match control.look {
-            Look::Tab { selected } => {
+            Look::Tab {
+                selected,
+                compact,
+                icon,
+            } => {
                 let wash = if selected {
                     0.11
                 } else if hovered {
@@ -598,27 +807,58 @@ impl SettingsWindow {
                 painting.shapes.push(ShapeRun {
                     bounds,
                     radius,
-                    fill: [1.0, 1.0, 1.0, wash],
+                    fill: self.palette.wash(wash),
                     border: None,
                 });
-                let inset = Bounds {
-                    x: bounds.x + 12.0 * self.scale,
-                    width: bounds.width - 12.0 * self.scale,
-                    ..bounds
-                };
-                painting.texts.push(text(
-                    inset,
-                    14.0,
-                    selected,
-                    if selected { 1.0 } else { 0.75 },
-                    Align::Leading,
-                ));
+                let opacity = if selected { 1.0 } else { 0.75 };
+                if compact {
+                    painting.colored.push((
+                        TextRun {
+                            text: icon,
+                            bounds,
+                            size: 16.0 * self.scale,
+                            bold: false,
+                            opacity,
+                            align: Align::Center,
+                            font: Font::Icons,
+                            even_digits: false,
+                        },
+                        text_rgb,
+                    ));
+                } else {
+                    let icon_bounds = Bounds {
+                        x: bounds.x + 10.0 * self.scale,
+                        width: 22.0 * self.scale,
+                        ..bounds
+                    };
+                    painting.colored.push((
+                        TextRun {
+                            text: icon,
+                            bounds: icon_bounds,
+                            size: 14.0 * self.scale,
+                            bold: false,
+                            opacity,
+                            align: Align::Center,
+                            font: Font::Icons,
+                            even_digits: false,
+                        },
+                        text_rgb,
+                    ));
+                    let inset = Bounds {
+                        x: bounds.x + 36.0 * self.scale,
+                        width: (bounds.width - 42.0 * self.scale).max(1.0),
+                        ..bounds
+                    };
+                    painting
+                        .colored
+                        .push(text(inset, 13.5, selected, opacity, Align::Leading));
+                }
             }
             Look::Choice { selected } => {
                 let border = if selected {
-                    (ACCENT, 2.0 * self.scale)
+                    (self.palette.accent, 2.0 * self.scale)
                 } else {
-                    (HAIRLINE, self.scale)
+                    (self.palette.hairline, self.scale)
                 };
                 painting.shapes.push(ShapeRun {
                     bounds,
@@ -627,8 +867,8 @@ impl SettingsWindow {
                     border: Some(border),
                 });
                 painting
-                    .texts
-                    .push(text(bounds, 14.0, true, 1.0, Align::Center));
+                    .colored
+                    .push(text(bounds, 13.5, true, 1.0, Align::Center));
             }
             Look::Switch { on } => {
                 painting.shapes.push(ShapeRun {
@@ -637,15 +877,15 @@ impl SettingsWindow {
                     fill: self.surface(hovered),
                     border: None,
                 });
-                let inset = 14.0 * self.scale;
+                let inset = 12.0 * self.scale;
                 let label = Bounds {
                     x: bounds.x + inset,
-                    width: bounds.width - inset * 2.0 - 40.0 * self.scale,
+                    width: (bounds.width - inset * 2.0 - 42.0 * self.scale).max(1.0),
                     ..bounds
                 };
                 painting
-                    .texts
-                    .push(text(label, 14.0, false, 1.0, Align::Leading));
+                    .colored
+                    .push(text(label, 13.5, false, 1.0, Align::Leading));
                 self.switch(painting, bounds, on);
             }
             Look::Button => {
@@ -653,23 +893,23 @@ impl SettingsWindow {
                 painting.shapes.push(ShapeRun {
                     bounds,
                     radius,
-                    fill: [1.0, 1.0, 1.0, wash],
+                    fill: self.palette.wash(wash),
                     border: None,
                 });
                 painting
-                    .texts
-                    .push(text(bounds, 14.0, false, 1.0, Align::Center));
+                    .colored
+                    .push(text(bounds, 13.5, false, 1.0, Align::Center));
             }
             Look::Step => {
                 let wash = if hovered { 0.17 } else { 0.11 };
                 painting.shapes.push(ShapeRun {
                     bounds,
                     radius: 8.0 * self.scale,
-                    fill: [1.0, 1.0, 1.0, wash],
+                    fill: self.palette.wash(wash),
                     border: None,
                 });
                 painting
-                    .texts
+                    .colored
                     .push(text(bounds, 17.0, false, 1.0, Align::Center));
             }
         }
@@ -677,17 +917,17 @@ impl SettingsWindow {
 
     fn surface(&self, hovered: bool) -> [f32; 4] {
         if hovered {
-            [0.157, 0.157, 0.192, 1.0]
+            self.palette.surface_hover
         } else {
-            SURFACE
+            self.palette.surface
         }
     }
 
     fn switch(&self, painting: &mut Painting<'_>, row: Bounds, on: bool) {
         let scale = self.scale;
-        let (width, height, knob) = (38.0 * scale, 22.0 * scale, 16.0 * scale);
+        let (width, height, knob) = (36.0 * scale, 20.0 * scale, 14.0 * scale);
         let track = Bounds {
-            x: row.x + row.width - width - 14.0 * scale,
+            x: row.x + row.width - width - 12.0 * scale,
             y: row.y + (row.height - height) / 2.0,
             width,
             height,
@@ -695,7 +935,11 @@ impl SettingsWindow {
         painting.shapes.push(ShapeRun {
             bounds: track,
             radius: height / 2.0,
-            fill: if on { ACCENT } else { SWITCH_OFF },
+            fill: if on {
+                self.palette.accent
+            } else {
+                self.palette.switch_off
+            },
             border: None,
         });
         let gap = (height - knob) / 2.0;
@@ -712,7 +956,7 @@ impl SettingsWindow {
                 height: knob,
             },
             radius: knob / 2.0,
-            fill: WHITE,
+            fill: self.palette.knob,
             border: None,
         });
     }
@@ -721,7 +965,9 @@ impl SettingsWindow {
     /// After a change its shapes move from where they were for a moment, and
     /// what they hold fades across.
     fn preview(&self, painting: &mut Painting<'_>) {
-        let scene = PREVIEW;
+        let Some(scene) = self.view.preview else {
+            return;
+        };
         let scale = self.scale;
         let place = |x: f32, y: f32, width: f32, height: f32| {
             self.bounds(Rect {
@@ -815,7 +1061,7 @@ impl SettingsWindow {
         painting.shapes.push(plain(
             place(0.0, -NOTCH_REACH - 2.0, scene.width, NOTCH_REACH + 2.0),
             0.0,
-            BACKGROUND,
+            self.palette.background,
         ));
     }
 
@@ -830,7 +1076,9 @@ impl SettingsWindow {
         opacity: f32,
     ) {
         let scale = self.scale;
-        let scene = PREVIEW;
+        let Some(scene) = self.view.preview else {
+            return;
+        };
         let at = outline.at;
         let place = |x: f32, y: f32, width: f32, height: f32| {
             self.bounds(Rect {
@@ -991,11 +1239,47 @@ pub fn notify_closed() {
     }
 }
 
-fn client_size(scale: f32) -> (u32, u32) {
+fn client_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
     (
-        (WINDOW_WIDTH * scale).round() as u32,
-        (WINDOW_HEIGHT * scale).round() as u32,
+        (width * scale).round().max(1.0) as u32,
+        (height * scale).round().max(1.0) as u32,
     )
+}
+
+fn frame_size(client_width: u32, client_height: u32, dpi: u32) -> Result<(i32, i32)> {
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: client_width as i32,
+        bottom: client_height as i32,
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE::default(), dpi)?;
+    }
+    Ok((frame.right - frame.left, frame.bottom - frame.top))
+}
+
+fn work_area_for(x: i32, y: i32) -> Result<WindowBounds> {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let nearest = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let handle = if nearest.is_invalid() {
+            MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY)
+        } else {
+            nearest
+        };
+        GetMonitorInfoW(handle, &mut monitor).ok()?;
+    }
+    let area = monitor.rcWork;
+    Ok(WindowBounds {
+        x: area.left,
+        y: area.top,
+        width: (area.right - area.left).max(1),
+        height: (area.bottom - area.top).max(1),
+    })
 }
 
 fn centered(width: i32, height: i32) -> Result<(i32, i32)> {
@@ -1459,7 +1743,10 @@ fn card_marks(state: &SettingsState) -> Vec<Mark> {
 }
 
 /// The shapes of the preview on a page, for the choices in `state`.
-fn preview_shapes(state: &SettingsState) -> Vec<Shape> {
+fn preview_shapes(state: &SettingsState, scene_width: f32) -> Vec<Shape> {
+    if scene_width <= 0.0 {
+        return Vec::new();
+    }
     let dress = Dress::new(state);
     let pill = |x: f32, marks| {
         dress.shape(
@@ -1472,15 +1759,15 @@ fn preview_shapes(state: &SettingsState) -> Vec<Shape> {
     };
     match state.page {
         // The look on its own: music playing in the pill.
-        Page::Appearance => vec![pill(
-            (PREVIEW.width - PILL_WIDTH) / 2.0,
+        Page::Appearance | Page::SystemIndicators | Page::MusicPlayer => vec![pill(
+            (scene_width - PILL_WIDTH) / 2.0,
             music_marks(state, false),
         )],
         // Music and a send: the closed island in the chosen layout, and beside it
         // the open view in the chosen progress style.
-        Page::Layout => {
+        Page::Activities => {
             let group = PILL_WIDTH + BUBBLE_GAP + BUBBLE_SIZE;
-            let left = (PREVIEW.width - group - GROUP_GAP - CARD_WIDTH) / 2.0;
+            let left = ((scene_width - group - GROUP_GAP - CARD_WIDTH) / 2.0).max(8.0);
             let bubble = |marks| {
                 dress.shape(
                     Part::Bubble,
