@@ -208,6 +208,18 @@ impl OpenView {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreviewRestore {
+    material: Material,
+    style: IslandStyle,
+    preferences: island_core::presentation::PresentationPreferences,
+    wave_style: WaveStyle,
+    wave_shape: WaveShape,
+    wave_pattern: WavePattern,
+    task_layout: TaskLayout,
+    progress_style: ProgressStyle,
+}
+
 struct App {
     /// The startup migration report, taken once; the settings status (2C-4 S3) reads it.
     migration_report: Option<MigrationReport>,
@@ -229,6 +241,7 @@ struct App {
     settings_theme: island_core::settings::SettingsTheme,
     last_settings_page: Page,
     last_settings_bounds: Option<island_core::settings::WindowBounds>,
+    preview_restore: Option<PreviewRestore>,
     /// What the user chose, which Energy Saver can overrule for a while.
     material: Material,
     preferences: island_core::presentation::PresentationPreferences,
@@ -472,6 +485,7 @@ pub fn run() -> Result<()> {
         settings_theme: stored_settings_theme(),
         last_settings_page: Page::default(),
         last_settings_bounds: None,
+        preview_restore: None,
         material: stored_material(),
         preferences,
         sound_wave,
@@ -1978,6 +1992,7 @@ impl App {
             calendar_note: None,
             notification_note: self.notification_note,
             confirm_action: self.confirm_action,
+            overrides: self.override_badges(),
             config_status: config_store::snapshot()
                 .and_then(|s| {
                     config_notice::status(
@@ -2052,8 +2067,127 @@ impl App {
         true
     }
 
+    fn override_badges(&self) -> crate::settings_view::OverrideBadges {
+        use island_core::settings::{RuntimeContext, Settings, preference_source};
+        let text = config_store::text().unwrap_or_default();
+        let parsed = Settings::read(&text);
+        let ctx = RuntimeContext {
+            energy_saver: self.battery_saver,
+            reduced_motion: self.reduced_motion,
+            force_wave_still: self.wave_still,
+            transparency_disabled: !tray::transparency_is_on(),
+        };
+        let material_constrained = parsed.material(ctx).constraint.is_some();
+        let wave_constrained = parsed
+            .wave(ctx)
+            .constraint
+            .is_some_and(|c| c != island_core::settings::Constraint::WaveDisabled);
+        crate::settings_view::OverrideBadges {
+            material: preference_source(parsed.appearance.material.is_some(), material_constrained),
+            island_style: preference_source(parsed.appearance.island_style.is_some(), false),
+            settings_theme: preference_source(parsed.appearance.settings_theme.is_some(), false),
+            indicator_style: preference_source(parsed.indicators.indicator_style.is_some(), false),
+            media_layout: preference_source(parsed.music.media_layout.is_some(), false),
+            sound_wave: preference_source(parsed.music.sound_wave.is_some(), wave_constrained),
+            wave_shape: preference_source(parsed.music.wave_shape.is_some(), false),
+            wave_pattern: preference_source(parsed.music.wave_pattern.is_some(), false),
+            wave_style: preference_source(parsed.music.wave_style.is_some(), false),
+            task_layout: preference_source(parsed.activities.task_layout.is_some(), false),
+            progress_style: preference_source(parsed.activities.progress_style.is_some(), false),
+            quick_timeout: preference_source(
+                parsed.quick_controls.timeout_seconds.is_some(),
+                false,
+            ),
+        }
+    }
+
+    fn apply_visual_state(&mut self, state: PreviewRestore) {
+        self.material = state.material;
+        self.apply_material();
+        if self.placement.style != state.style {
+            self.set_style(state.style);
+        }
+        self.preferences = state.preferences;
+        self.renderer.set_preferences(state.preferences);
+        self.wave_style = state.wave_style;
+        let _ = self.renderer.set_wave_style(state.wave_style);
+        self.wave_shape = state.wave_shape;
+        let _ = self.renderer.set_wave_shape(state.wave_shape);
+        self.wave_pattern = state.wave_pattern;
+        let _ = self.renderer.set_wave_pattern(state.wave_pattern);
+        self.task_layout = state.task_layout;
+        self.island.set_task_layout(state.task_layout);
+        self.progress_style = state.progress_style;
+        self.island.set_progress_style(state.progress_style);
+        self.refresh();
+    }
+
+    fn clear_settings_preview(&mut self) {
+        if let Some(saved) = self.preview_restore.take() {
+            self.apply_visual_state(saved);
+            if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+                let state = self.settings_state(page);
+                if let Some(window) = &mut self.settings {
+                    window.update(state);
+                }
+            }
+        }
+    }
+
+    fn on_settings_hover(&mut self, hovered: Option<Action>) {
+        let is_previewable = matches!(
+            hovered,
+            Some(
+                Action::Material(_)
+                    | Action::Style(_)
+                    | Action::IndicatorStyle(_)
+                    | Action::MediaLayout(_)
+                    | Action::WaveStyle(_)
+                    | Action::WaveShape(_)
+                    | Action::WavePattern(_)
+                    | Action::Layout(_)
+                    | Action::Progress(_)
+            )
+        );
+        if !is_previewable {
+            self.clear_settings_preview();
+            return;
+        }
+        let base = *self.preview_restore.get_or_insert(PreviewRestore {
+            material: self.material,
+            style: self.placement.style,
+            preferences: self.preferences,
+            wave_style: self.wave_style,
+            wave_shape: self.wave_shape,
+            wave_pattern: self.wave_pattern,
+            task_layout: self.task_layout,
+            progress_style: self.progress_style,
+        });
+        let mut candidate = base;
+        match hovered.unwrap() {
+            Action::Material(m) => candidate.material = m,
+            Action::Style(s) => candidate.style = s,
+            Action::IndicatorStyle(i) => candidate.preferences.indicator_style = i,
+            Action::MediaLayout(l) => candidate.preferences.media_layout = l,
+            Action::WaveStyle(w) => candidate.wave_style = w,
+            Action::WaveShape(w) => candidate.wave_shape = w,
+            Action::WavePattern(w) => candidate.wave_pattern = w,
+            Action::Layout(l) => candidate.task_layout = l,
+            Action::Progress(p) => candidate.progress_style = p,
+            _ => return,
+        }
+        self.apply_visual_state(candidate);
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
     /// Every change takes effect at once, and the window then shows what is true.
     fn on_settings_action(&mut self, action: Action) {
+        self.clear_settings_preview();
         let Some(mut page) = self.settings.as_ref().map(|window| window.state().page) else {
             return;
         };
@@ -2423,6 +2557,28 @@ impl App {
             Action::Demo => self.toggle_demo(),
             Action::Reload => self.reload(),
             Action::EditFile => settings::open_in_editor(),
+            Action::ResetFeature(feature) => {
+                if self.confirm_action != Some(action) {
+                    self.confirm_action = Some(action);
+                } else {
+                    self.confirm_action = None;
+                    if settings::transform_or_report(|text| {
+                        island_core::settings::reset_feature(text, feature)
+                    }) {
+                        self.reload();
+                    }
+                }
+            }
+            Action::ResetAll => {
+                if self.confirm_action != Some(action) {
+                    self.confirm_action = Some(action);
+                } else {
+                    self.confirm_action = None;
+                    if settings::transform_or_report(island_core::settings::reset_all) {
+                        self.reload();
+                    }
+                }
+            }
             Action::Quit => {
                 unsafe {
                     let _ = DestroyWindow(self.island_window);
@@ -4782,10 +4938,26 @@ unsafe extern "system" fn settings_proc(
         WM_PAINT if with_app(App::paint_settings) == Some(true) => return LRESULT(0),
         WM_MOUSEMOVE => {
             let (x, y) = pointer_position(lparam);
-            with_app(|app| app.settings.as_mut().map(|window| window.on_pointer(x, y)));
+            with_app(|app| {
+                let changed = app
+                    .settings
+                    .as_mut()
+                    .and_then(|window| window.on_pointer(x, y));
+                if let Some(hovered) = changed {
+                    app.on_settings_hover(hovered);
+                }
+            });
         }
         WM_MOUSELEAVE => {
-            with_app(|app| app.settings.as_mut().map(SettingsWindow::on_pointer_left));
+            with_app(|app| {
+                let left = app
+                    .settings
+                    .as_mut()
+                    .is_some_and(SettingsWindow::on_pointer_left);
+                if left {
+                    app.on_settings_hover(None);
+                }
+            });
         }
         WM_LBUTTONDOWN => {
             with_app(|app| app.settings.as_ref().map(SettingsWindow::take_focus));
@@ -4867,6 +5039,7 @@ unsafe extern "system" fn settings_proc(
         }
         WM_DESTROY => {
             with_app(|app| {
+                app.clear_settings_preview();
                 if let Some(window) = &app.settings {
                     app.last_settings_page = window.state().page;
                     if let Some(bounds) = window.window_bounds() {

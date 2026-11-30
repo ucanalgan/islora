@@ -580,6 +580,16 @@ fn remember_core(
     value: &str,
     expected_snapshot: Option<&str>,
 ) -> (io::Result<()>, Committed, bool) {
+    transform_core(path, expected_snapshot, |text| {
+        island_core::config::write_value(text, key, value)
+    })
+}
+
+fn transform_core(
+    path: &Path,
+    expected_snapshot: Option<&str>,
+    transform: impl FnOnce(&str) -> String,
+) -> (io::Result<()>, Committed, bool) {
     let mut conflict = false;
     let mut committed = Committed::None;
     let result = (|| {
@@ -592,7 +602,7 @@ fn remember_core(
             conflict = true;
             return Err(io::Error::other(super::config_fs::PrimaryChanged));
         }
-        let updated = prepared_write(&text, key, value)?;
+        let updated = settings::prepared_transform(&text, transform)?;
         match config_commit::commit_primary(lock.directory(), path, &updated, Some(text.as_bytes()))
         {
             Ok(()) => {
@@ -793,6 +803,14 @@ fn request_reload_on_conflict<T>(flag: &AtomicBool, result: &io::Result<T>, conf
 pub(crate) fn update(key: &str, value: &str) -> io::Result<()> {
     let (result, conflict) = run_update(&STORE, writable_path, |path, expected| {
         remember_core(path, key, value, expected)
+    });
+    request_reload_on_conflict(&RELOAD_REQUEST, &result, conflict);
+    result
+}
+
+pub(crate) fn transform(f: impl FnOnce(&str) -> String) -> io::Result<()> {
+    let (result, conflict) = run_update(&STORE, writable_path, |path, expected| {
+        transform_core(path, expected, f)
     });
     request_reload_on_conflict(&RELOAD_REQUEST, &result, conflict);
     result

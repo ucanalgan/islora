@@ -535,7 +535,7 @@ impl SettingsWindow {
             .action_at(x as f32 / self.scale, y as f32 / self.scale)
     }
 
-    pub fn on_pointer(&mut self, x: i32, y: i32) {
+    pub fn on_pointer(&mut self, x: i32, y: i32) -> Option<Option<Action>> {
         if !self.tracking_pointer {
             let mut leave = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -545,18 +545,22 @@ impl SettingsWindow {
             };
             self.tracking_pointer = unsafe { TrackMouseEvent(&mut leave) }.is_ok();
         }
-        self.set_hovered(self.action_at(x, y));
+        let next = self.action_at(x, y);
+        self.set_hovered(next).then_some(next)
     }
 
-    pub fn on_pointer_left(&mut self) {
+    pub fn on_pointer_left(&mut self) -> bool {
         self.tracking_pointer = false;
-        self.set_hovered(None);
+        self.set_hovered(None)
     }
 
-    fn set_hovered(&mut self, action: Option<Action>) {
+    fn set_hovered(&mut self, action: Option<Action>) -> bool {
         if action != self.hovered {
             self.hovered = action;
             self.repaint();
+            true
+        } else {
+            false
         }
     }
 

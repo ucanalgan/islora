@@ -6,7 +6,7 @@ use island_core::layout::{
     IslandStyle, Material, ProgressStyle, StartMode, TaskLayout, WavePattern, WaveShape, WaveStyle,
 };
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
-use island_core::settings::SettingsTheme;
+use island_core::settings::{Feature, PreferenceSource, SettingsTheme};
 use island_core::settings_search::Section;
 
 pub const WINDOW_WIDTH: f32 = 840.0;
@@ -128,6 +128,63 @@ impl Page {
     pub fn has_address_field(self) -> bool {
         self == Page::Activities
     }
+
+    pub fn feature(self) -> Feature {
+        match self {
+            Page::Appearance => Feature::Appearance,
+            Page::SystemIndicators => Feature::SystemIndicators,
+            Page::MusicPlayer => Feature::MusicPlayer,
+            Page::Activities => Feature::Activities,
+            Page::SystemNotifications => Feature::SystemNotifications,
+            Page::QuickControls => Feature::QuickControls,
+            Page::General => Feature::General,
+        }
+    }
+}
+
+/// Smart Override Indicators for each primary setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverrideBadges {
+    pub material: PreferenceSource,
+    pub island_style: PreferenceSource,
+    pub settings_theme: PreferenceSource,
+    pub indicator_style: PreferenceSource,
+    pub media_layout: PreferenceSource,
+    pub sound_wave: PreferenceSource,
+    pub wave_shape: PreferenceSource,
+    pub wave_pattern: PreferenceSource,
+    pub wave_style: PreferenceSource,
+    pub task_layout: PreferenceSource,
+    pub progress_style: PreferenceSource,
+    pub quick_timeout: PreferenceSource,
+}
+
+impl Default for OverrideBadges {
+    fn default() -> Self {
+        Self {
+            material: PreferenceSource::Default,
+            island_style: PreferenceSource::Default,
+            settings_theme: PreferenceSource::Default,
+            indicator_style: PreferenceSource::Default,
+            media_layout: PreferenceSource::Default,
+            sound_wave: PreferenceSource::Default,
+            wave_shape: PreferenceSource::Default,
+            wave_pattern: PreferenceSource::Default,
+            wave_style: PreferenceSource::Default,
+            task_layout: PreferenceSource::Default,
+            progress_style: PreferenceSource::Default,
+            quick_timeout: PreferenceSource::Default,
+        }
+    }
+}
+
+pub fn caption_with_source(base: &str, source: PreferenceSource) -> String {
+    match source {
+        PreferenceSource::Default => base.to_owned(),
+        PreferenceSource::Custom | PreferenceSource::Automatic => {
+            format!("{base} · {}", source.label())
+        }
+    }
 }
 
 /// What a click on a control asks for.
@@ -161,6 +218,8 @@ pub enum Action {
     Demo,
     Reload,
     EditFile,
+    ResetFeature(Feature),
+    ResetAll,
     Quit,
 }
 
@@ -240,6 +299,8 @@ pub struct SettingsState {
     pub notification_note: Option<&'static str>,
     /// Action waiting for a second click/press to confirm a destructive reset.
     pub confirm_action: Option<Action>,
+    /// Smart Override Indicators for primary settings.
+    pub overrides: OverrideBadges,
     /// What is wrong with the settings file and what to do, two lines; None while settings work normally.
     pub config_status: Option<(&'static str, &'static str)>,
 }
@@ -445,12 +506,13 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
         );
     }
 
+    let reset_w = 164.0;
     view.labels.push(Label {
         text: state.page.label().to_owned(),
         bounds: Rect {
             x: left,
             y: 20.0,
-            width,
+            width: (width - reset_w - 12.0).max(80.0),
             height: 36.0,
         },
         size: 22.0,
@@ -469,6 +531,34 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
         Page::General => general(&mut view, state, metrics),
     }
 
+    let (reset_action, reset_label) = if state.page == Page::General {
+        let label = if state.confirm_action == Some(Action::ResetAll) {
+            "Tümünü sıfırla (onayla)"
+        } else {
+            "Tüm ayarları sıfırla"
+        };
+        (Action::ResetAll, label)
+    } else {
+        let action = Action::ResetFeature(state.page.feature());
+        let label = if state.confirm_action == Some(action) {
+            "Sıfırlamayı onayla"
+        } else {
+            "Bölümü sıfırla"
+        };
+        (action, label)
+    };
+    view.control(
+        reset_action,
+        Look::Button,
+        Rect {
+            x: left + width - reset_w,
+            y: 22.0,
+            width: reset_w,
+            height: 30.0,
+        },
+        reset_label,
+    );
+
     view
 }
 
@@ -485,7 +575,12 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
     let half = (m.width - GAP) / 2.0;
     let right_x = m.left + half + GAP;
     let y0 = preview.y + preview.height + 32.0;
-    view.caption_in("Tasarım", m.left, y0, half);
+    view.caption_in(
+        caption_with_source("Tasarım", state.overrides.material),
+        m.left,
+        y0,
+        half,
+    );
     view.choices_in(
         m.left,
         y0 + 20.0,
@@ -504,7 +599,12 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             ),
         ],
     );
-    view.caption_in("Biçim", right_x, y0, half);
+    view.caption_in(
+        caption_with_source("Biçim", state.overrides.island_style),
+        right_x,
+        y0,
+        half,
+    );
     view.choices_in(
         right_x,
         y0 + 20.0,
@@ -525,7 +625,12 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
     );
 
     let y1 = y0 + 70.0;
-    view.caption_in("Ayarlar penceresi teması", m.left, y1, m.width);
+    view.caption_in(
+        caption_with_source("Ayarlar penceresi teması", state.overrides.settings_theme),
+        m.left,
+        y1,
+        m.width,
+    );
     view.choices_in(
         m.left,
         y1 + 20.0,
@@ -586,7 +691,15 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
     );
 
     let y0 = preview.y + preview.height + 36.0;
-    view.caption_in("Sistem göstergesi görünümü", m.left, y0, m.width);
+    view.caption_in(
+        caption_with_source(
+            "Sistem göstergesi görünümü",
+            state.overrides.indicator_style,
+        ),
+        m.left,
+        y0,
+        m.width,
+    );
     view.choices_in(
         m.left,
         y0 + 22.0,
@@ -640,7 +753,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     );
 
     let y0 = preview.y + preview.height + 32.0;
-    view.caption_in("Müzik görünümü", m.left, y0, m.width);
+    view.caption_in(
+        caption_with_source("Müzik görünümü", state.overrides.media_layout),
+        m.left,
+        y0,
+        m.width,
+    );
     view.choices_in(
         m.left,
         y0 + 20.0,
@@ -667,7 +785,7 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             width: m.width,
             height: 38.0,
         },
-        "Ses dalgası",
+        caption_with_source("Ses dalgası", state.overrides.sound_wave),
     );
     view.caption_in(
         "Dekoratif müzik göstergesi; ses analizi yapmaz",
@@ -677,7 +795,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     );
 
     let y2 = y1 + 66.0;
-    view.caption_in("Dalga şekli", m.left, y2, m.width);
+    view.caption_in(
+        caption_with_source("Dalga şekli", state.overrides.wave_shape),
+        m.left,
+        y2,
+        m.width,
+    );
     view.choices_in(
         m.left,
         y2 + 20.0,
@@ -695,7 +818,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     let half = (m.width - GAP) / 2.0;
     let right_x = m.left + half + GAP;
     let y3 = y2 + 66.0;
-    view.caption_in("Dalga deseni", m.left, y3, half);
+    view.caption_in(
+        caption_with_source("Dalga deseni", state.overrides.wave_pattern),
+        m.left,
+        y3,
+        half,
+    );
     view.choices_in(
         m.left,
         y3 + 20.0,
@@ -709,7 +837,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-    view.caption_in("Dalga hareketi", right_x, y3, half);
+    view.caption_in(
+        caption_with_source("Dalga hareketi", state.overrides.wave_style),
+        right_x,
+        y3,
+        half,
+    );
     view.choices_in(
         right_x,
         y3 + 20.0,
@@ -732,7 +865,12 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
     let half = (m.width - GAP) / 2.0;
     let right_x = m.left + half + GAP;
     let y0 = preview.y + preview.height + 10.0;
-    view.caption_in("Görev düzeni", m.left, y0, half);
+    view.caption_in(
+        caption_with_source("Görev düzeni", state.overrides.task_layout),
+        m.left,
+        y0,
+        half,
+    );
     view.choices_in(
         m.left,
         y0 + 18.0,
@@ -746,7 +884,12 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-    view.caption_in("Gönderim ilerlemesi", right_x, y0, half);
+    view.caption_in(
+        caption_with_source("Gönderim ilerlemesi", state.overrides.progress_style),
+        right_x,
+        y0,
+        half,
+    );
     view.choices_in(
         right_x,
         y0 + 18.0,
@@ -955,7 +1098,10 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
 
 fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
     view.caption_in(
-        "Hızlı Kontroller otomatik kapanma süresi",
+        caption_with_source(
+            "Hızlı Kontroller otomatik kapanma süresi",
+            state.overrides.quick_timeout,
+        ),
         m.left,
         TOP,
         m.width,
@@ -1187,6 +1333,7 @@ mod tests {
             calendar_note: Some("Kaydedildi"),
             notification_note: None,
             confirm_action: None,
+            overrides: OverrideBadges::default(),
             config_status: None,
         }
     }
@@ -1519,5 +1666,43 @@ mod tests {
         assert!(!is_calendar_address("example.com/basic.ics"));
         assert!(!is_calendar_address("https://example.com/a b.ics"));
         assert!(!is_calendar_address("https://example.com/a\".ics"));
+    }
+
+    #[test]
+    fn override_badges_and_confirmed_reset_buttons_render_cleanly() {
+        assert_eq!(
+            caption_with_source("Tasarım", PreferenceSource::Default),
+            "Tasarım"
+        );
+        assert_eq!(
+            caption_with_source("Tasarım", PreferenceSource::Custom),
+            "Tasarım · Özel"
+        );
+        assert_eq!(
+            caption_with_source("Tasarım", PreferenceSource::Automatic),
+            "Tasarım · Otomatik"
+        );
+
+        let mut app_state = state(Page::Appearance);
+        app_state.overrides.material = PreferenceSource::Automatic;
+        app_state.confirm_action = Some(Action::ResetFeature(Feature::Appearance));
+        let v = view(&app_state);
+        assert!(v.labels.iter().any(|l| l.text == "Tasarım · Otomatik"));
+        let reset = v
+            .controls
+            .iter()
+            .find(|c| c.action == Action::ResetFeature(Feature::Appearance))
+            .unwrap();
+        assert_eq!(reset.label, "Sıfırlamayı onayla");
+
+        let mut general_state = state(Page::General);
+        general_state.confirm_action = Some(Action::ResetAll);
+        let gv = view(&general_state);
+        let reset_all = gv
+            .controls
+            .iter()
+            .find(|c| c.action == Action::ResetAll)
+            .unwrap();
+        assert_eq!(reset_all.label, "Tümünü sıfırla (onayla)");
     }
 }

@@ -424,12 +424,29 @@ pub(crate) fn write_permission(text: &str) -> Result<(), WriteRefusal> {
 /// must leave the configuration alone, including when the result would
 /// exceed the size limit.
 pub(crate) fn prepared_write(text: &str, key: &str, value: &str) -> Result<String, WriteRefusal> {
+    prepared_transform(text, |current| write_value(current, key, value))
+}
+
+pub(crate) fn prepared_transform(
+    text: &str,
+    transform: impl FnOnce(&str) -> String,
+) -> Result<String, WriteRefusal> {
     write_permission(text)?;
-    let updated = write_value(text, key, value);
+    let updated = transform(text);
     if updated.len() > island_core::migration::MAX_CONFIG_BYTES {
         return Err(WriteRefusal::UpdateTooLarge);
     }
     Ok(updated)
+}
+
+pub fn transform_or_report(transform: impl FnOnce(&str) -> String) -> bool {
+    match save_with_rollback(|| super::config_store::transform(transform), || true) {
+        Ok(()) => true,
+        Err(failure) => {
+            report_persistence_failure(failure);
+            false
+        }
+    }
 }
 
 pub(crate) fn locked_update<T>(
