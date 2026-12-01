@@ -248,6 +248,17 @@ impl Painter {
         painting: &Painting,
         out_path: &str,
     ) -> Result<()> {
+        Self::render_layers_to_png(width, height, bg, &[(painting, 0.0, 0.0)], out_path)
+    }
+
+    #[cfg(test)]
+    pub fn render_layers_to_png(
+        width: u32,
+        height: u32,
+        bg: [f32; 4],
+        layers: &[(&Painting, f32, f32)],
+        out_path: &str,
+    ) -> Result<()> {
         use windows::Win32::Foundation::GENERIC_WRITE;
         use windows::Win32::Graphics::Direct2D::Common::{
             D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -304,7 +315,12 @@ impl Painter {
                     b: bg[2],
                     a: bg[3],
                 }));
-                painter.draw_on(&dc, painting)?;
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                for (painting, ox, oy) in layers {
+                    dc.SetTransform(&Matrix3x2::translation(*ox, *oy));
+                    painter.draw_on(&dc, painting)?;
+                }
+                dc.SetTransform(&Matrix3x2::identity());
                 dc.EndDraw(None, None)?;
 
                 let stream = wic.CreateStream()?;

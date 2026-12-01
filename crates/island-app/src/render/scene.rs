@@ -3422,4 +3422,434 @@ mod tests {
         assert!(shown.shows_wave());
         assert!(!hidden.shows_wave());
     }
+
+    #[test]
+    #[ignore]
+    fn render_all_readme_island_screenshots() {
+        use std::sync::Arc;
+
+        use super::super::text::Painter;
+        use island_core::activity::{Activity, Bubble, Icon, Kind, TimerView};
+        use island_core::drop::{DropView, Zone};
+        use island_core::layout::{ProgressStyle, StartMode, WaveShape};
+        use island_core::media::{MediaSnapshot, RepeatMode};
+        use island_core::qr::QrMatrix;
+        use island_core::quick_controls::{Page as QuickPage, RadioState, Target as QuickTarget};
+        use island_core::scheduler::{
+            CalendarState, Frame, PanelView, Presentation, QuickCalendarView, QuickControlsView,
+        };
+        use island_core::transfer::{Shown as TransferShown, TransferView};
+
+        let out_dir = format!("{}/../../assets/screenshots", env!("CARGO_MANIFEST_DIR"));
+        let scale = 2.0_f32;
+        let desktop_bg = [0.095, 0.105, 0.135, 1.0];
+        let clock = ClockText {
+            time: "14:25".into(),
+            date: "Salı, 1 Aralık".into(),
+        };
+
+        let render_pill_shot = |filename: &str,
+                                scene: &Scene,
+                                pill_dip: Pill,
+                                notch: bool,
+                                glass: bool,
+                                wave: bool,
+                                bubble: Option<&Bubble>| {
+            let pill = pill_dip.scaled(scale);
+            let bubble_size = Pill::BUBBLE.scaled(scale);
+            let gap = 10.0 * scale;
+            let pad_x = 36.0 * scale;
+            let pad_top = if notch { 0.0 } else { 14.0 * scale };
+            let pad_bottom = 18.0 * scale;
+            let content_w = if bubble.is_some() {
+                pill.width + gap + bubble_size.width
+            } else {
+                pill.width
+            };
+            let canvas_w = (content_w + pad_x * 2.0).max(460.0 * scale).round() as u32;
+            let canvas_h = (pill.height + pad_top + pad_bottom).round() as u32;
+            let pill_x = (canvas_w as f32 - content_w) / 2.0;
+            let pill_y = pad_top;
+
+            let mut bg_paint = Painting::default();
+            if glass {
+                // Soft colorful backdrop blobs so glass translucency reads clearly.
+                bg_paint.shapes.push(ShapeRun {
+                    bounds: Bounds {
+                        x: 0.0,
+                        y: 0.0,
+                        width: canvas_w as f32,
+                        height: canvas_h as f32,
+                    },
+                    radius: 0.0,
+                    fill: [0.10, 0.14, 0.24, 1.0],
+                    border: None,
+                });
+                bg_paint.shapes.push(ShapeRun {
+                    bounds: Bounds {
+                        x: canvas_w as f32 * 0.18,
+                        y: -20.0 * scale,
+                        width: 190.0 * scale,
+                        height: 120.0 * scale,
+                    },
+                    radius: 60.0 * scale,
+                    fill: [0.22, 0.45, 0.78, 0.48],
+                    border: None,
+                });
+                bg_paint.shapes.push(ShapeRun {
+                    bounds: Bounds {
+                        x: canvas_w as f32 * 0.50,
+                        y: -10.0 * scale,
+                        width: 210.0 * scale,
+                        height: 110.0 * scale,
+                    },
+                    radius: 55.0 * scale,
+                    fill: [0.68, 0.30, 0.52, 0.42],
+                    border: None,
+                });
+            }
+
+            let pill_fill = if glass {
+                [0.10, 0.11, 0.15, 0.68]
+            } else {
+                [0.035, 0.035, 0.042, 1.0]
+            };
+            let pill_border = if glass {
+                Some(([1.0, 1.0, 1.0, 0.22], 1.2 * scale))
+            } else {
+                Some(([1.0, 1.0, 1.0, 0.08], 1.0 * scale))
+            };
+            let corner = pill.radius / scale;
+            bg_paint.shapes.push(ShapeRun {
+                bounds: Bounds {
+                    x: pill_x,
+                    y: if notch { -pill.radius } else { pill_y },
+                    width: pill.width,
+                    height: if notch {
+                        pill.height + pill.radius
+                    } else {
+                        pill.height
+                    },
+                },
+                radius: pill.radius,
+                fill: pill_fill,
+                border: pill_border,
+            });
+
+            if wave {
+                let geom = WaveShape::FluidWave.geometry();
+                let w_total = geom.total_width() * scale;
+                let wx = pill_x + pill.width
+                    - (WAVE_RESERVED * scale - w_total) / 2.0
+                    - w_total
+                    - 4.0 * scale;
+                let wy = pill_y + (pill.height - geom.height * scale) / 2.0;
+                let heights = [0.42_f32, 0.92, 0.65, 1.0, 0.50];
+                for (i, h_frac) in heights.into_iter().enumerate() {
+                    let bw = geom.element_width * scale;
+                    let bh = (geom.height * scale * h_frac).max(bw);
+                    let bx = wx + i as f32 * (geom.element_width + geom.gap) * scale;
+                    let by = wy + (geom.height * scale - bh) / 2.0;
+                    bg_paint.shapes.push(ShapeRun {
+                        bounds: Bounds {
+                            x: bx,
+                            y: by,
+                            width: bw,
+                            height: bh,
+                        },
+                        radius: bw / 2.0,
+                        fill: [1.0, 0.624, 0.039, 0.95],
+                        border: None,
+                    });
+                }
+            }
+
+            let content_paint = scene.painting(pill, scale, corner, notch);
+            let mut bubble_paint = Painting::default();
+            let (bx, by) = if let Some(b) = bubble {
+                let bx = pill_x + pill.width + gap;
+                let by = pill_y + (pill.height - bubble_size.height) / 2.0;
+                bg_paint.shapes.push(ShapeRun {
+                    bounds: Bounds {
+                        x: bx,
+                        y: by,
+                        width: bubble_size.width,
+                        height: bubble_size.height,
+                    },
+                    radius: bubble_size.radius,
+                    fill: pill_fill,
+                    border: pill_border,
+                });
+                bubble_paint = bubble_painting(b, bubble_size.width, scale);
+                (bx, by)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let path = format!("{out_dir}/{filename}");
+            if bubble.is_some() {
+                Painter::render_layers_to_png(
+                    canvas_w,
+                    canvas_h,
+                    desktop_bg,
+                    &[
+                        (&bg_paint, 0.0, 0.0),
+                        (&content_paint, pill_x, pill_y),
+                        (&bubble_paint, bx, by),
+                    ],
+                    &path,
+                )
+                .unwrap();
+            } else {
+                Painter::render_layers_to_png(
+                    canvas_w,
+                    canvas_h,
+                    desktop_bg,
+                    &[(&bg_paint, 0.0, 0.0), (&content_paint, pill_x, pill_y)],
+                    &path,
+                )
+                .unwrap();
+            }
+        };
+
+        let sample_media = MediaSnapshot {
+            new_position: true,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            playing: true,
+            artwork: None,
+            position_ms: 102_000,
+            duration_ms: 243_000,
+            rate: 1.0,
+            sampled_at: 1_000,
+            shuffle: Some(true),
+            repeat: Some(RepeatMode::All),
+            is_music: true,
+            can_previous: true,
+            can_next: true,
+            can_seek: true,
+        };
+        let music_activity = Activity {
+            leading: "Midnight City".into(),
+            title: "Midnight City".into(),
+            detail: "M83".into(),
+            icon: Some(Icon::Music),
+            media: Some(sample_media),
+            ..Activity::new(Kind::Media)
+        };
+        let camera_bubble = Bubble::Symbol(Icon::Camera);
+
+        // 1. island.png (compact music + wave + camera bubble)
+        let compact_frame = Frame {
+            presentation: Presentation::Compact,
+            activity: Some(music_activity.clone()),
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: None,
+            chime: false,
+            wake_at: None,
+        };
+        let mut compact_scene = Scene::new(&compact_frame, &clock, 1_000, None, true);
+        compact_scene.fit = compact_scene.fit(|text, size, _| text.len() as f32 * size * 0.54);
+        let compact_pill = Pill {
+            width: compact_scene.fit.width,
+            ..Pill::COMPACT
+        };
+        render_pill_shot(
+            "island.png",
+            &compact_scene,
+            compact_pill,
+            false,
+            false,
+            true,
+            Some(&camera_bubble),
+        );
+
+        // 2. notch.png (notch style + compact music + wave)
+        render_pill_shot(
+            "notch.png",
+            &compact_scene,
+            compact_pill,
+            true,
+            false,
+            true,
+            None,
+        );
+
+        // 3. glass.png (glass material compact music + wave over colorful backdrop)
+        render_pill_shot(
+            "glass.png",
+            &compact_scene,
+            compact_pill,
+            false,
+            true,
+            true,
+            None,
+        );
+
+        // 4. music.png (expanded music player)
+        let expanded_music_frame = Frame {
+            presentation: Presentation::Expanded,
+            activity: Some(music_activity.clone()),
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: None,
+            chime: false,
+            wake_at: None,
+        };
+        let expanded_music_scene = Scene::new(&expanded_music_frame, &clock, 1_000, None, true);
+        render_pill_shot(
+            "music.png",
+            &expanded_music_scene,
+            Pill::EXPANDED,
+            false,
+            false,
+            false,
+            None,
+        );
+
+        // 5. timer.png (expanded running timer)
+        let timer_activity = Activity {
+            title: "14:32".into(),
+            detail: "Odak · 25 dk".into(),
+            icon: Some(Icon::Timer),
+            timer: Some(TimerView {
+                running: true,
+                has_controls: true,
+                left: Some(581),
+            }),
+            ..Activity::new(Kind::TimerRunning)
+        };
+        let timer_frame = Frame {
+            presentation: Presentation::Expanded,
+            activity: Some(timer_activity),
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: None,
+            chime: false,
+            wake_at: None,
+        };
+        let timer_scene = Scene::new(&timer_frame, &clock, 1_000, None, false);
+        render_pill_shot(
+            "timer.png",
+            &timer_scene,
+            Pill::EXPANDED,
+            false,
+            false,
+            false,
+            None,
+        );
+
+        // 6. drop.png (file drop overlay)
+        let drop_frame = Frame {
+            presentation: Presentation::Expanded,
+            activity: None,
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: Some(PanelView::Drop(DropView {
+                header: "2 dosya".into(),
+                hovered: Some(Zone::Phone),
+                phone_refusal: None,
+                convert_refusal: None,
+            })),
+            chime: false,
+            wake_at: None,
+        };
+        let drop_scene = Scene::new(&drop_frame, &clock, 1_000, None, false);
+        render_pill_shot(
+            "drop.png",
+            &drop_scene,
+            Pill::EXPANDED,
+            false,
+            false,
+            false,
+            None,
+        );
+
+        // 7. phone.png (phone transfer QR code + music bubble)
+        let qr = Arc::new(QrMatrix::encode("http://192.168.1.42:54321/islora-demo-token").unwrap());
+        let transfer_activity = Activity {
+            title: "Telefona gönder".into(),
+            detail: "Wi-Fi · Ev".into(),
+            icon: Some(Icon::Phone),
+            transfer: Some(TransferView {
+                code: qr,
+                summary: "2 dosya · 4,8 MB".into(),
+                network: "Wi-Fi · Ev".into(),
+                warning: None,
+                shown: TransferShown::Waiting {
+                    left: "4:05".into(),
+                },
+                style: ProgressStyle::Edge,
+                direct: None,
+                offline: false,
+                nudge: false,
+            }),
+            ..Activity::new(Kind::Transfer)
+        };
+        let phone_frame = Frame {
+            presentation: Presentation::Expanded,
+            activity: Some(transfer_activity),
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: None,
+            chime: false,
+            wake_at: None,
+        };
+        let phone_scene = Scene::new(&phone_frame, &clock, 1_000, None, false);
+        let music_bubble = Bubble::Symbol(Icon::Music);
+        render_pill_shot(
+            "phone.png",
+            &phone_scene,
+            Pill::EXPANDED,
+            false,
+            false,
+            false,
+            Some(&music_bubble),
+        );
+
+        // 8. quick_controls.png (NEW! Quick Controls panel)
+        let qc_frame = Frame {
+            presentation: Presentation::Expanded,
+            activity: None,
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: Some(PanelView::QuickControls(QuickControlsView {
+                page: QuickPage::Main,
+                focused: Some(QuickTarget::Control(
+                    island_core::quick_controls::Control::Volume,
+                )),
+                calendar: QuickCalendarView {
+                    state: CalendarState::Ready,
+                    coming: Vec::new(),
+                },
+                presets: [5, 10, 15, 25],
+                mode: StartMode::Focus,
+                modes_offered: true,
+                volume: Some((72, false)),
+                brightness: Some(80),
+                wifi: RadioState::On,
+                bluetooth: RadioState::On,
+                privacy: false,
+            })),
+            chime: false,
+            wake_at: None,
+        };
+        let qc_scene = Scene::new(&qc_frame, &clock, 1_000, None, false);
+        render_pill_shot(
+            "quick_controls.png",
+            &qc_scene,
+            Pill::EXPANDED,
+            false,
+            false,
+            false,
+            None,
+        );
+    }
 }

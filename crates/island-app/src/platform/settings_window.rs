@@ -2126,8 +2126,13 @@ mod screenshot_tests {
     #[test]
     #[ignore]
     fn render_readme_settings_screenshot() {
+        render_page_png(Page::Appearance, "settings.png");
+        render_page_png(Page::MusicPlayer, "settings_music.png");
+    }
+
+    fn render_page_png(page: Page, filename: &str) {
         let state = SettingsState {
-            page: Page::Appearance,
+            page,
             settings_theme: SettingsTheme::Dark,
             material: Material::Glass,
             preferences: PresentationPreferences::default(),
@@ -2427,7 +2432,7 @@ mod screenshot_tests {
         }
 
         let out = format!(
-            "{}/../../assets/screenshots/settings.png",
+            "{}/../../assets/screenshots/{filename}",
             env!("CARGO_MANIFEST_DIR")
         );
         Painter::render_to_png(
