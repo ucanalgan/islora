@@ -271,6 +271,20 @@ pub const ENTRIES: &[SearchEntry] = &[
         description: "Windows uygulama bildirimlerini adada göster",
     },
     SearchEntry {
+        key: "suppress_native_toast",
+        section: Section::SystemNotifications,
+        name: "Windows bildirim kartlarını gizle",
+        aliases: &[
+            "toast",
+            "banner",
+            "bildirim",
+            "gizle",
+            "dnd",
+            "hide native notification",
+        ],
+        description: "DND açmadan yalnızca Islora çalışırken Windows toast kartlarını gizle",
+    },
+    SearchEntry {
         key: "focus_hides_notifications",
         section: Section::SystemNotifications,
         name: "Odak oturumunda gizle",
@@ -303,6 +317,15 @@ pub const ENTRIES: &[SearchEntry] = &[
         name: "Windows ile başlat",
         aliases: &["otomatik başlat", "startup", "autostart", "açılış"],
         description: "Oturum açıldığında Islora'yı otomatik başlat",
+    },
+    SearchEntry {
+        key: "language",
+        section: Section::General,
+        name: "Dil / Language",
+        aliases: &[
+            "dil", "language", "english", "türkçe", "turkish", "tr", "en",
+        ],
+        description: "Arayüz dilini seçin (English / Türkçe)",
     },
     SearchEntry {
         key: "monitor",

@@ -36,9 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, HRESULT, Result, s, w};
 
 /// Verified Windows 11 build range for `XamlExplorerHostIslandWindow` OSD matching
-/// (22H2 22621, 23H2 22631, 24H2 26100, 25H2/Insider up to 26200).
+/// (22H2 22621, 23H2 22631, 24H2 26100, 25H2 26200, Insider up to 26500).
 const MIN_SUPPORTED_BUILD: u32 = 22_621;
-const MAX_SUPPORTED_BUILD: u32 = 26_200;
+const MAX_SUPPORTED_BUILD: u32 = 26_500;
 const MAX_HIDE_FAILURES: u8 = 3;
 const POST_HIDE_VERIFY_MS: u32 = 50;
 
@@ -66,6 +66,10 @@ pub fn check_support() -> OsdSupport {
         Some(build) => OsdSupport::UnsupportedBuild(build),
         None => OsdSupport::UnknownBuild,
     }
+}
+
+pub fn is_self_disabled() -> bool {
+    SELF_DISABLED.load(Ordering::Relaxed)
 }
 
 pub struct NativeOsd {
@@ -361,7 +365,8 @@ mod tests {
         assert!(is_supported_build(22_621)); // Windows 11 22H2
         assert!(is_supported_build(22_631)); // Windows 11 23H2
         assert!(is_supported_build(26_100)); // Windows 11 24H2
-        assert!(is_supported_build(26_200));
+        assert!(is_supported_build(26_200)); // Windows 11 25H2
+        assert!(is_supported_build(26_300)); // Windows 11 Insider
         assert!(!is_supported_build(30_000)); // Unknown future build
     }
 

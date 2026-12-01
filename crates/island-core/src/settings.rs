@@ -118,6 +118,43 @@ impl WindowBounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    English,
+    Turkish,
+}
+
+impl Language {
+    pub const ALL: [Self; 2] = [Self::English, Self::Turkish];
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Turkish => "tr",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Turkish => "Türkçe",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "en" => Some(Self::English),
+            "tr" => Some(Self::Turkish),
+            _ => None,
+        }
+    }
+
+    pub fn is_turkish(self) -> bool {
+        self == Self::Turkish
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Appearance {
     pub island_style: Option<IslandStyle>,
@@ -151,6 +188,7 @@ pub struct Activities {
 pub struct SystemNotifications {
     pub notices_off: Option<Vec<String>>,
     pub windows_notifications: Option<bool>,
+    pub suppress_native_toast: Option<bool>,
     pub focus_hides_notifications: Option<bool>,
     pub muted_apps: Option<Vec<String>>,
     pub high_priority_apps: Option<Vec<String>>,
@@ -164,6 +202,7 @@ pub struct QuickControls {
 pub struct General {
     pub autostart: Option<bool>,
     pub monitor: Option<String>,
+    pub language: Option<Language>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -251,6 +290,7 @@ impl Settings {
             notifications: SystemNotifications {
                 notices_off: list(text, "notices_off"),
                 windows_notifications: boolean(text, "windows_notifications"),
+                suppress_native_toast: boolean(text, "suppress_native_toast"),
                 focus_hides_notifications: boolean(text, "focus_hides_notifications"),
                 muted_apps: list(text, "muted_apps"),
                 high_priority_apps: list(text, "high_priority_apps"),
@@ -264,6 +304,9 @@ impl Settings {
             general: General {
                 autostart: config::read_autostart(text),
                 monitor: config::read_value(text, "monitor"),
+                language: config::read_value(text, "language")
+                    .as_deref()
+                    .and_then(Language::parse),
             },
             legacy_presentation: config::read_presentation_preferences(&config::remove_settings(
                 text,
@@ -343,6 +386,9 @@ impl SystemNotifications {
     pub fn windows_notifications(&self) -> bool {
         self.windows_notifications.unwrap_or(false)
     }
+    pub fn suppress_native_toast(&self) -> bool {
+        self.suppress_native_toast.unwrap_or(false)
+    }
     pub fn focus_hides_notifications(&self) -> bool {
         self.focus_hides_notifications.unwrap_or(true)
     }
@@ -351,6 +397,11 @@ impl QuickControls {
     pub fn timeout_seconds(&self) -> u64 {
         self.timeout_seconds
             .unwrap_or(crate::quick_controls::DEFAULT_INACTIVITY_MS / 1000)
+    }
+}
+impl General {
+    pub fn language(&self) -> Language {
+        self.language.unwrap_or_default()
     }
 }
 /// Why a preference is temporarily constrained. The preference itself remains unchanged.
@@ -495,13 +546,14 @@ impl Feature {
             Self::SystemNotifications => &[
                 "notices_off",
                 "windows_notifications",
+                "suppress_native_toast",
                 "focus_hides_notifications",
                 "muted_apps",
                 "high_priority_apps",
                 "private_apps",
             ],
             Self::QuickControls => &["quick_controls_timeout"],
-            Self::General => &["autostart", "monitor"],
+            Self::General => &["autostart", "monitor", "language"],
         }
     }
 }

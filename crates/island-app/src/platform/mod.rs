@@ -11,6 +11,7 @@ pub mod drop_target;
 pub mod file_dialog;
 pub mod hotkey;
 pub mod native_osd;
+pub mod native_toast;
 pub mod settings;
 pub mod settings_window;
 pub mod shell;

@@ -1,12 +1,13 @@
 //! What the settings window shows and where, in DIPs. Nothing here draws, so the
 //! layout and what each click means can be tested without a window.
 
+use crate::i18n::tf;
 pub use island_core::geometry::Rect;
 use island_core::layout::{
     IslandStyle, Material, ProgressStyle, StartMode, TaskLayout, WavePattern, WaveShape, WaveStyle,
 };
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
-use island_core::settings::{Feature, HealthState, PreferenceSource, SettingsTheme};
+use island_core::settings::{Feature, HealthState, Language, PreferenceSource, SettingsTheme};
 use island_core::settings_search::{Section, search};
 
 pub const WINDOW_WIDTH: f32 = 840.0;
@@ -76,8 +77,18 @@ impl Page {
         Page::General,
     ];
 
-    pub fn label(self) -> &'static str {
-        self.to_section().label()
+    pub fn label_in(self, lang: Language) -> &'static str {
+        match self {
+            Page::Appearance => tf(lang, "Appearance", "Görünüm"),
+            Page::SystemIndicators => tf(lang, "System Indicators", "Sistem Göstergeleri"),
+            Page::MusicPlayer => tf(lang, "Music Player", "Müzik Çalar"),
+            Page::Activities => tf(lang, "Activities", "Etkinlikler"),
+            Page::SystemNotifications => {
+                tf(lang, "System & Notifications", "Sistem ve Bildirimler")
+            }
+            Page::QuickControls => tf(lang, "Quick Controls", "Hızlı Kontroller"),
+            Page::General => tf(lang, "General", "Genel"),
+        }
     }
 
     pub fn id(self) -> &'static str {
@@ -178,12 +189,41 @@ impl Default for OverrideBadges {
     }
 }
 
-pub fn caption_with_source(base: &str, source: PreferenceSource) -> String {
+pub fn caption_with_source_in(base: &str, source: PreferenceSource, lang: Language) -> String {
     match source {
         PreferenceSource::Default => base.to_owned(),
-        PreferenceSource::Custom | PreferenceSource::Automatic => {
-            format!("{base} · {}", source.label())
-        }
+        PreferenceSource::Custom => format!("{base} · {}", tf(lang, "Custom", "Özel")),
+        PreferenceSource::Automatic => format!("{base} · {}", tf(lang, "Automatic", "Otomatik")),
+    }
+}
+
+fn notice_label(setting: &str, tr_fallback: &'static str, lang: Language) -> &'static str {
+    if lang.is_turkish() {
+        return tr_fallback;
+    }
+    match setting {
+        "volume" => "Volume",
+        "brightness" => "Brightness",
+        "audio_output" => "Audio output",
+        "microphone" => "Microphone",
+        "microphone_use" => "Mic in use",
+        "camera" => "Camera",
+        "internet" => "Internet",
+        "wifi" => "Wi-Fi",
+        "vpn" => "VPN",
+        "airplane" => "Airplane mode",
+        "bluetooth_battery" => "Bluetooth battery",
+        "airpods" => "AirPods",
+        "usb" => "USB",
+        "display" => "Displays",
+        "screenshot" => "Screenshot",
+        "clipboard" => "Clipboard",
+        "track_change" => "Track change",
+        "battery_saver" => "Energy saver",
+        "keyboard_language" => "Keyboard layout",
+        "cpu" => "CPU",
+        "memory" => "Memory",
+        _ => tr_fallback,
     }
 }
 
@@ -210,12 +250,14 @@ pub enum Action {
     WavePattern(WavePattern),
     Notice(usize),
     WindowsNotifications,
+    SuppressNativeToast,
     FocusHidesNotifications,
     ClearMutedApps,
     Preset { index: usize, longer: bool },
     Mode(StartMode),
     SaveCalendar,
     Autostart,
+    Language(Language),
     Demo,
     Reload,
     EditFile,
@@ -289,6 +331,7 @@ pub struct SettingsState {
     pub reduced_motion: bool,
     pub visible_idle: bool,
     pub suppress_native_osd: bool,
+    pub native_osd_status: Option<String>,
     pub quick_timeout: u64,
     pub battery_saver: bool,
     pub wave_style: WaveStyle,
@@ -296,11 +339,13 @@ pub struct SettingsState {
     pub wave_pattern: WavePattern,
     pub notices_off: Vec<String>,
     pub windows_notifications: bool,
+    pub suppress_native_toast: bool,
     pub focus_hides_notifications: bool,
     pub muted_app_count: usize,
     pub presets: [u64; 4],
     pub mode: StartMode,
     pub autostart: bool,
+    pub language: Language,
     pub demo_running: bool,
     /// The answer to the last attempt to save the calendar address.
     pub calendar_note: Option<&'static str>,
@@ -517,6 +562,7 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
         });
     }
 
+    let lang = state.language;
     let tab_top = if sidebar_compact { 66.0 } else { 96.0 };
     for (index, page) in Page::ALL.into_iter().enumerate() {
         let bounds = Rect {
@@ -533,14 +579,14 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
                 icon: page.icon(),
             },
             bounds,
-            page.label(),
+            page.label_in(lang),
         );
     }
 
     let reset_w = 164.0;
     if !state.search_query.trim().is_empty() {
         view.labels.push(Label {
-            text: "Arama sonuçları".to_owned(),
+            text: tf(lang, "Search results", "Arama sonuçları").to_owned(),
             bounds: Rect {
                 x: left,
                 y: 20.0,
@@ -562,13 +608,13 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
                 width: reset_w,
                 height: 30.0,
             },
-            "Aramayı temizle",
+            tf(lang, "Clear search", "Aramayı temizle"),
         );
         return view;
     }
 
     view.labels.push(Label {
-        text: state.page.label().to_owned(),
+        text: state.page.label_in(lang).to_owned(),
         bounds: Rect {
             x: left,
             y: 20.0,
@@ -593,17 +639,17 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
 
     let (reset_action, reset_label) = if state.page == Page::General {
         let label = if state.confirm_action == Some(Action::ResetAll) {
-            "Tümünü sıfırla (onayla)"
+            tf(lang, "Confirm reset all", "Tümünü sıfırla (onayla)")
         } else {
-            "Tüm ayarları sıfırla"
+            tf(lang, "Reset all settings", "Tüm ayarları sıfırla")
         };
         (Action::ResetAll, label)
     } else {
         let action = Action::ResetFeature(state.page.feature());
         let label = if state.confirm_action == Some(action) {
-            "Sıfırlamayı onayla"
+            tf(lang, "Confirm reset", "Sıfırlamayı onayla")
         } else {
-            "Bölümü sıfırla"
+            tf(lang, "Reset section", "Bölümü sıfırla")
         };
         (action, label)
     };
@@ -623,10 +669,15 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
 }
 
 fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
     let matches = search(&state.search_query);
     if matches.is_empty() {
         view.caption_in(
-            "Eşleşen ayar bulunamadı. Başka bir anahtar kelime deneyin.",
+            tf(
+                lang,
+                "No matching settings found. Try a different keyword.",
+                "Eşleşen ayar bulunamadı. Başka bir anahtar kelime deneyin.",
+            ),
             m.left,
             TOP,
             m.width,
@@ -636,7 +687,8 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
     let max_rows = (((m.height - TOP - 24.0) / 60.0).floor() as usize).clamp(1, 7);
     for (index, item) in matches.into_iter().take(max_rows).enumerate() {
         let y = TOP + index as f32 * 60.0;
-        let label = format!("{}  ·  {}", item.entry.name, item.entry.section.label());
+        let sec = Page::from_section(item.entry.section).label_in(lang);
+        let label = format!("{}  ·  {}", item.entry.name, sec);
         view.control(
             Action::SearchJump {
                 section: item.entry.section,
@@ -656,10 +708,15 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
 }
 
 fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
     let preview = m.preview_rect(96.0);
     view.preview = Some(preview);
     view.caption_in(
-        "Seçimlerin gerçek island'a da hemen uygulanır",
+        tf(
+            lang,
+            "Your choices apply live to the island",
+            "Seçimlerin gerçek island'a da hemen uygulanır",
+        ),
         m.left,
         preview.y + preview.height + 6.0,
         m.width,
@@ -669,7 +726,11 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
     let right_x = m.left + half + GAP;
     let y0 = preview.y + preview.height + 32.0;
     view.caption_in(
-        caption_with_source("Tasarım", state.overrides.material),
+        caption_with_source_in(
+            tf(lang, "Surface", "Tasarım"),
+            state.overrides.material,
+            lang,
+        ),
         m.left,
         y0,
         half,
@@ -683,17 +744,21 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             (
                 Action::Material(Material::Black),
                 state.material == Material::Black,
-                "Siyah",
+                tf(lang, "Black", "Siyah"),
             ),
             (
                 Action::Material(Material::Glass),
                 state.material == Material::Glass,
-                "Cam",
+                tf(lang, "Glass", "Cam"),
             ),
         ],
     );
     view.caption_in(
-        caption_with_source("Biçim", state.overrides.island_style),
+        caption_with_source_in(
+            tf(lang, "Shape", "Biçim"),
+            state.overrides.island_style,
+            lang,
+        ),
         right_x,
         y0,
         half,
@@ -719,7 +784,11 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
 
     let y1 = y0 + 70.0;
     view.caption_in(
-        caption_with_source("Ayarlar penceresi teması", state.overrides.settings_theme),
+        caption_with_source_in(
+            tf(lang, "Settings window theme", "Ayarlar penceresi teması"),
+            state.overrides.settings_theme,
+            lang,
+        ),
         m.left,
         y1,
         m.width,
@@ -730,10 +799,15 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
         m.width,
         CHOICE_HEIGHT,
         SettingsTheme::ALL.map(|theme| {
+            let lbl = match theme {
+                SettingsTheme::System => tf(lang, "System", "Sistem"),
+                SettingsTheme::Dark => tf(lang, "Dark", "Koyu"),
+                SettingsTheme::Light => tf(lang, "Light", "Açık"),
+            };
             (
                 Action::SettingsTheme(theme),
                 state.settings_theme == theme,
-                theme.label(),
+                lbl,
             )
         }),
     );
@@ -750,7 +824,7 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             width: half,
             height: ROW_HEIGHT,
         },
-        "Hareketi azalt",
+        tf(lang, "Reduce motion", "Hareketi azalt"),
     );
     view.control(
         Action::VisibleIdle,
@@ -763,10 +837,14 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             width: half,
             height: ROW_HEIGHT,
         },
-        "Boşta görünür",
+        tf(lang, "Visible idle", "Boşta görünür"),
     );
     view.caption_in(
-        "Boşta görünür açıkken etkinlik olmadığında kompakt saat gösterilir",
+        tf(
+            lang,
+            "Shows a compact clock pill when no activity is running",
+            "Boşta görünür açıkken etkinlik olmadığında kompakt saat gösterilir",
+        ),
         m.left,
         y2 + ROW_HEIGHT + 8.0,
         m.width,
@@ -774,10 +852,15 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
 }
 
 fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
     let preview = m.preview_rect(96.0);
     view.preview = Some(preview);
     view.caption_in(
-        "Ses, parlaklık, pil, Wi-Fi, işlemci ve bellek göstergeleri",
+        tf(
+            lang,
+            "Volume, brightness, battery, Wi-Fi, CPU, and memory indicators",
+            "Ses, parlaklık, pil, Wi-Fi, işlemci ve bellek göstergeleri",
+        ),
         m.left,
         preview.y + preview.height + 6.0,
         m.width,
@@ -785,9 +868,10 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
 
     let y0 = preview.y + preview.height + 36.0;
     view.caption_in(
-        caption_with_source(
-            "Sistem göstergesi görünümü",
+        caption_with_source_in(
+            tf(lang, "Indicator style", "Sistem göstergesi görünümü"),
             state.overrides.indicator_style,
+            lang,
         ),
         m.left,
         y0,
@@ -799,10 +883,15 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
         m.width,
         CHOICE_HEIGHT,
         IndicatorStyle::ALL.map(|style| {
+            let lbl = match style {
+                IndicatorStyle::Ring => tf(lang, "Ring", "Halka"),
+                IndicatorStyle::Edge => tf(lang, "Edge", "Kenar"),
+                IndicatorStyle::Context => tf(lang, "Context", "Bağlam"),
+            };
             (
                 Action::IndicatorStyle(style),
                 state.preferences.indicator_style == style,
-                style.label(),
+                lbl,
             )
         }),
     );
@@ -819,16 +908,31 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
             width: m.width,
             height: ROW_HEIGHT,
         },
-        "Windows ses ve parlaklık kutusunu gizle",
+        tf(
+            lang,
+            "Hide Windows volume & brightness flyout",
+            "Windows ses ve parlaklık kutusunu gizle",
+        ),
     );
     view.caption_in(
-        "Güvenli, isteğe bağlı: yalnızca desteklenen Windows 11 sürümlerinde çalışır",
+        state.native_osd_status.clone().unwrap_or_else(|| {
+            tf(
+                lang,
+                "Safe & opt-in: runs only on verified Windows 11 builds",
+                "Güvenli, isteğe bağlı: yalnızca desteklenen Windows 11 sürümlerinde çalışır",
+            )
+            .to_owned()
+        }),
         m.left,
         y1 + ROW_HEIGHT + 8.0,
         m.width,
     );
     view.caption_in(
-        "Hata durumunda Windows'un kendi kutusu otomatik olarak geri açılır",
+        tf(
+            lang,
+            "Fail-open: Windows' native flyout returns automatically on error or exit",
+            "Hata durumunda Windows'un kendi kutusu otomatik olarak geri açılır",
+        ),
         m.left,
         y1 + ROW_HEIGHT + 28.0,
         m.width,
@@ -836,10 +940,15 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
 }
 
 fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
     let preview = m.preview_rect(96.0);
     view.preview = Some(preview);
     view.caption_in(
-        "Müzik görünümü ve dekoratif ses dalgası ayarları",
+        tf(
+            lang,
+            "Music layout and decorative sound wave settings",
+            "Müzik görünümü ve dekoratif ses dalgası ayarları",
+        ),
         m.left,
         preview.y + preview.height + 6.0,
         m.width,
@@ -847,7 +956,11 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
 
     let y0 = preview.y + preview.height + 32.0;
     view.caption_in(
-        caption_with_source("Müzik görünümü", state.overrides.media_layout),
+        caption_with_source_in(
+            tf(lang, "Music layout", "Müzik görünümü"),
+            state.overrides.media_layout,
+            lang,
+        ),
         m.left,
         y0,
         m.width,
@@ -858,10 +971,15 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
         m.width,
         CHOICE_HEIGHT,
         MediaLayout::ALL.map(|layout| {
+            let lbl = match layout {
+                MediaLayout::Compact => tf(lang, "Compact", "Kompakt"),
+                MediaLayout::Standard => tf(lang, "Standard", "Standart"),
+                MediaLayout::Informative => tf(lang, "Informative", "Bilgilendirici"),
+            };
             (
                 Action::MediaLayout(layout),
                 state.preferences.media_layout == layout,
-                layout.label(),
+                lbl,
             )
         }),
     );
@@ -878,10 +996,18 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             width: m.width,
             height: 38.0,
         },
-        caption_with_source("Ses dalgası", state.overrides.sound_wave),
+        caption_with_source_in(
+            tf(lang, "Sound wave", "Ses dalgası"),
+            state.overrides.sound_wave,
+            lang,
+        ),
     );
     view.caption_in(
-        "Dekoratif müzik göstergesi; ses analizi yapmaz",
+        tf(
+            lang,
+            "Decorative playback indicator; does not analyze audio",
+            "Dekoratif müzik göstergesi; ses analizi yapmaz",
+        ),
         m.left,
         y1 + 42.0,
         m.width,
@@ -889,7 +1015,11 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
 
     let y2 = y1 + 66.0;
     view.caption_in(
-        caption_with_source("Dalga şekli", state.overrides.wave_shape),
+        caption_with_source_in(
+            tf(lang, "Wave shape", "Dalga şekli"),
+            state.overrides.wave_shape,
+            lang,
+        ),
         m.left,
         y2,
         m.width,
@@ -900,11 +1030,13 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
         m.width,
         36.0,
         WaveShape::ALL.map(|shape| {
-            (
-                Action::WaveShape(shape),
-                state.wave_shape == shape,
-                shape.label(),
-            )
+            let lbl = match shape {
+                WaveShape::ClassicBars => tf(lang, "Classic Bars", "Klasik Çubuk"),
+                WaveShape::FluidWave => tf(lang, "Fluid Wave", "Akıcı Dalga"),
+                WaveShape::PulseDots => tf(lang, "Pulse Dots", "Nokta Nabız"),
+                WaveShape::MicroSpectrum => tf(lang, "Micro Spectrum", "Mikro Spektrum"),
+            };
+            (Action::WaveShape(shape), state.wave_shape == shape, lbl)
         }),
     );
 
@@ -912,7 +1044,11 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     let right_x = m.left + half + GAP;
     let y3 = y2 + 66.0;
     view.caption_in(
-        caption_with_source("Dalga deseni", state.overrides.wave_pattern),
+        caption_with_source_in(
+            tf(lang, "Wave pattern", "Dalga deseni"),
+            state.overrides.wave_pattern,
+            lang,
+        ),
         m.left,
         y3,
         half,
@@ -923,15 +1059,24 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
         half,
         36.0,
         WavePattern::ALL.map(|pattern| {
+            let lbl = match pattern {
+                WavePattern::Breathe => tf(lang, "Breathe", "Nefes"),
+                WavePattern::Drift => tf(lang, "Drift", "Akış"),
+                WavePattern::Ripple => tf(lang, "Ripple", "Dalgalanma"),
+            };
             (
                 Action::WavePattern(pattern),
                 state.wave_pattern == pattern,
-                pattern.label(),
+                lbl,
             )
         }),
     );
     view.caption_in(
-        caption_with_source("Dalga hareketi", state.overrides.wave_style),
+        caption_with_source_in(
+            tf(lang, "Wave motion", "Dalga hareketi"),
+            state.overrides.wave_style,
+            lang,
+        ),
         right_x,
         y3,
         half,
@@ -942,11 +1087,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
         half,
         36.0,
         WaveStyle::ALL.map(|style| {
-            (
-                Action::WaveStyle(style),
-                state.wave_style == style,
-                style.label(),
-            )
+            let lbl = match style {
+                WaveStyle::Calm => tf(lang, "Calm", "Sakin"),
+                WaveStyle::Normal => tf(lang, "Normal", "Normal"),
+                WaveStyle::Lively => tf(lang, "Lively", "Canlı"),
+            };
+            (Action::WaveStyle(style), state.wave_style == style, lbl)
         }),
     );
     let y4 = y3 + 66.0;
@@ -961,11 +1107,16 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             width: m.width,
             height: 38.0,
         },
-        "Kulaklık çıkınca duraklat",
+        tf(
+            lang,
+            "Pause when earbud removed",
+            "Kulaklık çıkınca duraklat",
+        ),
     );
 }
 
 fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
     let preview = m.preview_rect(76.0);
     view.preview = Some(preview);
 
@@ -973,7 +1124,11 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
     let right_x = m.left + half + GAP;
     let y0 = preview.y + preview.height + 10.0;
     view.caption_in(
-        caption_with_source("Görev düzeni", state.overrides.task_layout),
+        caption_with_source_in(
+            tf(lang, "Task layout", "Görev düzeni"),
+            state.overrides.task_layout,
+            lang,
+        ),
         m.left,
         y0,
         half,
@@ -984,15 +1139,20 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
         half,
         34.0,
         TaskLayout::ALL.map(|layout| {
-            (
-                Action::Layout(layout),
-                state.layout == layout,
-                layout.label(),
-            )
+            let lbl = match layout {
+                TaskLayout::Bubble => tf(lang, "Bubble", "Baloncuk"),
+                TaskLayout::Shared => tf(lang, "Shared", "Ortak"),
+                TaskLayout::Front => tf(lang, "Front", "Önde"),
+            };
+            (Action::Layout(layout), state.layout == layout, lbl)
         }),
     );
     view.caption_in(
-        caption_with_source("Gönderim ilerlemesi", state.overrides.progress_style),
+        caption_with_source_in(
+            tf(lang, "Transfer progress", "Gönderim ilerlemesi"),
+            state.overrides.progress_style,
+            lang,
+        ),
         right_x,
         y0,
         half,
@@ -1003,17 +1163,32 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
         half,
         34.0,
         ProgressStyle::ALL.map(|style| {
-            (
-                Action::Progress(style),
-                state.progress == style,
-                style.label(),
-            )
+            let lbl = match style {
+                ProgressStyle::Ring => tf(lang, "Ring", "Halka"),
+                ProgressStyle::Edge => tf(lang, "Edge", "Kenar"),
+                ProgressStyle::Fill => tf(lang, "Fill", "Dolgu"),
+            };
+            (Action::Progress(style), state.progress == style, lbl)
         }),
     );
-    view.caption_in(layout_note(state.layout), m.left, y0 + 56.0, m.width);
+    view.caption_in(
+        layout_note_in(state.layout, lang),
+        m.left,
+        y0 + 56.0,
+        m.width,
+    );
 
     let y1 = y0 + 80.0;
-    view.caption_in("Ana görünümdeki süre düğmeleri", m.left, y1, m.width);
+    view.caption_in(
+        tf(
+            lang,
+            "Home view timer presets",
+            "Ana görünümdeki süre düğmeleri",
+        ),
+        m.left,
+        y1,
+        m.width,
+    );
     let preset_w = (m.width - GAP * 3.0) / 4.0;
     for (index, minutes) in state.presets.into_iter().enumerate() {
         let x = m.left + index as f32 * (preset_w + GAP);
@@ -1047,7 +1222,7 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
             "+",
         );
         view.labels.push(Label {
-            text: format!("{minutes} dk"),
+            text: format!("{minutes} {}", tf(lang, "min", "dk")),
             bounds: Rect {
                 x: x + STEP_SIZE,
                 y,
@@ -1062,7 +1237,12 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
     }
 
     let y2 = y1 + 60.0;
-    view.caption_in("Düğmeler ne başlatsın", m.left, y2, m.width);
+    view.caption_in(
+        tf(lang, "Quick preset starts", "Düğmeler ne başlatsın"),
+        m.left,
+        y2,
+        m.width,
+    );
     view.choices_in(
         m.left,
         y2 + 18.0,
@@ -1072,19 +1252,23 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
             (
                 Action::Mode(StartMode::Focus),
                 state.mode == StartMode::Focus,
-                "Odak",
+                tf(lang, "Focus", "Odak"),
             ),
             (
                 Action::Mode(StartMode::Timer),
                 state.mode == StartMode::Timer,
-                "Zamanlayıcı",
+                tf(lang, "Timer", "Zamanlayıcı"),
             ),
         ],
     );
 
     let y3 = y2 + 60.0;
     view.caption_in(
-        "Takvim adresi (iCal gizli bağlantısı — kimseyle paylaşma)",
+        tf(
+            lang,
+            "Calendar address (private iCal link — keep secret)",
+            "Takvim adresi (iCal gizli bağlantısı — kimseyle paylaşma)",
+        ),
         m.left,
         y3,
         m.width,
@@ -1107,7 +1291,7 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
             width: save_w,
             height: 34.0,
         },
-        "Kaydet ve yenile",
+        tf(lang, "Save & refresh", "Kaydet ve yenile"),
     );
     if let Some(note) = state.calendar_note {
         view.caption_in(
@@ -1120,15 +1304,28 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
 }
 
 /// One line on what the chosen layout does.
-pub fn layout_note(layout: TaskLayout) -> &'static str {
+pub fn layout_note_in(layout: TaskLayout, lang: Language) -> &'static str {
     match layout {
-        TaskLayout::Bubble => "Müzik pill'de kalır, iş yanındaki baloncukta görünür",
-        TaskLayout::Shared => "Tek pill ikisini gösterir: solda müzik, sağda iş",
-        TaskLayout::Front => "İş pill'i alır, müzik yandaki baloncuğa geçer",
+        TaskLayout::Bubble => tf(
+            lang,
+            "Music stays in the pill; the task sits in a bubble beside it",
+            "Müzik pill'de kalır, iş yanındaki baloncukta görünür",
+        ),
+        TaskLayout::Shared => tf(
+            lang,
+            "One pill shows both: music on the left, task on the right",
+            "Tek pill ikisini gösterir: solda müzik, sağda iş",
+        ),
+        TaskLayout::Front => tf(
+            lang,
+            "The task takes the pill; music moves to the side bubble",
+            "İş pill'i alır, müzik yandaki baloncuğa geçer",
+        ),
     }
 }
 
 fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
     const COLUMNS: usize = 3;
     let col_w = (m.width - GAP * (COLUMNS - 1) as f32) / COLUMNS as f32;
     let rows = NOTICES.len().div_ceil(COLUMNS);
@@ -1142,9 +1339,15 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
             height: 34.0,
         };
         let on = !state.notices_off.iter().any(|name| name == setting);
-        view.control(Action::Notice(index), Look::Switch { on }, bounds, label);
+        view.control(
+            Action::Notice(index),
+            Look::Switch { on },
+            bounds,
+            notice_label(setting, label, lang),
+        );
     }
 
+    let half = (m.width - GAP) / 2.0;
     let y0 = TOP + rows as f32 * 40.0 + 8.0;
     view.control(
         Action::WindowsNotifications,
@@ -1154,10 +1357,23 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
         Rect {
             x: m.left,
             y: y0,
-            width: m.width,
+            width: half,
             height: 40.0,
         },
-        "Windows bildirimlerini göster",
+        tf(lang, "Windows notifications", "Windows bildirimleri"),
+    );
+    view.control(
+        Action::SuppressNativeToast,
+        Look::Switch {
+            on: state.suppress_native_toast,
+        },
+        Rect {
+            x: m.left + half + GAP,
+            y: y0,
+            width: half,
+            height: 40.0,
+        },
+        tf(lang, "Hide Windows banners", "Windows kartlarını gizle"),
     );
     let y1 = y0 + 46.0;
     view.control(
@@ -1171,14 +1387,22 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
             width: m.width,
             height: 40.0,
         },
-        "Odak oturumunda gizle",
+        tf(lang, "Hide during Focus session", "Odak oturumunda gizle"),
     );
     let mut note_y = y1 + 48.0;
     if state.muted_app_count > 0 {
         let label = if state.confirm_action == Some(Action::ClearMutedApps) {
-            format!("Sıfırlamayı onayla ({})", state.muted_app_count)
+            format!(
+                "{} ({})",
+                tf(lang, "Confirm clear", "Sıfırlamayı onayla"),
+                state.muted_app_count
+            )
         } else {
-            format!("Sessiz uygulamaları sıfırla ({})", state.muted_app_count)
+            format!(
+                "{} ({})",
+                tf(lang, "Clear muted apps", "Sessiz uygulamaları sıfırla"),
+                state.muted_app_count
+            )
         };
         view.control(
             Action::ClearMutedApps,
@@ -1194,9 +1418,13 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
         note_y += 40.0;
     }
     view.caption_in(
-        state.notification_note.unwrap_or(
-            "Bildirimde sağ tık: uygulamayı sessize al · Erişim için Windows izni gerekir",
-        ),
+        state.notification_note.unwrap_or_else(|| {
+            tf(
+                lang,
+                "Right-click a notice to mute its app · Banner hiding works without DND and restores on exit",
+                "Bildirimde sağ tık: uygulamayı sessize al · Kart gizleme DND açmadan çalışır, çıkınca geri döner",
+            )
+        }),
         m.left,
         note_y,
         m.width,
@@ -1204,10 +1432,16 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
 }
 
 fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
     view.caption_in(
-        caption_with_source(
-            "Hızlı Kontroller otomatik kapanma süresi",
+        caption_with_source_in(
+            tf(
+                lang,
+                "Quick Controls auto-collapse timeout",
+                "Hızlı Kontroller otomatik kapanma süresi",
+            ),
             state.overrides.quick_timeout,
+            lang,
         ),
         m.left,
         TOP,
@@ -1237,9 +1471,9 @@ fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
         "+",
     );
     let timeout = if state.quick_timeout == 0 {
-        "Kapalı".to_owned()
+        tf(lang, "Off", "Kapalı").to_owned()
     } else {
-        format!("{} sn", state.quick_timeout)
+        format!("{} {}", state.quick_timeout, tf(lang, "s", "sn"))
     };
     view.labels.push(Label {
         text: timeout,
@@ -1255,13 +1489,21 @@ fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
         centered: true,
     });
     view.caption_in(
-        "İmleç Hızlı Kontroller üzerindeyken panel otomatik kapanmaz; ayrıldığında süre yeniden başlar.",
+        tf(
+            lang,
+            "Hovering keeps Quick Controls open; leaving restarts the timeout.",
+            "İmleç Hızlı Kontroller üzerindeyken panel otomatik kapanmaz; ayrıldığında süre yeniden başlar.",
+        ),
         m.left,
         y + 48.0,
         m.width,
     );
     view.caption_in(
-        "Kısayol: Win+Alt+I ile island'ı aç · Gizlilik modu için Hızlı Kontroller başlığındaki kilit simgesini kullan.",
+        tf(
+            lang,
+            "Wi-Fi & Bluetooth: left-click toggles inline, right-click opens Windows Settings.",
+            "Wi-Fi ve Bluetooth: sol tık doğrudan açar/kapatır, sağ tık Windows Ayarları'nı açar.",
+        ),
         m.left,
         y + 72.0,
         m.width,
@@ -1269,6 +1511,8 @@ fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
 }
 
 fn general(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
+    let half = (m.width - GAP) / 2.0;
     view.control(
         Action::Autostart,
         Look::Switch {
@@ -1277,14 +1521,26 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
         Rect {
             x: m.left,
             y: TOP,
-            width: m.width,
+            width: half,
             height: 38.0,
         },
-        "Windows ile başlat",
+        tf(lang, "Start with Windows", "Windows ile başlat"),
+    );
+    view.choices_in(
+        m.left + half + GAP,
+        TOP,
+        half,
+        38.0,
+        Language::ALL.map(|l| (Action::Language(l), state.language == l, l.label())),
     );
 
     let mon_y = TOP + 48.0;
-    view.caption_in("Island'ın görüneceği ekran", m.left, mon_y, m.width);
+    view.caption_in(
+        tf(lang, "Display for Island", "Island'ın görüneceği ekran"),
+        m.left,
+        mon_y,
+        m.width,
+    );
     let step_y = mon_y + 20.0;
     view.control(
         Action::MonitorStep { next: false },
@@ -1323,17 +1579,26 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
     });
 
     let btn_y = step_y + STEP_SIZE + 14.0;
-    let half = (m.width - GAP) / 2.0;
     let demo = if state.demo_running {
-        "Demoyu durdur"
+        tf(lang, "Stop demo", "Demoyu durdur")
     } else {
-        "Demoyu başlat"
+        tf(lang, "Start demo", "Demoyu başlat")
     };
     let buttons = [
         (Action::Demo, demo),
-        (Action::Reload, "Takvimi ve ayarları yenile"),
-        (Action::EditFile, "Ayar dosyasını aç"),
-        (Action::Quit, "Islora'dan çık"),
+        (
+            Action::Reload,
+            tf(
+                lang,
+                "Reload calendar & settings",
+                "Takvimi ve ayarları yenile",
+            ),
+        ),
+        (
+            Action::EditFile,
+            tf(lang, "Open settings file", "Ayar dosyasını aç"),
+        ),
+        (Action::Quit, tf(lang, "Quit Islora", "Islora'dan çık")),
     ];
     for (index, (action, label)) in buttons.into_iter().enumerate() {
         let col = index % 2;
@@ -1348,8 +1613,19 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
     }
 
     let data_y = btn_y + 92.0;
+    let health_label = match state.health {
+        HealthState::Healthy => tf(lang, "Healthy", "Sağlıklı"),
+        HealthState::Limited => tf(lang, "Limited", "Kısıtlı"),
+        HealthState::ReadOnly => tf(lang, "Read-only", "Salt okunur"),
+        HealthState::RecoveryRequired => tf(lang, "Recovery required", "Kurtarma gerekli"),
+    };
     view.caption_in(
-        format!("Veri ve Kurtarma · Durum: {}", state.health.label()),
+        format!(
+            "{} · {}: {}",
+            tf(lang, "Data & Recovery", "Veri ve Kurtarma"),
+            tf(lang, "Status", "Durum"),
+            health_label
+        ),
         m.left,
         data_y,
         m.width,
@@ -1364,7 +1640,7 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
             width: half,
             height: 36.0,
         },
-        "Yedeği dışa aktar (JSON)",
+        tf(lang, "Export backup (JSON)", "Yedeği dışa aktar (JSON)"),
     );
     view.control(
         Action::ImportBackup,
@@ -1375,7 +1651,7 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
             width: half,
             height: 36.0,
         },
-        "Yedekten içe aktar",
+        tf(lang, "Import backup", "Yedekten içe aktar"),
     );
 
     if let Some(summary) = &state.import_preview {
@@ -1390,7 +1666,7 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
                 width: half,
                 height: 34.0,
             },
-            "İçe aktarmayı onayla",
+            tf(lang, "Confirm import", "İçe aktarmayı onayla"),
         );
         view.control(
             Action::CancelImport,
@@ -1401,7 +1677,7 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
                 width: half,
                 height: 34.0,
             },
-            "İptal",
+            tf(lang, "Cancel", "İptal"),
         );
     } else if let Some(note) = &state.backup_note {
         view.caption_in(note.clone(), m.left, io_y + 42.0, m.width);
@@ -1499,6 +1775,7 @@ mod tests {
             reduced_motion: false,
             visible_idle: false,
             suppress_native_osd: false,
+            native_osd_status: None,
             quick_timeout: 8,
             battery_saver: false,
             wave_style: WaveStyle::Normal,
@@ -1506,11 +1783,13 @@ mod tests {
             wave_pattern: WavePattern::Drift,
             notices_off: Vec::new(),
             windows_notifications: false,
+            suppress_native_toast: false,
             focus_hides_notifications: true,
             muted_app_count: 1,
             presets: [5, 15, 25, 45],
             mode: StartMode::Focus,
             autostart: false,
+            language: Language::Turkish,
             demo_running: false,
             calendar_note: Some("Kaydedildi"),
             notification_note: None,
@@ -1914,16 +2193,20 @@ mod tests {
     #[test]
     fn override_badges_and_confirmed_reset_buttons_render_cleanly() {
         assert_eq!(
-            caption_with_source("Tasarım", PreferenceSource::Default),
+            caption_with_source_in("Tasarım", PreferenceSource::Default, Language::Turkish),
             "Tasarım"
         );
         assert_eq!(
-            caption_with_source("Tasarım", PreferenceSource::Custom),
+            caption_with_source_in("Tasarım", PreferenceSource::Custom, Language::Turkish),
             "Tasarım · Özel"
         );
         assert_eq!(
-            caption_with_source("Tasarım", PreferenceSource::Automatic),
+            caption_with_source_in("Tasarım", PreferenceSource::Automatic, Language::Turkish),
             "Tasarım · Otomatik"
+        );
+        assert_eq!(
+            caption_with_source_in("Surface", PreferenceSource::Custom, Language::English),
+            "Surface · Custom"
         );
 
         let mut app_state = state(Page::Appearance);

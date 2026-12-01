@@ -1675,9 +1675,14 @@ impl Scene {
             bounds: quick,
             opacity: 0.16,
         });
-        painting
-            .texts
-            .push(canvas.text("Hızlı Kontroller", quick, 10.5, true, 1.0, Align::Center));
+        painting.texts.push(canvas.text(
+            crate::i18n::t("Quick Controls", "Hızlı Kontroller"),
+            quick,
+            10.5,
+            true,
+            1.0,
+            Align::Center,
+        ));
         painting
     }
 
@@ -1979,11 +1984,11 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         border: None,
     });
     let title = match view.page {
-        QuickPage::Main => "Hızlı Kontroller",
-        QuickPage::Timer => "Zamanlayıcı",
-        QuickPage::Calendar => "Takvim",
-        QuickPage::Volume => "Ses",
-        QuickPage::Brightness => "Parlaklık",
+        QuickPage::Main => crate::i18n::t("Quick Controls", "Hızlı Kontroller"),
+        QuickPage::Timer => crate::i18n::t("Timer", "Zamanlayıcı"),
+        QuickPage::Calendar => crate::i18n::t("Calendar", "Takvim"),
+        QuickPage::Volume => crate::i18n::t("Volume", "Ses"),
+        QuickPage::Brightness => crate::i18n::t("Brightness", "Parlaklık"),
     };
     let title_x = if view.page == QuickPage::Main {
         22.0
@@ -2040,9 +2045,15 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
     if view.page == QuickPage::Calendar {
         if view.calendar.coming.is_empty() {
             let label = match view.calendar.state {
-                CalendarState::Ready => "Yaklaşan etkinlik yok",
-                CalendarState::NotSet => "Takvim bağlı değil",
-                CalendarState::Unreachable => "Takvime ulaşılamıyor",
+                CalendarState::Ready => {
+                    crate::i18n::t("No upcoming events", "Yaklaşan etkinlik yok")
+                }
+                CalendarState::NotSet => {
+                    crate::i18n::t("Calendar is not connected", "Takvim bağlı değil")
+                }
+                CalendarState::Unreachable => {
+                    crate::i18n::t("Calendar is unavailable", "Takvime ulaşılamıyor")
+                }
             };
             painting.texts.push(canvas.text(
                 label,
@@ -2059,7 +2070,7 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
                     opacity: 0.18,
                 });
                 painting.texts.push(canvas.text(
-                    "Takvim ayarla",
+                    crate::i18n::t("Set up calendar", "Takvim ayarla"),
                     bounds,
                     12.0,
                     true,
@@ -2213,9 +2224,12 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
                 opacity: 0.18,
             });
             let fallback = if view.page == QuickPage::Volume {
-                "Windows ses ayarlarını aç"
+                crate::i18n::t("Open Windows sound settings", "Windows ses ayarlarını aç")
             } else {
-                "Windows ekran ayarlarını aç"
+                crate::i18n::t(
+                    "Open Windows display settings",
+                    "Windows ekran ayarlarını aç",
+                )
             };
             painting
                 .texts
@@ -2230,7 +2244,11 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
                 opacity: 0.16,
             });
             painting.texts.push(canvas.text(
-                if muted { "Sesi aç" } else { "Sessize al" },
+                if muted {
+                    crate::i18n::t("Unmute", "Sesi aç")
+                } else {
+                    crate::i18n::t("Mute", "Sessize al")
+                },
                 bounds,
                 12.0,
                 true,
@@ -2258,10 +2276,12 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         let (icon, label) = match control {
             QuickControl::Wifi => (Icon::Wifi, "Wi-Fi"),
             QuickControl::Bluetooth => (Icon::Bluetooth, "Bluetooth"),
-            QuickControl::Volume => (Icon::Volume, "Ses"),
-            QuickControl::Brightness => (Icon::Brightness, "Parlaklık"),
-            QuickControl::Timer => (Icon::Timer, "Sayaç"),
-            QuickControl::Calendar => (Icon::Calendar, "Takvim"),
+            QuickControl::Volume => (Icon::Volume, crate::i18n::t("Volume", "Ses")),
+            QuickControl::Brightness => {
+                (Icon::Brightness, crate::i18n::t("Brightness", "Parlaklık"))
+            }
+            QuickControl::Timer => (Icon::Timer, crate::i18n::t("Timer", "Sayaç")),
+            QuickControl::Calendar => (Icon::Calendar, crate::i18n::t("Calendar", "Takvim")),
         };
         painting.texts.push(canvas.icon(glyph(icon), bounds, 22.0));
         painting.texts.push(canvas.text(
@@ -2284,8 +2304,8 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         };
         if let Some(state) = radio {
             let label = match state {
-                RadioState::On => "Açık",
-                RadioState::Off => "Kapalı",
+                RadioState::On => crate::i18n::t("On", "Açık"),
+                RadioState::Off => crate::i18n::t("Off", "Kapalı"),
                 RadioState::Unknown => "—",
             };
             painting.texts.push(canvas.text(
@@ -2300,7 +2320,7 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         let value = match control {
             QuickControl::Volume => view.volume.map(|(level, muted)| {
                 if muted {
-                    "Sessiz".to_owned()
+                    crate::i18n::t("Muted", "Sessiz").to_owned()
                 } else {
                     format!("{level}%")
                 }
@@ -2309,9 +2329,13 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
             _ => None,
         };
         if let Some(value) = value {
-            painting.owned_labels.push((
+            painting.owned_texts.push((
                 value,
                 canvas.bounds(area.x, area.y + area.height + 22.0, area.width, 14.0),
+                9.0 * canvas.scale,
+                false,
+                0.6,
+                Align::Center,
             ));
         }
         if view.focused == Some(QuickTarget::Control(control)) {
@@ -2903,10 +2927,13 @@ mod tests {
             };
             let painting = quick_controls_panel(&view, &canvas);
             assert_eq!(painting.outlines.len(), 1);
-            assert_eq!(painting.owned_labels.len(), 2);
-            for (_, bounds) in &painting.owned_labels {
+            assert_eq!(painting.owned_texts.len(), 2);
+            for (_, bounds, size, bold, opacity, _) in &painting.owned_texts {
                 assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= canvas.width * scale);
                 assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= canvas.height * scale);
+                assert!((*size - 9.0 * scale).abs() < 0.01);
+                assert!(!bold);
+                assert!((*opacity - 0.6).abs() < 0.01);
             }
         }
     }

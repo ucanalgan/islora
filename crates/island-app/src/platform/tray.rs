@@ -142,16 +142,28 @@ pub fn is_theme_change(lparam: LPARAM) -> bool {
 pub fn show_menu(hwnd: HWND) -> Option<Command> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Ayarlar")).ok()?;
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_SETTINGS,
+            &HSTRING::from(crate::i18n::t("Settings", "Ayarlar")),
+        )
+        .ok()?;
         AppendMenuW(
             menu,
             MF_STRING,
             ID_RELEASE_NOTES,
-            &HSTRING::from("Sürüm notları"),
+            &HSTRING::from(crate::i18n::t("Release notes", "Sürüm notları")),
         )
         .ok()?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None).ok()?;
-        AppendMenuW(menu, MF_STRING, ID_QUIT, &HSTRING::from("Islora'dan çık")).ok()?;
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_QUIT,
+            &HSTRING::from(crate::i18n::t("Quit Islora", "Islora'dan çık")),
+        )
+        .ok()?;
 
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor).ok()?;

@@ -180,6 +180,8 @@ pub struct Painting<'a> {
     pub owned_labels: Vec<(String, Bounds)>,
     /// Centred generated captions with a feature-specific text colour.
     pub owned_colored_labels: Vec<(String, Bounds, [f32; 3])>,
+    /// Styled generated text runs (same typography options as `TextRun`).
+    pub owned_texts: Vec<(String, Bounds, f32, bool, f32, Align)>,
 }
 
 struct DecodedImage {
@@ -541,6 +543,37 @@ impl Painter {
                 r,
                 g,
                 b,
+                a: run.opacity,
+            };
+            let utf16: Vec<u16> = run.text.encode_utf16().collect();
+            unsafe {
+                let brush = dc.CreateSolidColorBrush(&color, None)?;
+                dc.DrawText(
+                    &utf16,
+                    &format,
+                    &run.bounds.rect(),
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        for (text, bounds, size, bold, opacity, align) in &painting.owned_texts {
+            let run = TextRun {
+                text,
+                bounds: *bounds,
+                size: *size,
+                bold: *bold,
+                opacity: *opacity,
+                align: *align,
+                font: Font::Text,
+                even_digits: false,
+            };
+            let format = self.format(&run)?;
+            let color = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
                 a: run.opacity,
             };
             let utf16: Vec<u16> = run.text.encode_utf16().collect();

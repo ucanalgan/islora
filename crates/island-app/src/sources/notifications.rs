@@ -81,6 +81,15 @@ impl NotificationSource {
         self.updates.try_iter()
     }
 
+    /// Returns a thread-safe trigger that wakes the notification worker
+    /// immediately (used by `native_toast` when a Windows toast appears).
+    pub fn refresh_trigger(&self) -> impl Fn() + Send + Sync + 'static {
+        let signals = self.signals.clone();
+        move || {
+            let _ = signals.send(Signal::Refresh);
+        }
+    }
+
     /// Invoke from the window thread so Windows can display its consent prompt.
     pub fn request_access(&self) -> Result<()> {
         let listener = UserNotificationListener::Current()?;

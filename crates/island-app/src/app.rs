@@ -66,7 +66,9 @@ use crate::platform::settings_window::{
 use crate::platform::tray::{self, Command, MSG_TRAY, Tray};
 use crate::platform::uia::{self, A11yNode, A11yRole, MSG_UIA_INVOKE, UiaHost};
 use crate::platform::window::{self, Placement};
-use crate::platform::{accessibility, autostart, drop_target, hotkey, native_osd, settings, shell};
+use crate::platform::{
+    accessibility, autostart, drop_target, hotkey, native_osd, native_toast, settings, shell,
+};
 use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveConfig, WaveMotion};
 use crate::sources::audio::{AudioWatch, DEVICE_MICROPHONE, MSG_AUDIO_DEVICE};
 use crate::sources::bluetooth::BluetoothWatch;
@@ -87,7 +89,7 @@ use crate::sources::notifications::{
 use crate::sources::power::{self, PowerEvent, PowerWatch};
 use crate::sources::privacy::{CameraWatch, MSG_CAMERA};
 use crate::sources::quick_brightness::{MSG_QUICK_BRIGHTNESS, QuickBrightness};
-use crate::sources::quick_radios::{MSG_QUICK_RADIOS, QuickRadios};
+use crate::sources::quick_radios::{MSG_QUICK_RADIOS, QuickRadios, RadioTarget, RadioUpdate};
 use crate::sources::sharing::{self, MSG_SHARING, SharedFile, Sharing, SharingEvent};
 use crate::sources::{
     EarEvent, IndicatorSink, MSG_EAR_CHANGED, MSG_INDICATOR, MSG_NETWORK_CHANGED, clipboard, keys,
@@ -294,6 +296,9 @@ struct App {
     presence: Option<Presence>,
     native_osd: Option<native_osd::NativeOsd>,
     suppress_native_osd: bool,
+    native_toast: Option<native_toast::NativeToast>,
+    suppress_native_toast: bool,
+    language: island_core::settings::Language,
     fullscreen: FullscreenWatch,
     /// Whether the island is out of the way for a full screen app right now.
     out_for_fullscreen: bool,
@@ -506,6 +511,10 @@ pub fn run() -> Result<()> {
     // is not guaranteed for every display. Leave Windows' fallback available.
     let suppress_native_osd = stored_suppress_native_osd();
     let native_osd = None;
+    let suppress_native_toast = stored_suppress_native_toast();
+    let native_toast = None;
+    let language = stored_language();
+    crate::i18n::set(language);
 
     let mut island = Island::new();
     if std::env::args().any(|a| a == "--local-timers") {
@@ -565,6 +574,9 @@ pub fn run() -> Result<()> {
         presence,
         native_osd,
         suppress_native_osd,
+        native_toast,
+        suppress_native_toast,
+        language,
         fullscreen: fullscreen_watch,
         out_for_fullscreen: fullscreen_watch.active(),
         settings: None,
@@ -681,6 +693,7 @@ pub fn run() -> Result<()> {
     app.island.set_visible_idle(app.visible_idle);
     app.sync_load_timer();
     app.update_native_osd();
+    app.update_native_toast();
     app.notification_queue.set_muted(app.muted_apps.clone());
     app.notification_queue
         .set_high_priority(stored_high_priority_apps());
@@ -1269,6 +1282,7 @@ impl App {
             quick_controls::RadioState::Unknown,
         );
         self.quick_radios.refresh();
+        self.quick_brightness.read();
         let volume = self
             .audio
             .as_ref()
@@ -1284,11 +1298,23 @@ impl App {
     }
 
     fn on_quick_radios(&mut self) {
-        if let Some((wifi, bluetooth)) = self.quick_radios.latest() {
-            self.island.set_quick_radios(wifi, bluetooth);
-            if self.island.quick_controls().is_some() {
-                self.refresh();
+        let mut updated = false;
+        for update in self.quick_radios.drain() {
+            match update {
+                RadioUpdate::States(wifi, bluetooth) => {
+                    self.island.set_quick_radios(wifi, bluetooth);
+                    updated = true;
+                }
+                RadioUpdate::FallbackSettings(RadioTarget::Wifi) => {
+                    shell::open("ms-settings:network-wifi");
+                }
+                RadioUpdate::FallbackSettings(RadioTarget::Bluetooth) => {
+                    shell::open("ms-settings:bluetooth");
+                }
             }
+        }
+        if updated && self.island.quick_controls().is_some() {
+            self.refresh();
         }
     }
 
@@ -1335,10 +1361,10 @@ impl App {
         match page {
             QuickPage::Main => match QuickTarget::at(x, y) {
                 Some(QuickTarget::Control(QuickControl::Wifi)) => {
-                    shell::open("ms-settings:network-wifi")
+                    self.quick_radios.toggle(RadioTarget::Wifi);
                 }
                 Some(QuickTarget::Control(QuickControl::Bluetooth)) => {
-                    shell::open("ms-settings:bluetooth")
+                    self.quick_radios.toggle(RadioTarget::Bluetooth);
                 }
                 Some(QuickTarget::Control(control)) => {
                     if control == QuickControl::Timer && self.island.open_active_countdown(now) {
@@ -1352,8 +1378,22 @@ impl App {
                         QuickControl::Calendar => QuickPage::Calendar,
                         QuickControl::Wifi | QuickControl::Bluetooth => QuickPage::Main,
                     };
-                    if page == QuickPage::Brightness {
-                        self.island.set_quick_brightness(None);
+                    if page == QuickPage::Volume {
+                        if let Some(volume) =
+                            self.audio
+                                .as_ref()
+                                .and_then(|audio| match audio.output_level() {
+                                    Ok(level) => level,
+                                    Err(error) => {
+                                        eprintln!("reading output volume failed: {error}");
+                                        None
+                                    }
+                                })
+                        {
+                            self.island.set_quick_volume(Some(volume));
+                        }
+                    } else if page == QuickPage::Brightness {
+                        // Keep the last known brightness while refreshing in the background.
                         self.quick_brightness.read();
                     }
                     if let Some(controls) = self.island.quick_controls_mut() {
@@ -2000,6 +2040,10 @@ impl App {
         }
         self.suppress_native_osd = stored_suppress_native_osd();
         self.update_native_osd();
+        self.suppress_native_toast = stored_suppress_native_toast();
+        self.update_native_toast();
+        self.language = stored_language();
+        crate::i18n::set(self.language);
         self.sync_load_timer();
         self.calendar.set_address(calendar_address());
         self.sound_wave = stored_sound_wave();
@@ -2091,6 +2135,7 @@ impl App {
             reduced_motion: self.reduced_motion,
             visible_idle: self.visible_idle,
             suppress_native_osd: self.suppress_native_osd,
+            native_osd_status: Some(self.native_osd_status_text()),
             quick_timeout: self.quick_timeout,
             battery_saver: self.battery_saver,
             wave_style: self.wave_style,
@@ -2098,11 +2143,13 @@ impl App {
             wave_pattern: self.wave_pattern,
             notices_off: self.notices_off.clone(),
             windows_notifications: self.windows_notifications,
+            suppress_native_toast: self.suppress_native_toast,
             focus_hides_notifications: self.focus_hides_notifications,
             muted_app_count: self.muted_apps.len(),
             presets: self.island.presets(),
             mode: self.island.start_mode(),
             autostart: autostart::is_on(),
+            language: self.language,
             demo_running: self.demo_step.is_some(),
             calendar_note: None,
             notification_note: self.notification_note,
@@ -2476,6 +2523,38 @@ impl App {
                     true
                 });
             }
+            Action::Language(language) => {
+                let previous = self.language;
+                self.language = language;
+                crate::i18n::set(language);
+                settings::persist_or_rollback("language", language.setting(), || {
+                    self.language = previous;
+                    crate::i18n::set(previous);
+                    true
+                });
+                if let Some(window) = &self.settings {
+                    window.sync_language();
+                }
+                self.refresh();
+            }
+            Action::SuppressNativeToast => {
+                let previous = self.suppress_native_toast;
+                self.suppress_native_toast = !self.suppress_native_toast;
+                self.update_native_toast();
+                settings::persist_or_rollback(
+                    "suppress_native_toast",
+                    if self.suppress_native_toast {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    || {
+                        self.suppress_native_toast = previous;
+                        self.update_native_toast();
+                        true
+                    },
+                );
+            }
             Action::SuppressNativeOsd => {
                 let previous = self.suppress_native_osd;
                 self.suppress_native_osd = !self.suppress_native_osd;
@@ -2736,9 +2815,11 @@ impl App {
                     } else {
                         self.notification_source = Some(source);
                         self.windows_notifications = true;
+                        self.update_native_toast();
                         settings::persist_or_rollback("windows_notifications", "on", || {
                             self.notification_source = None;
                             self.windows_notifications = false;
+                            self.update_native_toast();
                             // A Windows consent request cannot be cancelled here.
                             false
                         });
@@ -2746,9 +2827,11 @@ impl App {
                 } else {
                     let previous_source = self.notification_source.take();
                     self.windows_notifications = false;
+                    self.update_native_toast();
                     if settings::persist_or_rollback("windows_notifications", "off", || {
                         self.notification_source = previous_source;
                         self.windows_notifications = true;
+                        self.update_native_toast();
                         true
                     }) {
                         self.notification_queue.clear();
@@ -3026,6 +3109,10 @@ impl App {
         self.notices_off = toggled_notice(&self.notices_off, name);
         self.suppress_native_osd = stored_suppress_native_osd();
         self.update_native_osd();
+        self.suppress_native_toast = stored_suppress_native_toast();
+        self.update_native_toast();
+        self.language = stored_language();
+        crate::i18n::set(self.language);
         self.sync_load_timer();
         self.island
             .set_track_notices(!self.is_turned_off("track_change"));
@@ -3091,6 +3178,67 @@ impl App {
             }
         } else {
             self.native_osd = None;
+        }
+    }
+
+    fn native_osd_status_text(&self) -> String {
+        let lang = self.language;
+        if native_osd::is_self_disabled() {
+            return crate::i18n::tf(
+                lang,
+                "Status: Auto-disabled (fail-open) after hide verification failed",
+                "Durum: Gizleme doğrulaması başarısız olduğu için otomatik kapatıldı (fail-open)",
+            )
+            .to_owned();
+        }
+        match native_osd::check_support() {
+            native_osd::OsdSupport::Supported(build) => {
+                if self.native_osd.is_some() {
+                    format!(
+                        "{} (Windows 11 build {build})",
+                        crate::i18n::tf(lang, "Status: Active", "Durum: Aktif")
+                    )
+                } else {
+                    format!(
+                        "{} (Windows 11 build {build})",
+                        crate::i18n::tf(
+                            lang,
+                            "Status: Supported, currently off",
+                            "Durum: Destekleniyor, kapalı"
+                        )
+                    )
+                }
+            }
+            native_osd::OsdSupport::UnsupportedBuild(build) => format!(
+                "{} (build {build})",
+                crate::i18n::tf(
+                    lang,
+                    "Status: Unsupported Windows build",
+                    "Durum: Desteklenmeyen Windows derlemesi"
+                )
+            ),
+            native_osd::OsdSupport::UnknownBuild => crate::i18n::tf(
+                lang,
+                "Status: Windows build unknown",
+                "Durum: Windows derlemesi okunamadı",
+            )
+            .to_owned(),
+        }
+    }
+
+    fn update_native_toast(&mut self) {
+        let want = !self.quiet && self.windows_notifications && self.suppress_native_toast;
+        if want {
+            if self.native_toast.is_none()
+                && let Some(source) = &self.notification_source
+            {
+                self.native_toast = optional(
+                    "Windows toast banner suppression",
+                    native_toast::NativeToast::start_guarded(source.refresh_trigger()),
+                );
+            }
+        } else {
+            self.native_toast = None;
         }
     }
 
@@ -5003,6 +5151,24 @@ fn stored_reduced_motion() -> bool {
     })
 }
 
+fn stored_suppress_native_toast() -> bool {
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .notifications
+            .suppress_native_toast()
+    })
+}
+
+fn stored_language() -> island_core::settings::Language {
+    config_store::text()
+        .map(|text| {
+            island_core::settings::Settings::read(&text)
+                .general
+                .language()
+        })
+        .unwrap_or_default()
+}
+
 fn stored_visible_idle() -> bool {
     config_store::text().is_some_and(|text| {
         island_core::settings::Settings::read(&text)
@@ -5467,6 +5633,20 @@ unsafe extern "system" fn island_proc(
             })
             .flatten();
             if let Some(target) = quick {
+                if matches!(target, Some(QuickControl::Wifi | QuickControl::Bluetooth)) {
+                    with_app(|app| {
+                        let now = app.now();
+                        if let Some(controls) = app.island.quick_controls_mut() {
+                            controls.set_interacting(false, now);
+                        }
+                    });
+                    match target {
+                        Some(QuickControl::Wifi) => shell::open("ms-settings:network-wifi"),
+                        Some(QuickControl::Bluetooth) => shell::open("ms-settings:bluetooth"),
+                        _ => {}
+                    }
+                    return LRESULT(0);
+                }
                 let selected = quick_context_menu(hwnd, target);
                 with_app(|app| {
                     let now = app.now();

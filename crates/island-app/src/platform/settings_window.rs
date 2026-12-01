@@ -254,10 +254,11 @@ impl SettingsWindow {
             };
             // Fails only when the window was opened before, which leaves the class.
             RegisterClassW(&class);
+            let title = HSTRING::from(crate::i18n::t("Islora Settings", "Islora Ayarları"));
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
-                w!("Islora Ayarları"),
+                &title,
                 STYLE,
                 0,
                 0,
@@ -621,6 +622,20 @@ impl SettingsWindow {
         self.uia.announce(activity_id, message, assertive);
     }
 
+    pub fn sync_language(&self) {
+        let title = HSTRING::from(crate::i18n::t("Islora Settings", "Islora Ayarları"));
+        let hint = HSTRING::from(crate::i18n::t("Search settings...", "Ayar ara..."));
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &title);
+            SendMessageW(
+                self.search,
+                0x1501,
+                Some(WPARAM(1)),
+                Some(LPARAM(hint.as_ptr() as isize)),
+            );
+        }
+    }
+
     fn sync_uia(&self) {
         let mut nodes = Vec::with_capacity(self.view.controls.len());
         for (index, control) in self.view.controls.iter().enumerate() {
@@ -639,8 +654,12 @@ impl SettingsWindow {
                 control.bounds.height,
             );
             let name = match control.action {
-                Action::MonitorStep { next: false } => "Önceki ekran".to_owned(),
-                Action::MonitorStep { next: true } => "Sonraki ekran".to_owned(),
+                Action::MonitorStep { next: false } => {
+                    crate::i18n::t("Previous display", "Önceki ekran").to_owned()
+                }
+                Action::MonitorStep { next: true } => {
+                    crate::i18n::t("Next display", "Sonraki ekran").to_owned()
+                }
                 _ => control.label.clone(),
             };
             nodes.push(A11yNode {
@@ -1671,7 +1690,7 @@ fn create_search_field(
             None,
         )?;
         // EM_SETCUEBANNER (0x1501): placeholder hint when empty.
-        let hint = w!("Ayar ara...");
+        let hint = HSTRING::from(crate::i18n::t("Search settings...", "Ayar ara..."));
         SendMessageW(
             hwnd,
             0x1501,
@@ -2199,6 +2218,7 @@ mod screenshot_tests {
             mode: StartMode::Focus,
             notices_off: Vec::new(),
             windows_notifications: true,
+            suppress_native_toast: false,
             notification_note: None,
             focus_hides_notifications: true,
             muted_app_count: 0,
@@ -2211,9 +2231,11 @@ mod screenshot_tests {
             visible_idle: false,
             quick_timeout: 8,
             autostart: true,
+            language: island_core::settings::Language::English,
             battery_saver: false,
             monitor_label: "Birincil ekran".into(),
             suppress_native_osd: false,
+            native_osd_status: None,
             demo_running: false,
             calendar_note: None,
             config_status: None,

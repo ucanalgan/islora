@@ -2,6 +2,7 @@
 
 mod app;
 mod config_notice;
+mod i18n;
 mod platform;
 mod render;
 mod settings_view;
