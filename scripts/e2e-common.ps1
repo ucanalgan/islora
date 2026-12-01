@@ -19,6 +19,21 @@ public static class Win {
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  public static IntPtr FindWindowForPid(string className, int targetPid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((hwnd, _) => {
+      uint pid;
+      GetWindowThreadProcessId(hwnd, out pid);
+      if ((int)pid != targetPid) return true;
+      var name = new System.Text.StringBuilder(256);
+      GetClassNameW(hwnd, name, 256);
+      if (name.ToString() == className) { found = hwnd; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   public static long Root(int x, int y) { POINT p; p.X = x; p.Y = y; return GetAncestor(WindowFromPoint(p), 2).ToInt64(); }
   public static string Describe(int x, int y) {
     POINT p; p.X = x; p.Y = y;
@@ -58,9 +73,49 @@ function Wait-Until([scriptblock]$Condition, [int]$Milliseconds) {
     $false
 }
 
-function Island { [Win]::FindWindowW('IsloraWindow', [NullString]::Value) }
-function Edge { [Win]::FindWindowW('IsloraEdge', [NullString]::Value) }
-function Visible { [Win]::IsWindowVisible((Island)) }
+$script:E2eIslandProc = $null
+$script:E2eLastPid = 0
+
+function Start-IsolatedIsland([string]$ExePath, [string[]]$ExtraArgs, [string]$AppDataDir = '') {
+    Stop-Island
+    $runRoot = if ($AppDataDir) { $AppDataDir } else { Join-Path $Shots ("run-" + [Guid]::NewGuid().ToString('N').Substring(0, 8)) }
+    $appData = Join-Path $runRoot 'appdata'
+    $localAppData = Join-Path $runRoot 'localappdata'
+    New-Item -ItemType Directory -Force $appData, $localAppData | Out-Null
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['APPDATA'] = $appData
+    $psi.EnvironmentVariables['LOCALAPPDATA'] = $localAppData
+    $allArgs = @('--second-copy', '--no-real-notices') + $ExtraArgs
+    $psi.Arguments = ($allArgs | ForEach-Object {
+        if ($_ -match '\s' -and -not ($_.StartsWith('"') -and $_.EndsWith('"'))) { "`"$_`"" } else { $_ }
+    }) -join ' '
+    $script:E2eIslandProc = [System.Diagnostics.Process]::Start($psi)
+    $script:E2eLastPid = $script:E2eIslandProc.Id
+    $script:E2eIslandProc
+}
+
+function Island {
+    if ($script:E2eIslandProc -and -not $script:E2eIslandProc.HasExited) {
+        return [Win]::FindWindowForPid('IsloraWindow', $script:E2eIslandProc.Id)
+    }
+    [IntPtr]::Zero
+}
+function Edge {
+    if ($script:E2eIslandProc -and -not $script:E2eIslandProc.HasExited) {
+        return [Win]::FindWindowForPid('IsloraEdge', $script:E2eIslandProc.Id)
+    }
+    [IntPtr]::Zero
+}
+function Visible {
+    $h = Island
+    $h -ne [IntPtr]::Zero -and [Win]::IsWindowVisible($h)
+}
+function Test-IslandClosed {
+    (-not $script:E2eIslandProc) -or $script:E2eIslandProc.HasExited
+}
 
 $centerX = [int]([Win]::GetSystemMetrics(0) / 2)
 
@@ -101,9 +156,15 @@ function Get-FocusLeft {
 }
 
 function Stop-Island {
-    $hwnd = Island
-    if ($hwnd -ne [IntPtr]::Zero) { [void][Win]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
-    Start-Sleep -Milliseconds 500
+    if (-not $script:E2eIslandProc) { return }
+    if (-not $script:E2eIslandProc.HasExited) {
+        $hwnd = Island
+        if ($hwnd -ne [IntPtr]::Zero) { [void][Win]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+        if (-not $script:E2eIslandProc.WaitForExit(1500)) {
+            Stop-Process -Id $script:E2eIslandProc.Id -Force -ErrorAction SilentlyContinue
+            [void]$script:E2eIslandProc.WaitForExit(1000)
+        }
+    }
 }
 
 function Show-TestWindow([string]$Setup, [int]$Seconds) {

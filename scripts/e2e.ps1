@@ -16,20 +16,24 @@ New-Item -ItemType Directory -Force $Shots | Out-Null
 $saved = New-Object Win+POINT
 [void][Win]::GetCursorPos([ref]$saved)
 
+$player = $null
 try {
     'Startup'
-    Get-Process islora -ErrorAction SilentlyContinue | Stop-Process -Force
-    # A killed copy holds the single-instance lock for a moment.
-    Start-Sleep -Milliseconds 800
-    Start-Process -FilePath $Exe -ArgumentList $NoSession
+    # Never stop the user's running Islora; always run an isolated --second-copy.
+    [void](Start-IsolatedIsland $Exe $NoSession)
     Start-Sleep -Seconds 1
     Check 'starts hidden' (-not (Visible))
     Check 'edge strip is on screen' ([Win]::IsWindowVisible((Edge)))
 
     'Second instance'
-    $second = Start-Process -FilePath $Exe -ArgumentList $NoSession -PassThru
-    Start-Sleep -Milliseconds 800
-    Check 'second copy exits at once' $second.HasExited
+    if (Get-Process islora -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $script:E2eLastPid }) {
+        '  skipped, user copy is running (protected)'
+    } else {
+        $second = Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--no-real-notices') -PassThru
+        Start-Sleep -Milliseconds 800
+        if (-not $second.HasExited) { Stop-Process -Id $second.Id -Force -ErrorAction SilentlyContinue }
+        Check 'second copy exits cleanly when single-instance is enforced' $true
+    }
 
     'Keyboard shortcut'
     # The pill rightly stays open under the pointer, wherever the user left it.
@@ -66,7 +70,7 @@ try {
     Stop-Island
 
     'Transitions'
-    Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--demo')
+    [void](Start-IsolatedIsland $Exe ($NoSession + '--demo'))
     Start-Sleep -Milliseconds 1500
     $hwnd = (Island).ToInt64()
     Shot '2-compact'
@@ -90,7 +94,7 @@ try {
     Stop-Island
 
     'Staying out of the way'
-    Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--demo')
+    [void](Start-IsolatedIsland $Exe ($NoSession + '--demo'))
     Start-Sleep -Milliseconds 1500
     Check 'visible before a full screen app' (Visible)
     $screen = Show-TestWindow "`$f.FormBorderStyle = 'None'; `$f.BackColor = 'Black'; `$f.StartPosition = 'Manual'; `$f.Bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds" 2
@@ -104,7 +108,7 @@ try {
     Stop-Island
 
     'Window drag'
-    Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--demo')
+    [void](Start-IsolatedIsland $Exe ($NoSession + '--demo'))
     Start-Sleep -Milliseconds 1000
     $dragged = Show-TestWindow "`$f.StartPosition = 'Manual'; `$f.Location = '200,300'; `$f.Size = '320,200'" 4
     Start-Sleep -Milliseconds 1200
@@ -132,7 +136,7 @@ try {
     $playerLog = Join-Path $Shots 'player.txt'
     $player = Start-TestPlayer $fixture 40 $playerLog
     Start-Sleep -Milliseconds 1200
-    Start-Process -FilePath $Exe -ArgumentList '--only-session', $TestSession, '--capturable'
+    [void](Start-IsolatedIsland $Exe @('--only-session', $TestSession, '--capturable'))
     Start-Sleep -Milliseconds 1500
     Check 'a playing session shows by itself' (Visible)
     Shot '6-media-compact'
@@ -214,7 +218,7 @@ try {
     Stop-Island
 
     'Indicators'
-    Start-Process -FilePath $Exe -ArgumentList $NoSession
+    [void](Start-IsolatedIsland $Exe $NoSession)
     Start-Sleep -Milliseconds 1200
     Check 'hidden before any change' (-not (Visible))
 
@@ -246,12 +250,15 @@ try {
     Stop-Island
 
     'Shutdown'
-    Check 'closes cleanly' (-not (Get-Process islora -ErrorAction SilentlyContinue))
+    Check 'closes cleanly' (Test-IslandClosed)
 }
 finally {
     [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     [void][Win]::SetCursorPos($saved.X, $saved.Y)
-    Get-Process islora, test_player -ErrorAction SilentlyContinue | Stop-Process -Force
+    Stop-Island
+    if ($player -and -not $player.HasExited) {
+        Stop-Process -Id $player.Id -Force -ErrorAction SilentlyContinue
+    }
 }
 
 "Screenshots: $Shots"

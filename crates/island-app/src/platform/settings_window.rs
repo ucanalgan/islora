@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::settings_view::{
-    ADDRESS_FIELD, Action, Control, Focus, Look, PREVIEW, Page, Rect, SIDEBAR_WIDTH, SettingsState,
-    View, WINDOW_HEIGHT, WINDOW_WIDTH, view,
+    Action, Control, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page, Rect, SettingsState,
+    View, WINDOW_HEIGHT, WINDOW_WIDTH, view_in,
 };
+use island_core::settings::{SettingsTheme, WindowBounds};
 use island_core::{IslandStyle, Material, ProgressStyle, TaskLayout};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{
@@ -28,10 +29,11 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH,
-    HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    PAINTSTRUCT, SetBkColor, SetTextColor,
+    HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE,
@@ -40,6 +42,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
+use crate::platform::accessibility::{self, HighContrastColors};
+use crate::platform::uia::{self, A11yNode, A11yRole, UiaHost};
 use crate::render::{
     Align, BarRun, Bounds, Font, OutlineRun, Painter, Painting, RingRun, ShapeRun, TextRun,
 };
@@ -52,36 +56,164 @@ pub const MSG_SETTINGS_CLOSED: u32 = WM_APP + 18;
 
 /// Resource number from app.rc.
 const APP_ICON: usize = 1;
-const STYLE: WINDOW_STYLE =
-    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0
+        | WS_THICKFRAME.0,
+);
 const FIELD_INSET: f32 = 12.0;
 const FIELD_TEXT_HEIGHT: f32 = 20.0;
 const FIELD_FONT_SIZE: f32 = 14.0;
 
-const BACKGROUND: [f32; 4] = [0.078, 0.078, 0.094, 1.0];
-const SIDEBAR: [f32; 4] = [0.055, 0.055, 0.071, 1.0];
-const SURFACE: [f32; 4] = [0.122, 0.122, 0.149, 1.0];
-const HAIRLINE: [f32; 4] = [1.0, 1.0, 1.0, 0.08];
-const ACCENT: [f32; 4] = [1.0, 0.624, 0.039, 1.0];
-const SWITCH_OFF: [f32; 4] = [0.267, 0.267, 0.306, 1.0];
-const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-const FIELD_COLOR: COLORREF = COLORREF(0x0026_1F1F);
-const FIELD_TEXT: COLORREF = COLORREF(0x00FF_FFFF);
+#[derive(Clone, Copy, PartialEq)]
+struct ThemePalette {
+    dark: bool,
+    background: [f32; 4],
+    sidebar: [f32; 4],
+    surface: [f32; 4],
+    surface_hover: [f32; 4],
+    hairline: [f32; 4],
+    accent: [f32; 4],
+    switch_off: [f32; 4],
+    knob: [f32; 4],
+    focus_ring: [f32; 4],
+    text_rgb: [f32; 3],
+    wash_rgb: [f32; 3],
+    field_bg: COLORREF,
+    field_text: COLORREF,
+}
+
+impl ThemePalette {
+    fn dark() -> Self {
+        Self {
+            dark: true,
+            background: [0.078, 0.078, 0.094, 1.0],
+            sidebar: [0.055, 0.055, 0.071, 1.0],
+            surface: [0.122, 0.122, 0.149, 1.0],
+            surface_hover: [0.157, 0.157, 0.192, 1.0],
+            hairline: [1.0, 1.0, 1.0, 0.08],
+            accent: [1.0, 0.624, 0.039, 1.0],
+            switch_off: [0.267, 0.267, 0.306, 1.0],
+            knob: [1.0, 1.0, 1.0, 1.0],
+            focus_ring: [1.0, 1.0, 1.0, 1.0],
+            text_rgb: [1.0, 1.0, 1.0],
+            wash_rgb: [1.0, 1.0, 1.0],
+            field_bg: COLORREF(0x0026_1F1F),
+            field_text: COLORREF(0x00FF_FFFF),
+        }
+    }
+
+    fn light() -> Self {
+        Self {
+            dark: false,
+            background: [0.957, 0.961, 0.973, 1.0],
+            sidebar: [0.918, 0.925, 0.941, 1.0],
+            surface: [1.0, 1.0, 1.0, 1.0],
+            surface_hover: [0.945, 0.949, 0.961, 1.0],
+            hairline: [0.08, 0.08, 0.10, 0.12],
+            accent: [0.878, 0.490, 0.0, 1.0],
+            switch_off: [0.745, 0.757, 0.784, 1.0],
+            knob: [1.0, 1.0, 1.0, 1.0],
+            focus_ring: [0.10, 0.10, 0.12, 1.0],
+            text_rgb: [0.09, 0.09, 0.11],
+            wash_rgb: [0.08, 0.08, 0.10],
+            field_bg: COLORREF(0x00FF_FFFF),
+            field_text: COLORREF(0x001C_1818),
+        }
+    }
+
+    fn high_contrast(hc: HighContrastColors) -> Self {
+        Self {
+            dark: hc.dark,
+            background: hc.background,
+            sidebar: hc.background,
+            surface: hc.surface,
+            surface_hover: hc.highlight,
+            hairline: hc.border,
+            accent: hc.highlight,
+            switch_off: [
+                hc.disabled_rgb[0],
+                hc.disabled_rgb[1],
+                hc.disabled_rgb[2],
+                1.0,
+            ],
+            knob: hc.highlight_text,
+            focus_ring: hc.border,
+            text_rgb: hc.text_rgb,
+            wash_rgb: [hc.border[0], hc.border[1], hc.border[2]],
+            field_bg: hc.field_bg,
+            field_text: hc.field_text,
+        }
+    }
+
+    fn resolve(theme: SettingsTheme) -> Self {
+        if let Some(hc) = accessibility::high_contrast_colors() {
+            return Self::high_contrast(hc);
+        }
+        match theme {
+            SettingsTheme::Dark => Self::dark(),
+            SettingsTheme::Light => Self::light(),
+            SettingsTheme::System => {
+                if system_uses_dark_theme() {
+                    Self::dark()
+                } else {
+                    Self::light()
+                }
+            }
+        }
+    }
+
+    fn wash(&self, alpha: f32) -> [f32; 4] {
+        [self.wash_rgb[0], self.wash_rgb[1], self.wash_rgb[2], alpha]
+    }
+}
+
+fn system_uses_dark_theme() -> bool {
+    let mut value: u32 = 0;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    if status.is_ok() { value == 0 } else { true }
+}
 
 const ICON_MUSIC: &str = "\u{E8D6}";
 
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 /// The address box, whose keys the message loop has to look at first.
 static FIELD: AtomicIsize = AtomicIsize::new(0);
+/// The sidebar search box, whose keys the message loop also routes first.
+static SEARCH_FIELD: AtomicIsize = AtomicIsize::new(0);
+/// Control ID for the calendar address box (`WM_COMMAND` / `EN_SETFOCUS`).
+pub const ADDRESS_CONTROL_ID: usize = 1001;
+/// Control ID for the sidebar search box (`WM_COMMAND` / `EN_CHANGE` / `EN_SETFOCUS`).
+pub const SEARCH_CONTROL_ID: usize = 1002;
 
 pub struct SettingsWindow {
     hwnd: HWND,
     target: ID2D1HwndRenderTarget,
     context: ID2D1DeviceContext,
     address: HWND,
+    search: HWND,
     address_font: HFONT,
+    address_font_scale: f32,
     field_brush: HBRUSH,
     scale: f32,
+    text_scale: f32,
+    client_width: f32,
+    client_height: f32,
+    palette: ThemePalette,
     state: SettingsState,
     view: View,
     hovered: Option<Action>,
@@ -93,6 +225,7 @@ pub struct SettingsWindow {
     shapes: Vec<Shape>,
     /// The shapes it is moving from, and since when, after a change.
     transition: Option<(Vec<Shape>, Instant)>,
+    uia: UiaHost,
 }
 
 impl SettingsWindow {
@@ -102,6 +235,7 @@ impl SettingsWindow {
         wnd_proc: WNDPROC,
         state: SettingsState,
         address: &str,
+        initial_bounds: Option<WindowBounds>,
         hidden_away: bool,
     ) -> Result<Self> {
         OWNER.store(owner.0 as isize, Ordering::Relaxed);
@@ -134,7 +268,8 @@ impl SettingsWindow {
                 Some(instance.into()),
                 None,
             )?;
-            let dark: i32 = 1;
+            let palette = ThemePalette::resolve(state.settings_theme);
+            let dark: i32 = i32::from(palette.dark);
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -143,54 +278,83 @@ impl SettingsWindow {
             );
             let dpi = GetDpiForWindow(hwnd);
             let scale = dpi as f32 / 96.0;
-            let (width, height) = client_size(scale);
-            let mut frame = RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
-            };
-            AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE::default(), dpi)?;
-            let (frame_width, frame_height) = (frame.right - frame.left, frame.bottom - frame.top);
-            let (x, y) = if hidden_away {
-                (-8000, 100)
+            let (default_w, default_h) = client_size(WINDOW_WIDTH, WINDOW_HEIGHT, scale);
+            let (frame_default_w, frame_default_h) = frame_size(default_w, default_h, dpi)?;
+            let (min_w_px, min_h_px) = client_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, scale);
+            let (min_frame_w, min_frame_h) = frame_size(min_w_px, min_h_px, dpi)?;
+            let bounds = if hidden_away {
+                WindowBounds {
+                    x: -8000,
+                    y: 100,
+                    width: frame_default_w,
+                    height: frame_default_h,
+                }
+            } else if let Some(saved) = initial_bounds {
+                let work = work_area_for(saved.x + saved.width / 2, saved.y + saved.height / 2)?;
+                saved.clamp_to_work_area(work, min_frame_w, min_frame_h)
             } else {
-                centered(frame_width, frame_height)?
+                let (x, y) = centered(frame_default_w, frame_default_h)?;
+                WindowBounds {
+                    x,
+                    y,
+                    width: frame_default_w,
+                    height: frame_default_h,
+                }
             };
             SetWindowPos(
                 hwnd,
                 None,
-                x,
-                y,
-                frame_width,
-                frame_height,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
+
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let width = (client.right - client.left).max(1) as u32;
+            let height = (client.bottom - client.top).max(1) as u32;
+            let client_width = (width as f32 / scale).max(MIN_WINDOW_WIDTH);
+            let client_height = (height as f32 / scale).max(MIN_WINDOW_HEIGHT);
 
             let target = create_target(hwnd, width, height)?;
             let context = target.cast()?;
             let address = create_address_field(hwnd, instance.into(), address)?;
             FIELD.store(address.0 as isize, Ordering::Relaxed);
-            let field_brush = CreateSolidBrush(FIELD_COLOR);
+            let search = create_search_field(hwnd, instance.into())?;
+            SEARCH_FIELD.store(search.0 as isize, Ordering::Relaxed);
+            let field_brush = CreateSolidBrush(palette.field_bg);
+            let view = view_in(&state, client_width, client_height);
+            let shapes = preview_shapes(&state, view.preview.map_or(0.0, |r| r.width));
             let mut window = Self {
                 hwnd,
                 target,
                 context,
                 address,
+                search,
                 address_font: HFONT::default(),
+                address_font_scale: 0.0,
                 field_brush,
                 scale,
-                view: view(&state),
-                shapes: preview_shapes(&state),
+                text_scale: accessibility::text_scale_factor(),
+                client_width,
+                client_height,
+                palette,
+                view,
+                shapes,
                 state,
                 hovered: None,
                 tracking_pointer: false,
                 focus: None,
                 ring: false,
                 transition: None,
+                uia: UiaHost::new(hwnd, "Islora Ayarları", "IsloraSettingsRoot"),
             };
             window.fit_address_field();
             window.show_address_on_its_page();
+            window.show_search_field();
+            window.sync_uia();
             let show = if hidden_away {
                 SW_SHOWNOACTIVATE
             } else {
@@ -207,6 +371,26 @@ impl SettingsWindow {
                 let _ = SetForegroundWindow(hwnd);
             }
             Ok(window)
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn window_bounds(&self) -> Option<WindowBounds> {
+        unsafe {
+            if !IsWindow(Some(self.hwnd)).as_bool() || IsIconic(self.hwnd).as_bool() {
+                return None;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(self.hwnd, &mut rect).ok()?;
+            Some(WindowBounds {
+                x: rect.left,
+                y: rect.top,
+                width: (rect.right - rect.left).max(1),
+                height: (rect.bottom - rect.top).max(1),
+            })
         }
     }
 
@@ -241,8 +425,13 @@ impl SettingsWindow {
     }
 
     pub fn update(&mut self, state: SettingsState) {
-        self.view = view(&state);
-        let shapes = preview_shapes(&state);
+        self.text_scale = accessibility::text_scale_factor();
+        let palette = ThemePalette::resolve(state.settings_theme);
+        if palette != self.palette {
+            self.apply_palette(palette);
+        }
+        self.view = view_in(&state, self.client_width, self.client_height);
+        let shapes = preview_shapes(&state, self.view.preview.map_or(0.0, |r| r.width));
         // A new choice on the same page moves the preview there. Another page
         // simply shows its own.
         if !state.reduced_motion
@@ -268,8 +457,82 @@ impl SettingsWindow {
         {
             self.focus = None;
         }
+        self.fit_address_field();
         self.show_address_on_its_page();
+        self.show_search_field();
+        self.sync_uia();
         self.repaint();
+    }
+
+    fn apply_palette(&mut self, palette: ThemePalette) {
+        self.palette = palette;
+        unsafe {
+            let dark: i32 = i32::from(palette.dark);
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark).cast(),
+                size_of::<i32>() as u32,
+            );
+            let brush = CreateSolidBrush(palette.field_bg);
+            if !brush.is_invalid() {
+                let old = std::mem::replace(&mut self.field_brush, brush);
+                if !old.is_invalid() {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+            let _ = InvalidateRect(Some(self.address), None, true);
+            let _ = InvalidateRect(Some(self.search), None, true);
+        }
+    }
+
+    pub fn on_size(&mut self, width_px: u32, height_px: u32) {
+        if width_px == 0 || height_px == 0 {
+            return;
+        }
+        self.client_width = (width_px as f32 / self.scale).max(MIN_WINDOW_WIDTH);
+        self.client_height = (height_px as f32 / self.scale).max(MIN_WINDOW_HEIGHT);
+        unsafe {
+            let _ = self.target.Resize(&D2D_SIZE_U {
+                width: width_px,
+                height: height_px,
+            });
+        }
+        self.view = view_in(&self.state, self.client_width, self.client_height);
+        self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
+        self.transition = None;
+        self.reconcile_focus();
+        self.fit_address_field();
+        self.show_search_field();
+        self.repaint();
+    }
+
+    pub fn on_edit_focus(&mut self, target: Focus) {
+        self.focus = Some(target);
+        self.ring = false;
+        self.repaint();
+    }
+
+    fn reconcile_focus(&mut self) {
+        if self
+            .focus
+            .is_some_and(|focus| !self.view.focus_order(self.state.page).contains(&focus))
+        {
+            let was_edit = matches!(self.focus, Some(Focus::Search | Focus::Address));
+            self.focus = None;
+            if was_edit {
+                self.take_focus();
+            }
+        }
+    }
+
+    pub fn on_get_min_max_info(&self, info: &mut MINMAXINFO) {
+        let dpi = (self.scale * 96.0).round().max(96.0) as u32;
+        let (min_w, min_h) = client_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, self.scale);
+        if let Ok((fw, fh)) = frame_size(min_w, min_h, dpi) {
+            info.ptMinTrackSize.x = fw;
+            info.ptMinTrackSize.y = fh;
+        }
     }
 
     /// Tab and the arrows move the focus, and Enter or Space press what it is on.
@@ -280,10 +543,27 @@ impl SettingsWindow {
             VK_DOWN | VK_RIGHT => self.move_focus(true),
             VK_UP | VK_LEFT => self.move_focus(false),
             VK_RETURN | VK_SPACE => {
+                if self.search_has_focus() {
+                    return if key == VK_RETURN {
+                        self.view.controls.iter().find_map(|c| {
+                            matches!(c.action, Action::SearchJump { .. }).then_some(c.action)
+                        })
+                    } else {
+                        None
+                    };
+                }
+                if self.address_has_focus() {
+                    return (key == VK_RETURN).then_some(Action::SaveCalendar);
+                }
                 return match self.focus {
                     Some(Focus::Control(action)) => Some(action),
                     Some(Focus::Address) => Some(Action::SaveCalendar),
-                    None => None,
+                    Some(Focus::Search) if key == VK_RETURN => {
+                        self.view.controls.iter().find_map(|c| {
+                            matches!(c.action, Action::SearchJump { .. }).then_some(c.action)
+                        })
+                    }
+                    Some(Focus::Search) | None => None,
                 };
             }
             _ => {}
@@ -292,16 +572,25 @@ impl SettingsWindow {
     }
 
     fn move_focus(&mut self, forward: bool) {
-        self.focus = self.view.step_focus(self.state.page, self.focus, forward);
-        self.ring = true;
-        let target = if self.focus == Some(Focus::Address) {
-            self.address
+        let current = if self.search_has_focus() {
+            Some(Focus::Search)
+        } else if self.address_has_focus() {
+            Some(Focus::Address)
         } else {
-            self.hwnd
+            self.focus
+        };
+        self.focus = self.view.step_focus(self.state.page, current, forward);
+        self.ring = true;
+        let target = match self.focus {
+            Some(Focus::Address) => self.address,
+            Some(Focus::Search) => self.search,
+            _ => self.hwnd,
         };
         unsafe {
             let _ = SetFocus(Some(target));
         }
+        self.sync_uia();
+        self.uia.notify_focus_changed();
         self.repaint();
     }
 
@@ -309,6 +598,56 @@ impl SettingsWindow {
     pub fn focus_on(&mut self, action: Action) {
         self.focus = Some(Focus::Control(action));
         self.ring = false;
+        self.sync_uia();
+        self.uia.notify_focus_changed();
+    }
+
+    pub fn on_get_object(&self, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        self.uia.on_get_object(wparam, lparam)
+    }
+
+    pub fn action_for_uia_id(&self, runtime_id: i32) -> Option<Action> {
+        let index = usize::try_from(runtime_id.checked_sub(1)?).ok()?;
+        self.view.controls.get(index).map(|control| control.action)
+    }
+
+    pub fn announce(&self, activity_id: &str, message: &str, assertive: bool) {
+        self.uia.announce(activity_id, message, assertive);
+    }
+
+    fn sync_uia(&self) {
+        let mut nodes = Vec::with_capacity(self.view.controls.len());
+        for (index, control) in self.view.controls.iter().enumerate() {
+            let (role, toggled) = match control.look {
+                Look::Tab { selected, .. } => (A11yRole::TabItem, Some(selected)),
+                Look::Switch { on } => (A11yRole::Switch, Some(on)),
+                Look::Choice { selected } => (A11yRole::Button, Some(selected)),
+                Look::Button | Look::Step => (A11yRole::Button, None),
+            };
+            let (left, top, width, height) = uia::dip_rect_to_screen(
+                self.hwnd,
+                self.scale,
+                control.bounds.x,
+                control.bounds.y,
+                control.bounds.width,
+                control.bounds.height,
+            );
+            nodes.push(A11yNode {
+                runtime_id: index as i32 + 1,
+                automation_id: format!("settings_ctrl_{}", index + 1),
+                name: control.label.clone(),
+                role,
+                left,
+                top,
+                width,
+                height,
+                enabled: true,
+                focused: self.focus == Some(Focus::Control(control.action)),
+                toggled,
+                value_text: None,
+            });
+        }
+        self.uia.update_nodes(nodes);
     }
 
     pub fn pointer_on_control(&self) -> bool {
@@ -324,7 +663,7 @@ impl SettingsWindow {
     }
 
     fn show_address_on_its_page(&self) {
-        let shown = if self.state.page == Page::Calendar {
+        let shown = if self.view.address_field.is_some() {
             SW_SHOWNA
         } else {
             SW_HIDE
@@ -332,6 +671,43 @@ impl SettingsWindow {
         unsafe {
             let _ = ShowWindow(self.address, shown);
         }
+    }
+
+    fn show_search_field(&self) {
+        let shown = if self.view.search_field.is_some() {
+            SW_SHOWNA
+        } else {
+            SW_HIDE
+        };
+        unsafe {
+            let _ = ShowWindow(self.search, shown);
+        }
+    }
+
+    pub fn search_text(&self) -> String {
+        unsafe {
+            let length = GetWindowTextLengthW(self.search).max(0) as usize;
+            let mut text = vec![0_u16; length + 1];
+            let copied = GetWindowTextW(self.search, &mut text).max(0) as usize;
+            String::from_utf16_lossy(&text[..copied]).trim().to_owned()
+        }
+    }
+
+    pub fn clear_search(&mut self) {
+        unsafe {
+            let _ = SetWindowTextW(self.search, w!(""));
+        }
+    }
+
+    pub fn search_has_focus(&self) -> bool {
+        self.focus == Some(Focus::Search)
+            || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.search }
+    }
+
+    pub fn leave_search_focus(&mut self) {
+        self.focus = None;
+        self.take_focus();
+        self.repaint();
     }
 
     pub fn address(&self) -> String {
@@ -348,7 +724,7 @@ impl SettingsWindow {
             .action_at(x as f32 / self.scale, y as f32 / self.scale)
     }
 
-    pub fn on_pointer(&mut self, x: i32, y: i32) {
+    pub fn on_pointer(&mut self, x: i32, y: i32) -> Option<Option<Action>> {
         if !self.tracking_pointer {
             let mut leave = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -358,18 +734,22 @@ impl SettingsWindow {
             };
             self.tracking_pointer = unsafe { TrackMouseEvent(&mut leave) }.is_ok();
         }
-        self.set_hovered(self.action_at(x, y));
+        let next = self.action_at(x, y);
+        self.set_hovered(next).then_some(next)
     }
 
-    pub fn on_pointer_left(&mut self) {
+    pub fn on_pointer_left(&mut self) -> bool {
         self.tracking_pointer = false;
-        self.set_hovered(None);
+        self.set_hovered(None)
     }
 
-    fn set_hovered(&mut self, action: Option<Action>) {
+    fn set_hovered(&mut self, action: Option<Action>) -> bool {
         if action != self.hovered {
             self.hovered = action;
             self.repaint();
+            true
+        } else {
+            false
         }
     }
 
@@ -380,18 +760,28 @@ impl SettingsWindow {
         }
     }
 
+    pub fn address_has_focus(&self) -> bool {
+        self.focus == Some(Focus::Address)
+            || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.address }
+    }
+
+    pub fn leave_address_focus(&mut self) {
+        self.focus = None;
+        self.take_focus();
+        self.repaint();
+    }
+
     /// The colours of the address box, which Windows asks for on every paint of it.
     pub fn color_field(&self, dc: HDC) -> LRESULT {
         unsafe {
-            SetTextColor(dc, FIELD_TEXT);
-            SetBkColor(dc, FIELD_COLOR);
+            SetTextColor(dc, self.palette.field_text);
+            SetBkColor(dc, self.palette.field_bg);
         }
         LRESULT(self.field_brush.0 as isize)
     }
 
     pub fn on_dpi_changed(&mut self, dpi: u32, suggested: &RECT) {
         self.scale = dpi as f32 / 96.0;
-        let (width, height) = client_size(self.scale);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -402,52 +792,92 @@ impl SettingsWindow {
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let mut client = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut client);
+            let width = (client.right - client.left).max(1) as u32;
+            let height = (client.bottom - client.top).max(1) as u32;
+            self.client_width = (width as f32 / self.scale).max(MIN_WINDOW_WIDTH);
+            self.client_height = (height as f32 / self.scale).max(MIN_WINDOW_HEIGHT);
             let _ = self.target.Resize(&D2D_SIZE_U { width, height });
         }
+        self.view = view_in(&self.state, self.client_width, self.client_height);
+        self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
+        self.reconcile_focus();
         self.fit_address_field();
+        self.show_search_field();
         self.repaint();
     }
 
     /// Sizes the address box to the window's scale, with a font to match.
     fn fit_address_field(&mut self) {
         let scale = self.scale;
+        let scaled_font = accessibility::scale_font_size(
+            FIELD_FONT_SIZE,
+            self.text_scale,
+            accessibility::SETTINGS_MAX_TEXT_SCALE,
+        ) * scale;
+        // SAFETY: `self.address` and `self.search` are valid child EDIT controls owned by `self.hwnd`.
         unsafe {
-            let font = CreateFontW(
-                -((FIELD_FONT_SIZE * scale).round() as i32),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                0,
-                w!("Segoe UI Variable Text"),
-            );
-            SendMessageW(
-                self.address,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            if !self.address_font.is_invalid() {
-                let _ = DeleteObject(self.address_font.into());
+            if (self.address_font_scale - scaled_font).abs() > 0.001
+                || self.address_font.is_invalid()
+            {
+                let font = CreateFontW(
+                    -(scaled_font.round() as i32),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    0,
+                    w!("Segoe UI Variable Text"),
+                );
+                SendMessageW(
+                    self.address,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                SendMessageW(
+                    self.search,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                if !self.address_font.is_invalid() {
+                    let _ = DeleteObject(self.address_font.into());
+                }
+                self.address_font = font;
+                self.address_font_scale = scaled_font;
             }
-            self.address_font = font;
-            let field = ADDRESS_FIELD;
-            let _ = SetWindowPos(
-                self.address,
-                None,
-                ((field.x + FIELD_INSET) * scale) as i32,
-                ((field.y + (field.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
-                ((field.width - FIELD_INSET * 2.0) * scale) as i32,
-                (FIELD_TEXT_HEIGHT * scale) as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if let Some(field) = self.view.address_field {
+                let _ = SetWindowPos(
+                    self.address,
+                    None,
+                    ((field.x + FIELD_INSET) * scale) as i32,
+                    ((field.y + (field.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
+                    ((field.width - FIELD_INSET * 2.0).max(40.0) * scale) as i32,
+                    (FIELD_TEXT_HEIGHT * scale) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Some(search) = self.view.search_field {
+                let inset = 10.0;
+                let _ = SetWindowPos(
+                    self.search,
+                    None,
+                    ((search.x + inset) * scale) as i32,
+                    ((search.y + (search.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
+                    ((search.width - inset * 2.0).max(40.0) * scale) as i32,
+                    (FIELD_TEXT_HEIGHT * scale) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -458,10 +888,16 @@ impl SettingsWindow {
     }
 
     pub fn paint(&mut self, painter: &Painter) {
+        let prev_text_scale = painter.text_scale();
+        painter.set_text_scale(
+            self.text_scale
+                .clamp(1.0, accessibility::SETTINGS_MAX_TEXT_SCALE),
+        );
         let mut paint = PAINTSTRUCT::default();
+        // SAFETY: `self.hwnd` and `self.target` are valid UI-thread handles owned by `SettingsWindow`.
         unsafe {
             BeginPaint(self.hwnd, &mut paint);
-            let [r, g, b, a] = BACKGROUND;
+            let [r, g, b, a] = self.palette.background;
             self.target.BeginDraw();
             self.target.Clear(Some(&D2D1_COLOR_F { r, g, b, a }));
             if let Err(error) = painter.draw_on(&self.context, &self.painting()) {
@@ -473,10 +909,11 @@ impl SettingsWindow {
                 self.recreate_target();
             }
         }
+        painter.set_text_scale(prev_text_scale);
     }
 
     fn recreate_target(&mut self) {
-        let (width, height) = client_size(self.scale);
+        let (width, height) = client_size(self.client_width, self.client_height, self.scale);
         let Ok(target) = create_target(self.hwnd, width, height) else {
             return;
         };
@@ -492,29 +929,39 @@ impl SettingsWindow {
             bounds: self.bounds(Rect {
                 x: 0.0,
                 y: 0.0,
-                width: SIDEBAR_WIDTH,
-                height: WINDOW_HEIGHT,
+                width: self.view.sidebar_width,
+                height: self.client_height,
             }),
             radius: 0.0,
-            fill: SIDEBAR,
+            fill: self.palette.sidebar,
             border: None,
         });
-        match self.state.page {
-            page if page.has_preview() => self.preview(&mut painting),
-            Page::Calendar => painting.shapes.push(ShapeRun {
-                bounds: self.bounds(ADDRESS_FIELD),
+        if self.view.preview.is_some() {
+            self.preview(&mut painting);
+        }
+        if let Some(search_rect) = self.view.search_field {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(search_rect),
+                radius: 8.0 * self.scale,
+                fill: self.palette.surface,
+                border: Some((self.palette.hairline, self.scale)),
+            });
+        }
+        if let Some(address_rect) = self.view.address_field {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(address_rect),
                 radius: 10.0 * self.scale,
-                fill: SURFACE,
-                border: Some((HAIRLINE, self.scale)),
-            }),
-            _ => {}
+                fill: self.palette.surface,
+                border: Some((self.palette.hairline, self.scale)),
+            });
         }
         for control in &self.view.controls {
             self.control(&mut painting, control);
         }
         let focused = match self.focus {
             Some(Focus::Control(action)) => self.view.bounds_of(action),
-            Some(Focus::Address) => Some(ADDRESS_FIELD),
+            Some(Focus::Address) => self.view.address_field,
+            Some(Focus::Search) => self.view.search_field,
             None => None,
         };
         if let Some(rect) = focused.filter(|_| self.ring) {
@@ -529,24 +976,27 @@ impl SettingsWindow {
                 bounds: self.bounds(around),
                 radius: 12.0 * self.scale,
                 fill: [0.0; 4],
-                border: Some((WHITE, 2.0 * self.scale)),
+                border: Some((self.palette.focus_ring, 2.0 * self.scale)),
             });
         }
         for label in &self.view.labels {
-            painting.texts.push(TextRun {
-                text: &label.text,
-                bounds: self.bounds(label.bounds),
-                size: label.size * self.scale,
-                bold: label.bold,
-                opacity: label.opacity,
-                align: if label.centered {
-                    Align::Center
-                } else {
-                    Align::Leading
+            painting.colored.push((
+                TextRun {
+                    text: &label.text,
+                    bounds: self.bounds(label.bounds),
+                    size: label.size * self.scale,
+                    bold: label.bold,
+                    opacity: label.opacity,
+                    align: if label.centered {
+                        Align::Center
+                    } else {
+                        Align::Leading
+                    },
+                    font: Font::Text,
+                    even_digits: false,
                 },
-                font: Font::Text,
-                even_digits: false,
-            });
+                self.palette.text_rgb,
+            ));
         }
         painting
     }
@@ -565,18 +1015,28 @@ impl SettingsWindow {
         let bounds = self.bounds(control.bounds);
         let hovered = self.hovered == Some(control.action);
         let radius = 10.0 * self.scale;
-        let text = |bounds, size, bold, opacity, align| TextRun {
-            text: &control.label,
-            bounds,
-            size: size * self.scale,
-            bold,
-            opacity,
-            align,
-            font: Font::Text,
-            even_digits: false,
+        let text_rgb = self.palette.text_rgb;
+        let text = |bounds, size, bold, opacity, align| {
+            (
+                TextRun {
+                    text: &control.label,
+                    bounds,
+                    size: size * self.scale,
+                    bold,
+                    opacity,
+                    align,
+                    font: Font::Text,
+                    even_digits: false,
+                },
+                text_rgb,
+            )
         };
         match control.look {
-            Look::Tab { selected } => {
+            Look::Tab {
+                selected,
+                compact,
+                icon,
+            } => {
                 let wash = if selected {
                     0.11
                 } else if hovered {
@@ -587,27 +1047,58 @@ impl SettingsWindow {
                 painting.shapes.push(ShapeRun {
                     bounds,
                     radius,
-                    fill: [1.0, 1.0, 1.0, wash],
+                    fill: self.palette.wash(wash),
                     border: None,
                 });
-                let inset = Bounds {
-                    x: bounds.x + 12.0 * self.scale,
-                    width: bounds.width - 12.0 * self.scale,
-                    ..bounds
-                };
-                painting.texts.push(text(
-                    inset,
-                    14.0,
-                    selected,
-                    if selected { 1.0 } else { 0.75 },
-                    Align::Leading,
-                ));
+                let opacity = if selected { 1.0 } else { 0.75 };
+                if compact {
+                    painting.colored.push((
+                        TextRun {
+                            text: icon,
+                            bounds,
+                            size: 16.0 * self.scale,
+                            bold: false,
+                            opacity,
+                            align: Align::Center,
+                            font: Font::Icons,
+                            even_digits: false,
+                        },
+                        text_rgb,
+                    ));
+                } else {
+                    let icon_bounds = Bounds {
+                        x: bounds.x + 10.0 * self.scale,
+                        width: 22.0 * self.scale,
+                        ..bounds
+                    };
+                    painting.colored.push((
+                        TextRun {
+                            text: icon,
+                            bounds: icon_bounds,
+                            size: 14.0 * self.scale,
+                            bold: false,
+                            opacity,
+                            align: Align::Center,
+                            font: Font::Icons,
+                            even_digits: false,
+                        },
+                        text_rgb,
+                    ));
+                    let inset = Bounds {
+                        x: bounds.x + 36.0 * self.scale,
+                        width: (bounds.width - 42.0 * self.scale).max(1.0),
+                        ..bounds
+                    };
+                    painting
+                        .colored
+                        .push(text(inset, 13.5, selected, opacity, Align::Leading));
+                }
             }
             Look::Choice { selected } => {
                 let border = if selected {
-                    (ACCENT, 2.0 * self.scale)
+                    (self.palette.accent, 2.0 * self.scale)
                 } else {
-                    (HAIRLINE, self.scale)
+                    (self.palette.hairline, self.scale)
                 };
                 painting.shapes.push(ShapeRun {
                     bounds,
@@ -616,8 +1107,8 @@ impl SettingsWindow {
                     border: Some(border),
                 });
                 painting
-                    .texts
-                    .push(text(bounds, 14.0, true, 1.0, Align::Center));
+                    .colored
+                    .push(text(bounds, 13.5, true, 1.0, Align::Center));
             }
             Look::Switch { on } => {
                 painting.shapes.push(ShapeRun {
@@ -626,15 +1117,15 @@ impl SettingsWindow {
                     fill: self.surface(hovered),
                     border: None,
                 });
-                let inset = 14.0 * self.scale;
+                let inset = 12.0 * self.scale;
                 let label = Bounds {
                     x: bounds.x + inset,
-                    width: bounds.width - inset * 2.0 - 40.0 * self.scale,
+                    width: (bounds.width - inset * 2.0 - 42.0 * self.scale).max(1.0),
                     ..bounds
                 };
                 painting
-                    .texts
-                    .push(text(label, 14.0, false, 1.0, Align::Leading));
+                    .colored
+                    .push(text(label, 13.5, false, 1.0, Align::Leading));
                 self.switch(painting, bounds, on);
             }
             Look::Button => {
@@ -642,23 +1133,23 @@ impl SettingsWindow {
                 painting.shapes.push(ShapeRun {
                     bounds,
                     radius,
-                    fill: [1.0, 1.0, 1.0, wash],
+                    fill: self.palette.wash(wash),
                     border: None,
                 });
                 painting
-                    .texts
-                    .push(text(bounds, 14.0, false, 1.0, Align::Center));
+                    .colored
+                    .push(text(bounds, 13.5, false, 1.0, Align::Center));
             }
             Look::Step => {
                 let wash = if hovered { 0.17 } else { 0.11 };
                 painting.shapes.push(ShapeRun {
                     bounds,
                     radius: 8.0 * self.scale,
-                    fill: [1.0, 1.0, 1.0, wash],
+                    fill: self.palette.wash(wash),
                     border: None,
                 });
                 painting
-                    .texts
+                    .colored
                     .push(text(bounds, 17.0, false, 1.0, Align::Center));
             }
         }
@@ -666,17 +1157,17 @@ impl SettingsWindow {
 
     fn surface(&self, hovered: bool) -> [f32; 4] {
         if hovered {
-            [0.157, 0.157, 0.192, 1.0]
+            self.palette.surface_hover
         } else {
-            SURFACE
+            self.palette.surface
         }
     }
 
     fn switch(&self, painting: &mut Painting<'_>, row: Bounds, on: bool) {
         let scale = self.scale;
-        let (width, height, knob) = (38.0 * scale, 22.0 * scale, 16.0 * scale);
+        let (width, height, knob) = (36.0 * scale, 20.0 * scale, 14.0 * scale);
         let track = Bounds {
-            x: row.x + row.width - width - 14.0 * scale,
+            x: row.x + row.width - width - 12.0 * scale,
             y: row.y + (row.height - height) / 2.0,
             width,
             height,
@@ -684,7 +1175,11 @@ impl SettingsWindow {
         painting.shapes.push(ShapeRun {
             bounds: track,
             radius: height / 2.0,
-            fill: if on { ACCENT } else { SWITCH_OFF },
+            fill: if on {
+                self.palette.accent
+            } else {
+                self.palette.switch_off
+            },
             border: None,
         });
         let gap = (height - knob) / 2.0;
@@ -701,7 +1196,7 @@ impl SettingsWindow {
                 height: knob,
             },
             radius: knob / 2.0,
-            fill: WHITE,
+            fill: self.palette.knob,
             border: None,
         });
     }
@@ -710,7 +1205,9 @@ impl SettingsWindow {
     /// After a change its shapes move from where they were for a moment, and
     /// what they hold fades across.
     fn preview(&self, painting: &mut Painting<'_>) {
-        let scene = PREVIEW;
+        let Some(scene) = self.view.preview else {
+            return;
+        };
         let scale = self.scale;
         let place = |x: f32, y: f32, width: f32, height: f32| {
             self.bounds(Rect {
@@ -804,7 +1301,7 @@ impl SettingsWindow {
         painting.shapes.push(plain(
             place(0.0, -NOTCH_REACH - 2.0, scene.width, NOTCH_REACH + 2.0),
             0.0,
-            BACKGROUND,
+            self.palette.background,
         ));
     }
 
@@ -819,7 +1316,9 @@ impl SettingsWindow {
         opacity: f32,
     ) {
         let scale = self.scale;
-        let scene = PREVIEW;
+        let Some(scene) = self.view.preview else {
+            return;
+        };
         let at = outline.at;
         let place = |x: f32, y: f32, width: f32, height: f32| {
             self.bounds(Rect {
@@ -960,11 +1459,12 @@ impl Drop for SettingsWindow {
     }
 }
 
-/// The keys that the address box would otherwise swallow or beep at.
+/// The keys that the address or search boxes would otherwise swallow or beep at.
 pub fn is_dialog_key(message: &MSG) -> bool {
     let field = FIELD.load(Ordering::Relaxed);
-    field != 0
-        && message.hwnd.0 as isize == field
+    let search = SEARCH_FIELD.load(Ordering::Relaxed);
+    let hwnd = message.hwnd.0 as isize;
+    ((field != 0 && hwnd == field) || (search != 0 && hwnd == search))
         && message.message == WM_KEYDOWN
         && [VK_TAB, VK_RETURN, VK_ESCAPE]
             .iter()
@@ -974,17 +1474,54 @@ pub fn is_dialog_key(message: &MSG) -> bool {
 /// Tells the app the window is gone. Called while it is being destroyed.
 pub fn notify_closed() {
     FIELD.store(0, Ordering::Relaxed);
+    SEARCH_FIELD.store(0, Ordering::Relaxed);
     let owner = HWND(OWNER.load(Ordering::Relaxed) as _);
     unsafe {
         let _ = PostMessageW(Some(owner), MSG_SETTINGS_CLOSED, WPARAM(0), LPARAM(0));
     }
 }
 
-fn client_size(scale: f32) -> (u32, u32) {
+fn client_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
     (
-        (WINDOW_WIDTH * scale).round() as u32,
-        (WINDOW_HEIGHT * scale).round() as u32,
+        (width * scale).round().max(1.0) as u32,
+        (height * scale).round().max(1.0) as u32,
     )
+}
+
+fn frame_size(client_width: u32, client_height: u32, dpi: u32) -> Result<(i32, i32)> {
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: client_width as i32,
+        bottom: client_height as i32,
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE::default(), dpi)?;
+    }
+    Ok((frame.right - frame.left, frame.bottom - frame.top))
+}
+
+fn work_area_for(x: i32, y: i32) -> Result<WindowBounds> {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let nearest = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let handle = if nearest.is_invalid() {
+            MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY)
+        } else {
+            nearest
+        };
+        GetMonitorInfoW(handle, &mut monitor).ok()?;
+    }
+    let area = monitor.rcWork;
+    Ok(WindowBounds {
+        x: area.left,
+        y: area.top,
+        width: (area.right - area.left).max(1),
+        height: (area.bottom - area.top).max(1),
+    })
 }
 
 fn centered(width: i32, height: i32) -> Result<(i32, i32)> {
@@ -1044,10 +1581,42 @@ fn create_address_field(
             1,
             1,
             Some(parent),
-            None,
+            Some(HMENU(std::ptr::without_provenance_mut(ADDRESS_CONTROL_ID))),
             Some(instance),
             None,
         )
+    }
+}
+
+fn create_search_field(
+    parent: HWND,
+    instance: windows::Win32::Foundation::HINSTANCE,
+) -> Result<HWND> {
+    let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32;
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("EDIT"),
+            w!(""),
+            WINDOW_STYLE(style),
+            0,
+            0,
+            1,
+            1,
+            Some(parent),
+            Some(HMENU(std::ptr::without_provenance_mut(SEARCH_CONTROL_ID))),
+            Some(instance),
+            None,
+        )?;
+        // EM_SETCUEBANNER (0x1501): placeholder hint when empty.
+        let hint = w!("Ayar ara...");
+        SendMessageW(
+            hwnd,
+            0x1501,
+            Some(WPARAM(1)),
+            Some(LPARAM(hint.as_ptr() as isize)),
+        );
+        Ok(hwnd)
     }
 }
 
@@ -1448,7 +2017,10 @@ fn card_marks(state: &SettingsState) -> Vec<Mark> {
 }
 
 /// The shapes of the preview on a page, for the choices in `state`.
-fn preview_shapes(state: &SettingsState) -> Vec<Shape> {
+fn preview_shapes(state: &SettingsState, scene_width: f32) -> Vec<Shape> {
+    if scene_width <= 0.0 {
+        return Vec::new();
+    }
     let dress = Dress::new(state);
     let pill = |x: f32, marks| {
         dress.shape(
@@ -1461,15 +2033,15 @@ fn preview_shapes(state: &SettingsState) -> Vec<Shape> {
     };
     match state.page {
         // The look on its own: music playing in the pill.
-        Page::Appearance => vec![pill(
-            (PREVIEW.width - PILL_WIDTH) / 2.0,
+        Page::Appearance | Page::SystemIndicators | Page::MusicPlayer => vec![pill(
+            (scene_width - PILL_WIDTH) / 2.0,
             music_marks(state, false),
         )],
         // Music and a send: the closed island in the chosen layout, and beside it
         // the open view in the chosen progress style.
-        Page::Layout => {
+        Page::Activities => {
             let group = PILL_WIDTH + BUBBLE_GAP + BUBBLE_SIZE;
-            let left = (PREVIEW.width - group - GROUP_GAP - CARD_WIDTH) / 2.0;
+            let left = ((scene_width - group - GROUP_GAP - CARD_WIDTH) / 2.0).max(8.0);
             let bubble = |marks| {
                 dress.shape(
                     Part::Bubble,

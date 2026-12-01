@@ -6,7 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::config_commit;
-use super::config_fs::{ConfigDir, Draft, VerifiedFile, WriterLock, WriterMutex};
+#[cfg(test)]
+use super::config_fs::Draft;
+use super::config_fs::{ConfigDir, VerifiedFile, WriterLock, WriterMutex};
+use super::config_recovery;
 #[cfg(test)]
 pub(crate) use super::config_store::locked_update_at;
 #[cfg(test)]
@@ -96,11 +99,12 @@ fn is_new_install(path: &Path) -> bool {
     };
     is_new_install_in(&dir)
 }
+#[cfg(test)]
 fn is_new_install_in(dir: &ConfigDir) -> bool {
     matches!(inspect_in(dir, PRIMARY_NAME), Ok(false))
-        && !has_recovery_artifacts(dir).unwrap_or(true)
+        && !config_recovery::inventory(dir).map_or(true, |i| config_recovery::has_evidence(&i))
 }
-fn inspect_in(dir: &ConfigDir, name: &str) -> io::Result<bool> {
+pub(crate) fn inspect_in(dir: &ConfigDir, name: &str) -> io::Result<bool> {
     match VerifiedFile::open(dir, std::ffi::OsStr::new(name)) {
         Ok(_) => Ok(true),
         Err(error) => {
@@ -123,33 +127,6 @@ fn verified_file(path: &Path) -> io::Result<VerifiedFile> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "configuration has no name"))?;
     let dir = ConfigDir::open(parent).map_err(io::Error::from)?;
     VerifiedFile::open(&dir, name).map_err(io::Error::from)
-}
-
-fn has_recovery_artifacts(dir: &ConfigDir) -> io::Result<bool> {
-    artifacts(dir, false)
-}
-fn has_ambiguous_recovery_artifacts(dir: &ConfigDir) -> io::Result<bool> {
-    artifacts(dir, true)
-}
-fn artifacts(dir: &ConfigDir, ambiguous: bool) -> io::Result<bool> {
-    for name in dir.entries().map_err(io::Error::from)? {
-        let Some(name) = name.to_str() else {
-            return Ok(true);
-        };
-        let protected = island_core::config_state::ProtectedBackupName::parse(name).is_some();
-        let name = name.to_ascii_lowercase();
-        if matches!(name.as_str(), "config.toml.bak.new" | "config.toml.recover")
-            || (!ambiguous
-                && (matches!(
-                    name.as_str(),
-                    "config.toml.bak" | "config.toml.new" | "config.toml.failure"
-                ) || protected))
-            || (name.starts_with("config.pre-migration") && name.ends_with(".bak"))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub(crate) fn path() -> Option<PathBuf> {
@@ -227,6 +204,10 @@ pub fn first_run() -> bool {
 static PREPARATION_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static STORAGE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+pub(crate) fn mark_storage_prepared() {
+    STORAGE_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn is_stale_draft_name(name: &std::ffi::OsStr) -> bool {
     let value = name.to_string_lossy();
     if let Some(unique) = value
@@ -244,6 +225,16 @@ pub(crate) fn is_stale_draft_name(name: &std::ffi::OsStr) -> bool {
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     } else {
         false
+    }
+}
+
+pub(crate) fn sweep_stale_drafts(dir: &ConfigDir) {
+    if let Ok(entries) = dir.entries() {
+        for entry in entries {
+            if is_stale_draft_name(&entry) {
+                let _ = VerifiedFile::delete_verified(dir, &entry);
+            }
+        }
     }
 }
 
@@ -267,38 +258,26 @@ pub(crate) fn prepare_storage_locked(base: &Path) -> io::Result<(bool, WriterLoc
     let lock = WriterLock::with_mutex(&folder, mutex).map_err(io::Error::from)?;
     let path = folder.join(PRIMARY_NAME);
     let dir = lock.directory();
-    if let Ok(entries) = dir.entries() {
-        for entry in entries {
-            if is_stale_draft_name(&entry) {
-                let _ = VerifiedFile::delete_verified(dir, &entry);
-            }
+    sweep_stale_drafts(dir);
+    let first_run = match config_recovery::recover_locked(dir)? {
+        config_recovery::RecoveryOutcome::Present
+        | config_recovery::RecoveryOutcome::Restored { .. } => false,
+        config_recovery::RecoveryOutcome::Missing { evidence: true } => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "configuration is missing and recovery artifacts need review",
+            ));
         }
-    }
-    let first_run = is_new_install_in(dir);
-    if !inspect_in(dir, PRIMARY_NAME)? && has_ambiguous_recovery_artifacts(dir)? {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "configuration recovery artifacts need review",
-        ));
-    }
-    if !inspect_in(dir, PRIMARY_NAME)?
-        && !inspect_in(dir, "config.toml.bak")?
-        && has_recovery_artifacts(dir)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "configuration is missing and recovery artifacts need review",
-        ));
-    }
-    recover_in(dir, &path)?;
-    if !inspect_in(dir, PRIMARY_NAME)? {
-        let template = format!(
-            "{TEMPLATE}{START_SETTINGS}{NOTICE_SETTINGS}{LEVEL_NOTICES}{WAVE_SETTINGS}{AIRPODS_EAR_SETTINGS}{WAVE_STYLE_SETTINGS}{MATERIAL_SETTINGS}{PROGRESS_SETTINGS}"
-        );
-        let mut text = island_core::settings::reset_all(&template);
-        text.push_str("config_version = \"2\"\n");
-        config_commit::commit_primary(dir, &path, &text, None)?;
-    }
+        config_recovery::RecoveryOutcome::Missing { evidence: false } => {
+            let template = format!(
+                "{TEMPLATE}{START_SETTINGS}{NOTICE_SETTINGS}{LEVEL_NOTICES}{WAVE_SETTINGS}{AIRPODS_EAR_SETTINGS}{WAVE_STYLE_SETTINGS}{MATERIAL_SETTINGS}{PROGRESS_SETTINGS}"
+            );
+            let mut text = island_core::settings::reset_all(&template);
+            text.push_str("config_version = \"2\"\n");
+            config_commit::commit_primary(dir, &path, &text, None)?;
+            true
+        }
+    };
     Ok((first_run, lock))
 }
 
@@ -451,12 +430,29 @@ pub(crate) fn write_permission(text: &str) -> Result<(), WriteRefusal> {
 /// must leave the configuration alone, including when the result would
 /// exceed the size limit.
 pub(crate) fn prepared_write(text: &str, key: &str, value: &str) -> Result<String, WriteRefusal> {
+    prepared_transform(text, |current| write_value(current, key, value))
+}
+
+pub(crate) fn prepared_transform(
+    text: &str,
+    transform: impl FnOnce(&str) -> String,
+) -> Result<String, WriteRefusal> {
     write_permission(text)?;
-    let updated = write_value(text, key, value);
+    let updated = transform(text);
     if updated.len() > island_core::migration::MAX_CONFIG_BYTES {
         return Err(WriteRefusal::UpdateTooLarge);
     }
     Ok(updated)
+}
+
+pub fn transform_or_report(transform: impl FnOnce(&str) -> String) -> bool {
+    match save_with_rollback(|| super::config_store::transform(transform), || true) {
+        Ok(()) => true,
+        Err(failure) => {
+            report_persistence_failure(failure);
+            false
+        }
+    }
 }
 
 pub(crate) fn locked_update<T>(
@@ -472,8 +468,8 @@ pub(crate) struct SaveFailure {
     pub(crate) restored: bool,
     /// Whether another program changed the primary configuration file.
     pub(crate) conflict: bool,
-    /// The write was refused because settings are read-only in this mode; nothing was written.
-    pub(crate) read_only: bool,
+    /// The write was refused before anything was written, and why.
+    pub(crate) refused: Option<super::config_store::RefusedMode>,
 }
 
 impl SaveFailure {
@@ -482,7 +478,7 @@ impl SaveFailure {
         Self {
             restored,
             conflict: config_commit::is_primary_changed(error),
-            read_only: super::config_store::is_mode_refused(error),
+            refused: super::config_store::refused_mode(error),
         }
     }
 }
@@ -514,11 +510,27 @@ pub fn persist_or_rollback(key: &str, value: &str, rollback: impl FnOnce() -> bo
 
 pub(crate) fn persistence_failure_message(failure: SaveFailure) -> &'static str {
     // A refusal occurs before commit, so it cannot also be a conflict.
-    if failure.read_only {
-        return if failure.restored {
-            "Ayar kaydedilmedi: ayarlar \u{15f}u anda salt okunur (config.toml bu s\u{fc}r\u{fc}mden yeni ya da kurtarma bekliyor). \u{d6}nceki se\u{e7}im geri y\u{fc}klendi."
-        } else {
-            "Ayar kaydedilmedi: ayarlar \u{15f}u anda salt okunur (config.toml bu s\u{fc}r\u{fc}mden yeni ya da kurtarma bekliyor) ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin."
+    if let Some(refused) = failure.refused {
+        use super::config_store::RefusedMode;
+        return match (refused, failure.restored) {
+            (RefusedMode::ReadOnly, true) => {
+                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi."
+            }
+            (RefusedMode::ReadOnly, false) => {
+                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin."
+            }
+            (RefusedMode::Recovery, true) => {
+                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyebilirsiniz."
+            }
+            (RefusedMode::Recovery, false) => {
+                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin."
+            }
+            (RefusedMode::NotReady, true) => {
+                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin."
+            }
+            (RefusedMode::NotReady, false) => {
+                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin."
+            }
         };
     }
     match (failure.restored, failure.conflict) {
@@ -541,11 +553,42 @@ pub(crate) fn report_persistence_failure(failure: SaveFailure) {
     report_error(persistence_failure_message(failure));
 }
 
+const MAX_PENDING_ERRORS: usize = 8;
+
+thread_local! {
+    static PENDING_ERRORS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queues a modal error message to be shown once the caller releases any
+/// active `App` borrow, preventing Win32 modal message-pump re-entrancy.
 pub fn report_error(message: &str) {
+    PENDING_ERRORS.with(|slot| {
+        let mut queue = slot.borrow_mut();
+        if queue.len() < MAX_PENDING_ERRORS && !queue.iter().any(|existing| existing == message) {
+            queue.push(message.to_owned());
+        }
+    });
+}
+
+/// Displays any queued error dialogs. Call only outside `APP` borrows.
+pub fn flush_pending_errors() {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    unsafe {
-        let message = HSTRING::from(message);
-        MessageBoxW(None, &message, w!("Islora"), MB_OK | MB_ICONERROR);
+    loop {
+        let next = PENDING_ERRORS.with(|slot| {
+            let mut queue = slot.borrow_mut();
+            if queue.is_empty() {
+                None
+            } else {
+                Some(queue.remove(0))
+            }
+        });
+        let Some(message) = next else {
+            break;
+        };
+        unsafe {
+            let message = HSTRING::from(message);
+            MessageBoxW(None, &message, w!("Islora"), MB_OK | MB_ICONERROR);
+        }
     }
 }
 
@@ -558,81 +601,6 @@ fn read_in(dir: &ConfigDir, path: &Path) -> io::Result<String> {
     let mut file = VerifiedFile::open(dir, name(path)?).map_err(io::Error::from)?;
     read_verified(&mut file)
 }
-#[cfg(test)]
-fn recover(path: &Path) -> io::Result<()> {
-    let dir = ConfigDir::open(path.parent().unwrap()).map_err(io::Error::from)?;
-    recover_in(&dir, path)
-}
-/// An incomplete draft is never promoted: recover the last completed file.
-fn recover_in(dir: &ConfigDir, path: &Path) -> io::Result<()> {
-    recover_in_with_hook(
-        dir,
-        path,
-        #[cfg(test)]
-        || {},
-    )
-}
-fn recover_in_with_hook(
-    dir: &ConfigDir,
-    path: &Path,
-    #[cfg(test)] hook: impl FnOnce(),
-) -> io::Result<()> {
-    let backup = path.with_extension("toml.bak");
-    let primary = name(path)?
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
-    let backup_name = name(&backup)?
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
-    if !inspect_in(dir, primary)? && inspect_in(dir, backup_name)? {
-        let mut source = VerifiedFile::open_source(dir, name(&backup)?).map_err(io::Error::from)?;
-        #[cfg(test)]
-        hook();
-        let candidate = read_verified(&mut source)?;
-        match island_core::migration::prepare(&candidate) {
-            Ok(
-                island_core::migration::MigrationOutcome::Prepared { .. }
-                | island_core::migration::MigrationOutcome::AlreadyCurrent,
-            ) => {}
-            Ok(island_core::migration::MigrationOutcome::Future { .. }) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "future configuration backup needs review",
-                ));
-            }
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "configuration backup is invalid",
-                ));
-            }
-        }
-        let security = source.security().map_err(io::Error::from)?;
-        let mut recovery =
-            Draft::create(dir, name(path)?, Some(&security)).map_err(io::Error::from)?;
-        recovery
-            .write(candidate.as_bytes())
-            .map_err(io::Error::from)?;
-        if recovery.read_back().map_err(io::Error::from)? != candidate.as_bytes() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "configuration backup changed during recovery",
-            ));
-        }
-        recovery
-            .rename(
-                dir,
-                name(path)?,
-                Some(&security),
-                Some((source, name(&backup)?)),
-                false,
-                None,
-            )
-            .map_err(io::Error::from)?;
-    }
-    Ok(())
-}
-
 pub fn open_in_editor() {
     let Some(path) = path() else { return };
     // Handing a file to its app can take a while, which the UI must not wait for.
@@ -793,7 +761,7 @@ pub(crate) mod tests {
             Err(SaveFailure {
                 restored: false,
                 conflict: false,
-                read_only: false,
+                refused: None,
             })
         );
     }
@@ -1038,7 +1006,7 @@ pub(crate) mod tests {
             b"config_version = \"2\"\n",
         )
         .unwrap();
-        prepare_storage_at(&base).unwrap();
+        assert!(!prepare_storage_at(&base).unwrap());
         assert!(!base.join("DynamicIsland").exists());
         assert_eq!(std::fs::read(&path).unwrap(), b"config_version = \"2\"\n");
     }
@@ -1518,7 +1486,7 @@ pub(crate) mod tests {
                 SaveFailure {
                     restored: true,
                     conflict: false,
-                    read_only: false,
+                    refused: None,
                 },
                 "Ayar kaydedilemedi. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. config.toml eri\u{15f}imini kontrol edin.",
             ),
@@ -1526,7 +1494,7 @@ pub(crate) mod tests {
                 SaveFailure {
                     restored: false,
                     conflict: false,
-                    read_only: false,
+                    refused: None,
                 },
                 "Ayar kaydedilemedi ve \u{f6}nceki durum geri y\u{fc}klenemedi. De\u{11f}i\u{15f}iklik bu oturumda veya Windows'ta etkin kalm\u{131}\u{15f} olabilir. Ayarlar\u{131} kontrol edin.",
             ),
@@ -1534,7 +1502,7 @@ pub(crate) mod tests {
                 SaveFailure {
                     restored: true,
                     conflict: true,
-                    read_only: false,
+                    refused: None,
                 },
                 "Ayar kaydedilemedi: config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. Dosyadaki de\u{11f}i\u{15f}ikli\u{11f}i kontrol edip tekrar deneyin.",
             ),
@@ -1542,7 +1510,7 @@ pub(crate) mod tests {
                 SaveFailure {
                     restored: false,
                     conflict: true,
-                    read_only: false,
+                    refused: None,
                 },
                 "Ayar kaydedilemedi: config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi ve \u{f6}nceki durum geri y\u{fc}klenemedi. De\u{11f}i\u{15f}iklik bu oturumda veya Windows'ta etkin kalm\u{131}\u{15f} olabilir. Ayarlar\u{131} kontrol edin.",
             ),
@@ -1550,41 +1518,77 @@ pub(crate) mod tests {
                 SaveFailure {
                     restored: true,
                     conflict: false,
-                    read_only: true,
+                    refused: Some(super::super::config_store::RefusedMode::ReadOnly),
                 },
-                "Ayar kaydedilmedi: ayarlar \u{15f}u anda salt okunur (config.toml bu s\u{fc}r\u{fc}mden yeni ya da kurtarma bekliyor). \u{d6}nceki se\u{e7}im geri y\u{fc}klendi.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi.",
             ),
             (
                 SaveFailure {
                     restored: false,
                     conflict: false,
-                    read_only: true,
+                    refused: Some(super::super::config_store::RefusedMode::ReadOnly),
                 },
-                "Ayar kaydedilmedi: ayarlar \u{15f}u anda salt okunur (config.toml bu s\u{fc}r\u{fc}mden yeni ya da kurtarma bekliyor) ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
             ),
             (
                 SaveFailure {
                     restored: true,
-                    conflict: true,
-                    read_only: true,
+                    conflict: false,
+                    refused: Some(super::super::config_store::RefusedMode::Recovery),
                 },
-                "Ayar kaydedilmedi: ayarlar \u{15f}u anda salt okunur (config.toml bu s\u{fc}r\u{fc}mden yeni ya da kurtarma bekliyor). \u{d6}nceki se\u{e7}im geri y\u{fc}klendi.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyebilirsiniz.",
+            ),
+            (
+                SaveFailure {
+                    restored: false,
+                    conflict: false,
+                    refused: Some(super::super::config_store::RefusedMode::Recovery),
+                },
+                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
+            ),
+            (
+                SaveFailure {
+                    restored: true,
+                    conflict: false,
+                    refused: Some(super::super::config_store::RefusedMode::NotReady),
+                },
+                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
+            ),
+            (
+                SaveFailure {
+                    restored: false,
+                    conflict: false,
+                    refused: Some(super::super::config_store::RefusedMode::NotReady),
+                },
+                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
             ),
         ] {
-            assert_eq!(persistence_failure_message(failure), expected);
+            let text = persistence_failure_message(failure);
+            assert_eq!(text, expected);
+            if failure.refused.is_some() {
+                assert!(!text.contains("config.toml"));
+                assert!(!text.bytes().any(|b| b.is_ascii_digit()));
+            }
         }
     }
 
     #[test]
-    fn save_failure_from_mode_refused_is_read_only() {
-        let refused = SaveFailure::from_error(&super::super::config_store::mode_refused(), true);
-        assert!(refused.read_only);
-        assert!(!refused.conflict);
+    fn save_failure_from_mode_refused_round_trips() {
+        use super::super::config_store::{RefusedMode, mode_refused};
+        for mode in [
+            RefusedMode::ReadOnly,
+            RefusedMode::Recovery,
+            RefusedMode::NotReady,
+        ] {
+            let failure = SaveFailure::from_error(&mode_refused(mode), true);
+            assert_eq!(failure.refused, Some(mode));
+            assert!(!failure.conflict);
+        }
         let changed = SaveFailure::from_error(
             &io::Error::other(super::super::config_fs::PrimaryChanged),
             true,
         );
-        assert!(!changed.read_only);
+        assert_eq!(changed.refused, None);
         assert!(changed.conflict);
     }
 
@@ -1599,7 +1603,7 @@ pub(crate) mod tests {
             Err(SaveFailure {
                 restored: true,
                 conflict: false,
-                read_only: false,
+                refused: None,
             })
         );
     }
@@ -1629,7 +1633,7 @@ pub(crate) mod tests {
             Err(SaveFailure {
                 restored: true,
                 conflict: true,
-                read_only: false,
+                refused: None,
             })
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
@@ -1661,7 +1665,7 @@ pub(crate) mod tests {
             Err(SaveFailure {
                 restored: true,
                 conflict: false,
-                read_only: false,
+                refused: None,
             })
         );
         assert_eq!(
@@ -1673,7 +1677,7 @@ pub(crate) mod tests {
             Err(SaveFailure {
                 restored: false,
                 conflict: false,
-                read_only: false,
+                refused: None,
             })
         );
     }
@@ -1783,7 +1787,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::remove_file(original.join("settings/config.toml")).unwrap();
-        recover_in(&dir, &path).unwrap();
+        config_recovery::recover_locked(&dir).unwrap();
         assert_eq!(
             read_in(&dir, &path).unwrap(),
             "config_version = \"2\"\n# backup\n"
@@ -1920,7 +1924,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(expected.same_dacl(&actual));
         std::fs::remove_file(&path).unwrap();
-        recover_in(&dir, &path).unwrap();
+        config_recovery::recover_locked(&dir).unwrap();
         let recovered = VerifiedFile::open(&dir, name(&path).unwrap())
             .unwrap()
             .security()
@@ -2232,6 +2236,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_drafts_do_not_prevent_new_install() {
+        let folder = temp_base();
+        std::fs::write(folder.join("config.toml.1-2-3.tmp"), b"draft").unwrap();
+        let dir = ConfigDir::open(&folder).unwrap();
+        assert!(is_new_install_in(&dir));
+    }
+
+    #[test]
+    fn missing_primary_with_config_new_refuses_template() {
+        let _serial = super::super::config_fs::TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = temp_base();
+        let folder = base.join("Islora");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("config.toml.new"), b"draft").unwrap();
+        let error = prepare_storage_at(&base).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "configuration is missing and recovery artifacts need review"
+        );
+        assert!(!folder.join(PRIMARY_NAME).exists());
+    }
+
+    #[test]
     fn failure_record_draft_is_stale() {
         assert!(is_stale_draft_name(
             "config.toml.failure.1-2-3.tmp".as_ref()
@@ -2360,7 +2390,7 @@ pub(crate) mod tests {
         let backup = path.with_extension("toml.bak");
         std::fs::write(&backup, "config_version = \"2\"\n").unwrap();
         let dir = ConfigDir::open(&folder).unwrap();
-        let result = recover_in_with_hook(&dir, &path, || {
+        let result = config_recovery::recover_locked_with_hook(&dir, || {
             std::fs::rename(&backup, folder.join("old.toml")).unwrap();
             std::fs::write(&backup, "config_version = \"2\"\n# swapped\n").unwrap();
         });
@@ -2441,7 +2471,8 @@ pub(crate) mod tests {
         std::fs::write(path.with_extension("toml.new"), "partial").unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(!is_new_install(&path));
-        recover(&path).unwrap();
+        let dir = ConfigDir::open(&folder).unwrap();
+        config_recovery::recover_locked(&dir).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "original = \"safe\"\n"

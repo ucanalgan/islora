@@ -31,6 +31,8 @@ const WIFI: u32 = 71;
 const ETHERNET: u32 = 6;
 const CHUNK: usize = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total time allowed to receive a complete HTTP request head (slow-loris guard).
+const HEAD_DEADLINE: Duration = Duration::from_secs(10);
 /// A phone that stops reading for this long has gone.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// More at once would only be someone poking at the address.
@@ -259,6 +261,11 @@ impl Sharing {
     pub fn events(&self) -> Vec<SharingEvent> {
         self.events.try_iter().collect()
     }
+
+    /// The bound IP and port, safe for diagnostics (contains no secret token).
+    pub fn endpoint(&self) -> SocketAddr {
+        self.address
+    }
 }
 
 impl Drop for Sharing {
@@ -349,16 +356,40 @@ fn watch(shared: Arc<Shared>, address: SocketAddr) {
     stop(&shared, address);
 }
 
-fn read_head(stream: &mut TcpStream) -> io::Result<String> {
+fn read_head(stream: &mut TcpStream, stop: &AtomicBool) -> io::Result<String> {
+    read_head_with_deadline(stream, Instant::now() + HEAD_DEADLINE, stop)
+}
+
+fn read_head_with_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<String> {
     let mut head = Vec::with_capacity(1024);
     let mut buffer = [0_u8; 1024];
     while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-        if head.len() > MAX_HEAD {
-            return Err(io::Error::other("head too long"));
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request head deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request head deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(READ_TIMEOUT)))?;
         let read = stream.read(&mut buffer)?;
         if read == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if head.len().saturating_add(read) > MAX_HEAD {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "head too long"));
         }
         head.extend_from_slice(&buffer[..read]);
     }
@@ -368,7 +399,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<String> {
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let head = read_head(&mut stream)?;
+    let head = read_head(&mut stream, &shared.stop)?;
     let Some(request) = http::parse_request(&head) else {
         return answer(&mut stream, 400, "text/plain", b"");
     };
@@ -611,5 +642,56 @@ mod tests {
         assert!(matches!(events.try_recv(), Ok(SharingEvent::Done)));
         drop(progress);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn slow_loris_head_is_cut_off_by_overall_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        let client = std::thread::spawn(move || {
+            if let Ok(mut stream) = TcpStream::connect(addr) {
+                for _ in 0..20 {
+                    if stream.write_all(b"X").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let err = read_head_with_deadline(
+            &mut server_stream,
+            Instant::now() + Duration::from_millis(120),
+            &stop,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(server_stream);
+        let _ = client.join();
+    }
+
+    #[test]
+    fn oversized_head_is_rejected() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        let client = std::thread::spawn(move || {
+            if let Ok(mut stream) = TcpStream::connect(addr) {
+                let junk = vec![b'A'; MAX_HEAD + 128];
+                let _ = stream.write_all(&junk);
+            }
+        });
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let err = read_head_with_deadline(
+            &mut server_stream,
+            Instant::now() + Duration::from_secs(2),
+            &stop,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = client.join();
     }
 }

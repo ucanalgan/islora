@@ -1,7 +1,7 @@
 use std::mem::size_of;
 use std::time::Duration;
 
-use island_core::layout::{BUBBLE_GAP, NOTCH_SHOULDER, WaveStyle};
+use island_core::layout::{BUBBLE_GAP, NOTCH_SHOULDER, WavePattern, WaveShape, WaveStyle};
 use island_core::{Bubble, Frame, IslandStyle, Kind, Material, Millis, Pill, Presentation};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
@@ -64,18 +64,14 @@ const BUBBLE_START_SCALE: f32 = 0.6;
 /// the pill and the bubble trade what they show.
 const TRADE_SCALE: f32 = 0.55;
 
-const WAVE_BARS: usize = 4;
-const WAVE_BAR_WIDTH: f32 = 3.0;
-const WAVE_BAR_GAP: f32 = 3.0;
-const WAVE_BAR_HEIGHT: f32 = 15.0;
-
 /// Position the wave in the reserved strip, converting DIPs to pixels once.
-fn wave_origin(pill: Pill, origin: Vector2, scale: f32) -> Vector2 {
-    let total = WAVE_BAR_WIDTH * WAVE_BARS as f32 + WAVE_BAR_GAP * (WAVE_BARS - 1) as f32;
+fn wave_origin(shape: WaveShape, pill: Pill, origin: Vector2, scale: f32) -> Vector2 {
+    let geom = shape.geometry();
+    let total = geom.total_width();
     let left = (WAVE_RESERVED - total) / 2.0 - 6.0;
     Vector2 {
         X: origin.X + pill.width - (WAVE_RESERVED - left) * scale,
-        Y: origin.Y + (pill.height / scale - WAVE_BAR_HEIGHT) / 2.0 * scale,
+        Y: origin.Y + (pill.height / scale - geom.height) / 2.0 * scale,
     }
 }
 
@@ -85,28 +81,46 @@ mod wave_geometry_tests {
 
     #[test]
     fn all_styles_stay_within_the_reserved_strip_at_each_scale() {
-        let wave_width = WAVE_BAR_WIDTH * WAVE_BARS as f32 + WAVE_BAR_GAP * (WAVE_BARS - 1) as f32;
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            for width in [84.0, 160.0, 260.0] {
-                let pill = Pill {
-                    width,
-                    ..Pill::COMPACT
+        for shape in WaveShape::ALL {
+            let geom = shape.geometry();
+            let wave_width = geom.total_width();
+            assert!(geom.count >= 4);
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                for width in [84.0, 160.0, 260.0] {
+                    let pill = Pill {
+                        width,
+                        ..Pill::COMPACT
+                    }
+                    .scaled(scale);
+                    let origin = Vector2 {
+                        X: 31.0 * scale,
+                        Y: 8.0 * scale,
+                    };
+                    let wave = wave_origin(shape, pill, origin, scale);
+                    assert!(wave.X >= origin.X + pill.width - WAVE_RESERVED * scale);
+                    assert!(wave.X + wave_width * scale <= origin.X + pill.width);
+                    assert!(wave.Y >= origin.Y);
+                    assert!(wave.Y + geom.height * scale <= origin.Y + pill.height);
                 }
-                .scaled(scale);
-                let origin = Vector2 {
-                    X: 31.0 * scale,
-                    Y: 8.0 * scale,
-                };
-                let wave = wave_origin(pill, origin, scale);
-                assert!(wave.X >= origin.X + pill.width - WAVE_RESERVED * scale);
-                assert!(wave.X + wave_width * scale <= origin.X + pill.width);
-                assert!(wave.Y >= origin.Y);
-                assert!(wave.Y + WAVE_BAR_HEIGHT * scale <= origin.Y + pill.height);
+            }
+            for index in 0..geom.count {
+                let rest = shape.rest_scale(index);
+                assert!(rest > 0.0 && rest <= 1.0);
             }
         }
         for style in WaveStyle::ALL {
             assert!(style.low() >= 0.0 && style.low() <= style.high());
             assert!(style.high() <= 1.0);
+            for pattern in WavePattern::ALL {
+                for shape in WaveShape::ALL {
+                    let count = shape.geometry().count;
+                    for index in 0..count {
+                        let (period, delay) = pattern.timing(style, index, count);
+                        assert!(period > 0);
+                        assert!(delay < period);
+                    }
+                }
+            }
         }
     }
 }
@@ -371,53 +385,83 @@ pub enum WaveMotion {
     Hidden,
 }
 
-/// Equaliser bars that show sound is playing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaveConfig {
+    pub motion: WaveMotion,
+    pub style: WaveStyle,
+    pub shape: WaveShape,
+    pub pattern: WavePattern,
+}
+
+/// Decorative, state-driven visual showing that music is playing (not audio analysis).
 struct Wave {
     container: ContainerVisual,
+    brush: windows::UI::Composition::CompositionColorBrush,
     bars: Vec<SpriteVisual>,
     bar_clips: Vec<CompositionRoundedRectangleGeometry>,
     visible: bool,
     moving: bool,
     style: WaveStyle,
+    shape: WaveShape,
+    pattern: WavePattern,
     placement: Option<(f32, f32, f32)>,
+    last_layout: Option<(Pill, Vector2, f32)>,
 }
 
 impl Wave {
-    fn new(compositor: &Compositor, style: WaveStyle) -> Result<Self> {
+    fn new(
+        compositor: &Compositor,
+        style: WaveStyle,
+        shape: WaveShape,
+        pattern: WavePattern,
+    ) -> Result<Self> {
         let container = compositor.CreateContainerVisual()?;
         container.SetOpacity(0.0)?;
         container.SetClip(&compositor.CreateInsetClip()?)?;
-        let white = compositor.CreateColorBrushWithColor(Color {
+        let brush = compositor.CreateColorBrushWithColor(Color {
             A: 220,
             R: 255,
             G: 255,
             B: 255,
         })?;
-        let mut bars = Vec::with_capacity(WAVE_BARS);
-        let mut bar_clips = Vec::with_capacity(WAVE_BARS);
-        for index in 0..WAVE_BARS {
-            let bar = compositor.CreateSpriteVisual()?;
-            bar.SetBrush(&white)?;
-            bar.SetScale(rest_scale(index))?;
-            let geometry = compositor.CreateRoundedRectangleGeometry()?;
-            bar.SetClip(&compositor.CreateGeometricClipWithGeometry(&geometry)?)?;
-            container.Children()?.InsertAtTop(&bar)?;
-            bars.push(bar);
-            bar_clips.push(geometry);
-        }
-        Ok(Self {
+        let mut wave = Self {
             container,
-            bars,
-            bar_clips,
+            brush,
+            bars: Vec::new(),
+            bar_clips: Vec::new(),
             visible: false,
             moving: false,
             style,
+            shape,
+            pattern,
             placement: None,
-        })
+            last_layout: None,
+        };
+        wave.rebuild_elements(compositor)?;
+        Ok(wave)
     }
 
-    /// The right edge of a pill moves with its spring, so bars already on show
-    /// follow it rather than jump to where it will end up.
+    fn rebuild_elements(&mut self, compositor: &Compositor) -> Result<()> {
+        self.container.Children()?.RemoveAll()?;
+        let count = self.shape.geometry().count;
+        self.bars = Vec::with_capacity(count);
+        self.bar_clips = Vec::with_capacity(count);
+        for index in 0..count {
+            let bar = compositor.CreateSpriteVisual()?;
+            bar.SetBrush(&self.brush)?;
+            bar.SetScale(rest_scale(self.shape, index))?;
+            let geometry = compositor.CreateRoundedRectangleGeometry()?;
+            bar.SetClip(&compositor.CreateGeometricClipWithGeometry(&geometry)?)?;
+            self.container.Children()?.InsertAtTop(&bar)?;
+            self.bars.push(bar);
+            self.bar_clips.push(geometry);
+        }
+        self.placement = None;
+        Ok(())
+    }
+
+    /// The right edge of a pill moves with its spring, so elements already on
+    /// show follow it rather than jump to where it will end up.
     fn place(
         &mut self,
         compositor: &Compositor,
@@ -425,7 +469,8 @@ impl Wave {
         origin: Vector2,
         scale: f32,
     ) -> Result<()> {
-        let point = wave_origin(pill, origin, scale);
+        self.last_layout = Some((pill, origin, scale));
+        let point = wave_origin(self.shape, pill, origin, scale);
         let (x, y) = (point.X, point.Y);
         let placement = (x, y, scale);
         if self.placement == Some(placement) {
@@ -441,32 +486,35 @@ impl Wave {
             self.container.StopAnimation(h!("Offset.Y"))?;
             self.container.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
         }
-        let wave_width = WAVE_BAR_WIDTH * WAVE_BARS as f32 + WAVE_BAR_GAP * (WAVE_BARS - 1) as f32;
+        let geom = self.shape.geometry();
+        let wave_width = geom.total_width();
         self.container.SetSize(Vector2 {
             X: wave_width * scale,
-            Y: WAVE_BAR_HEIGHT * scale,
+            Y: geom.height * scale,
         })?;
         for (index, (bar, clip)) in self.bars.iter().zip(&self.bar_clips).enumerate() {
-            let height = WAVE_BAR_HEIGHT * scale;
+            let width = geom.element_width * scale;
+            let height = geom.height * scale;
             bar.SetSize(Vector2 {
-                X: WAVE_BAR_WIDTH * scale,
+                X: width,
                 Y: height,
             })?;
             clip.SetSize(Vector2 {
-                X: WAVE_BAR_WIDTH * scale,
+                X: width,
                 Y: height,
             })?;
+            let radius = width.min(height) / 2.0;
             clip.SetCornerRadius(Vector2 {
-                X: WAVE_BAR_WIDTH * scale / 2.0,
-                Y: WAVE_BAR_WIDTH * scale / 2.0,
+                X: radius,
+                Y: radius,
             })?;
             bar.SetOffset(Vector3 {
-                X: index as f32 * (WAVE_BAR_WIDTH + WAVE_BAR_GAP) * scale,
+                X: index as f32 * (geom.element_width + geom.gap) * scale,
                 Y: 0.0,
                 Z: 0.0,
             })?;
             bar.SetCenterPoint(Vector3 {
-                X: 0.0,
+                X: if geom.uniform_scale { width / 2.0 } else { 0.0 },
                 Y: height / 2.0,
                 Z: 0.0,
             })?;
@@ -475,18 +523,19 @@ impl Wave {
         Ok(())
     }
 
-    /// Out of sight at once. The next placement then puts the bars where they
-    /// belong and fades them in there, instead of sliding them over from a
+    /// Out of sight at once. The next placement then puts the elements where
+    /// they belong and fades them in there, instead of sliding them over from a
     /// layout that is gone, such as the other style.
     fn hide_now(&mut self) -> Result<()> {
         for property in [h!("Opacity"), h!("Offset.X"), h!("Offset.Y")] {
             self.container.StopAnimation(property)?;
         }
         // A layout or DPI change can hide the pill without going through
-        // update_wave. Stop the looping bars and any settling springs too.
+        // update_wave. Stop the looping elements and any settling springs too.
         for (index, bar) in self.bars.iter().enumerate() {
+            bar.StopAnimation(h!("Scale.X"))?;
             bar.StopAnimation(h!("Scale.Y"))?;
-            bar.SetScale(rest_scale(index))?;
+            bar.SetScale(rest_scale(self.shape, index))?;
         }
         self.container.SetOpacity(0.0)?;
         self.visible = false;
@@ -511,21 +560,40 @@ impl Wave {
         if self.moving == moving {
             return Ok(());
         }
+        let geom = self.shape.geometry();
+        let count = self.bars.len();
         for (index, bar) in self.bars.iter().enumerate() {
+            let rest = rest_scale(self.shape, index);
             if !moving {
-                // Stopping keeps the bar where it was, so it can sink from there.
+                // Stopping keeps the element where it was, so it can settle from there.
+                bar.StopAnimation(h!("Scale.X"))?;
                 bar.StopAnimation(h!("Scale.Y"))?;
-                spring_scalar(compositor, bar, h!("Scale.Y"), rest_scale(index).Y, SOFT)?;
+                if geom.uniform_scale {
+                    spring_scalar(compositor, bar, h!("Scale.X"), rest.X, SOFT)?;
+                }
+                spring_scalar(compositor, bar, h!("Scale.Y"), rest.Y, SOFT)?;
                 continue;
             }
+            let (period_ms, delay_ms) = self.pattern.timing(self.style, index, count);
+            let low = if geom.uniform_scale {
+                self.style.low().max(0.45)
+            } else {
+                self.style.low()
+            };
+            let high = self.style.high();
             let animation = compositor.CreateScalarKeyFrameAnimation()?;
-            animation.InsertKeyFrame(0.0, self.style.low())?;
-            animation.InsertKeyFrame(0.5, self.style.high())?;
-            animation.InsertKeyFrame(1.0, self.style.low())?;
-            let period = Duration::from_millis(self.style.period_ms(index));
-            animation.SetDuration(TimeSpan::from(period))?;
+            animation.InsertKeyFrame(0.0, low)?;
+            animation.InsertKeyFrame(0.5, high)?;
+            animation.InsertKeyFrame(1.0, low)?;
+            animation.SetDuration(TimeSpan::from(Duration::from_millis(period_ms)))?;
+            if delay_ms > 0 {
+                animation.SetDelayTime(TimeSpan::from(Duration::from_millis(delay_ms)))?;
+            }
             animation.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
             bar.StartAnimation(h!("Scale.Y"), &animation)?;
+            if geom.uniform_scale {
+                bar.StartAnimation(h!("Scale.X"), &animation)?;
+            }
         }
         self.moving = moving;
         Ok(())
@@ -540,13 +608,41 @@ impl Wave {
         self.style = style;
         self.set_moving(compositor, moving)
     }
+
+    fn set_shape(&mut self, compositor: &Compositor, shape: WaveShape) -> Result<()> {
+        if self.shape == shape {
+            return Ok(());
+        }
+        let moving = self.moving;
+        self.set_moving(compositor, false)?;
+        self.shape = shape;
+        self.rebuild_elements(compositor)?;
+        if let Some((pill, origin, scale)) = self.last_layout {
+            self.place(compositor, pill, origin, scale)?;
+        }
+        self.set_moving(compositor, moving)
+    }
+
+    fn set_pattern(&mut self, compositor: &Compositor, pattern: WavePattern) -> Result<()> {
+        if self.pattern == pattern {
+            return Ok(());
+        }
+        let moving = self.moving;
+        self.set_moving(compositor, false)?;
+        self.pattern = pattern;
+        self.set_moving(compositor, moving)
+    }
 }
 
-fn rest_scale(index: usize) -> Vector3 {
-    let height = if index.is_multiple_of(2) { 0.55 } else { 0.9 };
+fn rest_scale(shape: WaveShape, index: usize) -> Vector3 {
+    let value = shape.rest_scale(index);
     Vector3 {
-        X: 1.0,
-        Y: height,
+        X: if shape.geometry().uniform_scale {
+            value
+        } else {
+            1.0
+        },
+        Y: value,
         Z: 1.0,
     }
 }
@@ -629,8 +725,7 @@ impl Renderer {
         scale: f32,
         window_width: f32,
         style: IslandStyle,
-        wave_motion: WaveMotion,
-        wave_style: WaveStyle,
+        wave: WaveConfig,
     ) -> Result<Self> {
         let compositor = Compositor::new()?;
         let interop: ICompositorDesktopInterop = compositor.cast()?;
@@ -741,7 +836,8 @@ impl Renderer {
         for layer in &layers {
             moving.Children()?.InsertAtTop(&layer.visual)?;
         }
-        let wave = Wave::new(&compositor, wave_style)?;
+        let wave_motion = wave.motion;
+        let wave = Wave::new(&compositor, wave.style, wave.shape, wave.pattern)?;
         moving.Children()?.InsertAtTop(&wave.container)?;
 
         let painter = Painter::new(&compositor)?;
@@ -862,6 +958,14 @@ impl Renderer {
 
     pub fn set_wave_style(&mut self, style: WaveStyle) -> Result<()> {
         self.wave.set_style(&self.compositor, style)
+    }
+
+    pub fn set_wave_shape(&mut self, shape: WaveShape) -> Result<()> {
+        self.wave.set_shape(&self.compositor, shape)
+    }
+
+    pub fn set_wave_pattern(&mut self, pattern: WavePattern) -> Result<()> {
+        self.wave.set_pattern(&self.compositor, pattern)
     }
 
     pub fn set_style(&mut self, style: IslandStyle) -> Result<()> {

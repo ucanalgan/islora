@@ -75,9 +75,15 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `notices_off` | Islora notices to hide, separated by commas. This includes `volume` and `brightness`. The file lists the names. | empty |
 | `task_layout` | How focus, timers or a file send share the island with music: `bubble` keeps the music in the pill and the task in the bubble beside it, `shared` shows both in one pill, `front` gives the pill to the task. | `bubble` |
 | `progress_style` | How the open view shows a send to a phone: `ring`, `edge` for light running along the island's edge, or `fill`. | `ring` |
-| `sound_wave` | `off` removes the wave from the small pill. Energy Saver hides it too, restoring your choice when it ends. | `on` |
+| `sound_wave` | `off` removes the decorative music wave from the small pill. It is state-driven (not audio analysis). Energy Saver hides it too, restoring your choice when it ends. | `on` |
+| `wave_shape` | Decorative wave shape: `classic_bars`, `fluid_wave`, `pulse_dots` or `micro_spectrum` (state-driven, not audio analysis). | `fluid_wave` |
+| `wave_pattern` | Decorative wave motion pattern: `breathe`, `drift` or `ripple`. | `drift` |
 | `wave_style` | The moving wave's pace and height: `calm`, `normal` or `lively`. | `normal` |
 | `reduced_motion` | `on` minimizes transitions and keeps the sound wave still. Also available under **Genel**. | `off` |
+| `visible_idle` | `on` keeps the compact clock pill visible while nothing else is active (still hides on fullscreen, lock, or display off). Also available under **Genel**. | `off` |
+| `high_priority_apps` | Comma-separated Windows app IDs whose notifications get high priority (8–12 s duration and overflow protection). | empty |
+| `private_apps` | Comma-separated Windows app IDs whose notification title, body, and logo are hidden (shows only the app name and `"Yeni bildirim"`). | empty |
+| `suppress_native_osd` | `on` enables guarded suppression of the Windows 11 volume/brightness flyout on verified builds (fail-open; single shell host means volume and brightness cannot be suppressed separately). | `off` |
 | `ui_density` | Interface density: `minimal`, `balanced`, or `detailed`. Also available under **Görünüm**. | `balanced` |
 | `quick_controls_timeout` | Inactivity before Quick Controls closes: `5`, `8`, `15`, `30`, or `60` seconds; `0` keeps it open. Also available under **Genel**. | `8` |
 | `autostart` | `on` starts Islora with Windows. A new copy turns it on by itself until you turn it off on the Genel page. | `on` |
@@ -98,17 +104,18 @@ Islora never reads what you copy, only whether it was text, an image or a file, 
 
 ## System load
 
-Islora is written in Rust with no runtime or web view. Nothing polls: every source waits for a Windows event, and shape animations run in the Windows compositor, so the app itself does no work per frame. With nothing to show, 0.4.0 used 0 ms of CPU over 15 seconds and about 8 MB of private memory, as 0.0.3 did. The web server for a phone and the picture work run only while they are needed.
+Islora is written in Rust with no runtime or web view. Almost every source waits for a Windows event, and shape animations run in the Windows compositor, so the app itself does no work per frame. With nothing to show, 0.4.0 used 0 ms of CPU over 15 seconds and about 8 MB of private memory, as 0.0.3 did. The web server for a phone and the picture work run only while they are needed.
 
-The exception is the sound wave in the small pill while music plays. It loops, so the compositor (`dwm.exe`) redraws it on every frame, which costs about half a CPU core at 144 Hz. Turn off **Ses dalgası** in the settings to hide it. It also disappears while Windows Energy Saver is on.
+Two explicit exceptions apply:
+- The **sound wave** in the small pill while music plays is a decorative, state-driven animation (not audio analysis). Because it loops, the compositor (`dwm.exe`) redraws it on every frame, which costs about half a CPU core at 144 Hz (new shapes like `fluid_wave` and `micro_spectrum` still need real-hardware DWM measurements). Turn off **Ses dalgası** in Settings to hide it; it also disappears while Windows Energy Saver is on.
+- **CPU and RAM threshold alerts** (`cpu` and `memory` in `notices_off`) use a single 5-second Win32 timer (`GetSystemTimes` / `GlobalMemoryStatusEx`) only while at least one of the two notices is enabled. Turning both off cancels the timer completely (0 polling).
 
 ## Known limits
 
-- Notification access requires permission in Windows; some real-app notification
-  scenarios still need hands-on validation.
+- Notification access requires permission in Windows; real-time events require Windows package identity (MSIX), so an unpackaged `.exe` uses a bounded 5-second poll while enabled. Windows toast banners are not suppressed by `UserNotificationListener`.
 - Display selection is available, but reconnect and multi-monitor behavior still
   need broader hardware validation.
-- Windows notification banners and the Windows volume and brightness flyout may appear beside the island. The Windows flyout remains enabled because brightness events are not reliable on every display.
+- Windows volume and brightness flyout suppression (`suppress_native_osd`) is opt-in and guarded by a Windows 11 build allowlist with automatic fail-open. Because Windows 11 hosts both volume and brightness in one shell window (`XamlExplorerHostIslandWindow`), per-event volume-versus-brightness suppression is not possible without Explorer injection.
 - The first time you send to a phone, Windows asks whether Islora may use the network. Allow it, or the phone cannot connect. The open code says so when the firewall turns phones away on the network you are on.
 - **Doğrudan bağlan** needs a Wi-Fi card that supports Wi-Fi Direct, as most laptops have. The phone shows that its network has no internet while it is joined, which is expected. With Windows' Mobile Hotspot on, the phone has to be on the hotspot already, as Islora cannot read its password to offer a code for joining it.
 - Telling songs from videos rests on what each site sends. A page that sends nothing counts as a video, and an odd title can be misread.

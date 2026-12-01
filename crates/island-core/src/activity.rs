@@ -9,10 +9,13 @@ pub type Millis = u64;
 /// Declaration order is display priority: earlier variants win.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
+    Critical,
+    TimerFinished,
+    ClockTimerFinished,
+    FocusFinished,
     Alert,
     ExternalNotification,
     Notification,
-    TimerFinished,
     NowPlaying,
     /// Files on their way to a phone, which the user is waiting on.
     Transfer,
@@ -27,11 +30,30 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn is_critical(self) -> bool {
+        self == Kind::Critical
+    }
+
+    pub fn holds_expiry(self) -> bool {
+        matches!(
+            self,
+            Kind::Critical
+                | Kind::Notification
+                | Kind::ExternalNotification
+                | Kind::TimerFinished
+                | Kind::ClockTimerFinished
+                | Kind::FocusFinished
+        )
+    }
+
     /// Transient kinds interrupt whatever is showing and leave on their own.
     pub fn is_transient(self) -> bool {
         matches!(
             self,
-            Kind::Alert
+            Kind::Critical
+                | Kind::ClockTimerFinished
+                | Kind::FocusFinished
+                | Kind::Alert
                 | Kind::ExternalNotification
                 | Kind::Notification
                 | Kind::TimerFinished
@@ -73,6 +95,8 @@ pub enum Icon {
     Check,
     Warning,
     Message,
+    Cpu,
+    Memory,
 }
 
 /// What an activity shows when it only gets the small bubble beside the pill.

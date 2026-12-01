@@ -9,6 +9,7 @@ use island_core::migration::{MigrationError, MigrationOutcome};
 
 use super::config_commit;
 use super::config_migrate::{self, FallbackReason, MigrationReport};
+use super::config_recovery;
 use super::settings::{classify_ignoring_unsupported, prepared_write, read_verified};
 
 /// Classify the result of reading the primary configuration.
@@ -43,7 +44,7 @@ pub(crate) fn observe(read: io::Result<String>) -> PrimaryObservation {
     }
 }
 
-/// Select the runtime mode with migration disabled.
+/// Select the runtime mode for refresh and when startup migration is disabled.
 pub(crate) fn effective_outcome(outcome: StartupOutcome) -> RuntimeMode {
     match outcome {
         StartupOutcome::Migrate { .. } => RuntimeMode::LegacyCompatible,
@@ -59,9 +60,17 @@ pub(crate) fn writes_allowed(mode: &RuntimeMode) -> bool {
     }
 }
 
+/// Why the runtime refused a write before anything was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusedMode {
+    ReadOnly,
+    Recovery,
+    NotReady,
+}
+
 /// Identifies a write refused by the runtime mode.
 #[derive(Debug)]
-pub(crate) struct ModeRefused;
+pub(crate) struct ModeRefused(pub(crate) RefusedMode);
 
 impl fmt::Display for ModeRefused {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,24 +81,25 @@ impl fmt::Display for ModeRefused {
 impl std::error::Error for ModeRefused {}
 
 /// Construct a typed runtime-mode refusal.
-pub(crate) fn mode_refused() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, ModeRefused)
+pub(crate) fn mode_refused(mode: RefusedMode) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, ModeRefused(mode))
 }
 
 /// Recognize a typed runtime-mode refusal.
-pub(crate) fn is_mode_refused(error: &io::Error) -> bool {
+pub(crate) fn refused_mode(error: &io::Error) -> Option<RefusedMode> {
     error
-        .get_ref()
-        .is_some_and(|cause| cause.downcast_ref::<ModeRefused>().is_some())
+        .get_ref()?
+        .downcast_ref::<ModeRefused>()
+        .map(|cause| cause.0)
 }
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::config_fs::{ConfigDir, VerifiedFile, WriterLock};
+use super::config_fs::{ConfigDir, VerifiedFile, WriterLock, WriterMutex};
 use super::settings;
-use island_core::config_state::{ArtifactInventory, ProtectedBackupName, plan_startup};
+use island_core::config_state::{ArtifactInventory, plan_startup};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -114,19 +124,27 @@ pub(crate) struct ConfigSnapshot {
 }
 
 // Readers and writers switch to these accessors in 2C-2 S3.
+#[cfg(test)]
+pub(crate) fn test_snapshot(report: Option<MigrationReport>) -> Arc<ConfigSnapshot> {
+    Arc::new(ConfigSnapshot {
+        sequence: 0,
+        text: None,
+        mode: RuntimeMode::Normal,
+        storage_ready: false,
+        migration_report: Arc::new(Mutex::new(report)),
+    })
+}
+
 impl ConfigSnapshot {
-    #[allow(dead_code, reason = "report consumers arrive after S6b")]
     pub(crate) fn take_migration_report(&self) -> Option<MigrationReport> {
         self.migration_report
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
-    #[allow(dead_code, reason = "readers will use this in 2C-2 S5")]
     pub(crate) fn text(&self) -> Option<&str> {
         self.text.as_deref()
     }
-    #[allow(dead_code, reason = "readers will use this in 2C-2 S5")]
     pub(crate) fn mode(&self) -> &RuntimeMode {
         &self.mode
     }
@@ -153,33 +171,6 @@ impl fmt::Debug for ConfigSnapshot {
             .field("storage_ready", &self.storage_ready)
             .finish()
     }
-}
-
-fn inventory(dir: &ConfigDir) -> ArtifactInventory {
-    let mut inventory = ArtifactInventory::default();
-    if let Ok(entries) = dir.entries() {
-        for name in entries {
-            if name.eq_ignore_ascii_case("config.toml.bak") {
-                inventory.rolling_backup = true;
-            }
-            if let Some(parsed) = name.to_str().and_then(ProtectedBackupName::parse) {
-                inventory.protected_backups.push(parsed);
-            }
-            // Count failure-record presence as evidence without interpreting its contents.
-            if name.eq_ignore_ascii_case(config_commit::FAILURE_RECORD_NAME) {
-                inventory.leftover_drafts += 1;
-            }
-            if settings::is_stale_draft_name(&name) {
-                inventory.leftover_drafts += 1;
-            }
-        }
-    }
-    if let island_core::config_state::StoredFailure::Valid(record) =
-        config_commit::read_failure(dir)
-    {
-        inventory.recorded_failure = Some(record.source);
-    }
-    inventory
 }
 
 fn observe_folder(folder: io::Result<PathBuf>, storage_ready: bool) -> ConfigSnapshot {
@@ -215,7 +206,7 @@ fn observe_directory(
     checkpoint: &mut impl FnMut(),
 ) -> (ConfigSnapshot, StartupOutcome) {
     checkpoint();
-    let inventory = inventory(dir);
+    let inventory = config_recovery::inventory_or_closed(dir);
     checkpoint();
     let read = VerifiedFile::open(dir, settings::PRIMARY_NAME.as_ref())
         .map_err(io::Error::from)
@@ -332,7 +323,7 @@ fn config_folder() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
-pub(crate) fn bootstrap() -> Arc<ConfigSnapshot> {
+pub(crate) fn bootstrap(migrate: bool) -> Arc<ConfigSnapshot> {
     install_once(&STORE, || {
         let snapshot = match std::env::var_os("APPDATA") {
             Some(base) => {
@@ -340,7 +331,7 @@ pub(crate) fn bootstrap() -> Arc<ConfigSnapshot> {
                 bootstrap_prepared(
                     &base,
                     settings::prepare_storage_locked_recorded(&base),
-                    false,
+                    migrate,
                     || {},
                 )
             }
@@ -359,7 +350,6 @@ pub(crate) fn bootstrap() -> Arc<ConfigSnapshot> {
     })
 }
 
-#[allow(dead_code, reason = "readers will use this in 2C-2 S5")]
 pub(crate) fn snapshot() -> Option<Arc<ConfigSnapshot>> {
     STORE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -390,7 +380,7 @@ fn install_newer(
     snapshot
 }
 
-/// Acceptance row #26: live recovery is not implemented yet.
+/// Refresh never restores the primary; Reload can run recovery under the writer lock.
 /// A missing primary on refresh was removed mid-session, so it is Recovery, never a new install.
 fn refresh_mode(observation: &PrimaryObservation, inventory: &ArtifactInventory) -> RuntimeMode {
     if matches!(observation, PrimaryObservation::Missing) {
@@ -405,12 +395,12 @@ fn observe_refresh(
     previous: Option<&ConfigSnapshot>,
     sequence: u64,
 ) -> ConfigSnapshot {
-    // A preparation failure remains refused until restart.
+    // A preparation failure remains refused until a locked reload or restart.
     let mut storage_ready = previous.is_some_and(|snapshot| snapshot.storage_ready);
     let result = folder.and_then(|path| ConfigDir::open(&path).map_err(io::Error::from));
     let (read, inventory) = match result {
         Ok(dir) => {
-            let inventory = inventory(&dir);
+            let inventory = config_recovery::inventory_or_closed(&dir);
             let read = VerifiedFile::open(&dir, settings::PRIMARY_NAME.as_ref())
                 .map_err(io::Error::from)
                 .and_then(|mut file| settings::read_verified(&mut file));
@@ -483,11 +473,90 @@ fn refresh_in(slot: &Mutex<Option<Arc<ConfigSnapshot>>>, base: &Path) -> Arc<Con
     refresh_folder(slot, Ok(base.join("Islora")))
 }
 
-/// Refresh the installed snapshot; bootstrap must run first.
-// The store is used only on the UI thread, so refreshes cannot overlap.
-// Installs are still ordered by the write sequence.
-pub(crate) fn refresh() -> Arc<ConfigSnapshot> {
-    refresh_folder(&STORE, config_folder())
+/// What a Reload did. Every variant carries the snapshot installed afterwards.
+#[allow(dead_code)] // Production reads only the Repaired snapshot; tests read every variant.
+#[derive(Debug)]
+pub(crate) enum ReloadOutcome {
+    /// The ready, non-Recovery primary was refreshed without taking the lock.
+    Refreshed(Arc<ConfigSnapshot>),
+    /// Recovery ran under the lock and the primary is present; the report is freshly NotNeeded.
+    Repaired(Arc<ConfigSnapshot>),
+    /// The lock was busy or recovery failed; the refreshed snapshot remains installed.
+    StillRefused(Arc<ConfigSnapshot>, FallbackReason),
+}
+
+fn reload_folder(
+    slot: &Mutex<Option<Arc<ConfigSnapshot>>>,
+    folder: io::Result<PathBuf>,
+) -> ReloadOutcome {
+    reload_folder_with(slot, folder, settings::mark_storage_prepared)
+}
+
+fn reload_folder_with(
+    slot: &Mutex<Option<Arc<ConfigSnapshot>>>,
+    folder: io::Result<PathBuf>,
+    mark_prepared: impl FnOnce(),
+) -> ReloadOutcome {
+    let folder = match folder {
+        Ok(folder) => folder,
+        Err(error) => {
+            return ReloadOutcome::StillRefused(
+                refresh_folder(slot, Err(error)),
+                FallbackReason::Unprepared,
+            );
+        }
+    };
+    let refreshed = refresh_folder(slot, Ok(folder.clone()));
+    if refreshed.storage_ready && refreshed.mode != RuntimeMode::Recovery {
+        return ReloadOutcome::Refreshed(refreshed);
+    }
+    if !folder.is_dir() {
+        return ReloadOutcome::StillRefused(refreshed, FallbackReason::Unprepared);
+    }
+    let result = WriterMutex::acquire().and_then(|mutex| WriterLock::with_mutex(&folder, mutex));
+    let lock = match result {
+        Ok(lock) => lock,
+        Err(error) => {
+            let error = io::Error::from(error);
+            let reason = if error.kind() == io::ErrorKind::WouldBlock
+                || matches!(error.raw_os_error(), Some(32 | 33))
+            {
+                FallbackReason::Busy
+            } else {
+                FallbackReason::Unprepared
+            };
+            return ReloadOutcome::StillRefused(refreshed, reason);
+        }
+    };
+    let dir = lock.directory();
+    settings::sweep_stale_drafts(dir);
+    match config_recovery::recover_locked(dir) {
+        Ok(
+            config_recovery::RecoveryOutcome::Present
+            | config_recovery::RecoveryOutcome::Restored { .. },
+        ) => {}
+        Ok(config_recovery::RecoveryOutcome::Missing { .. }) | Err(_) => {
+            return ReloadOutcome::StillRefused(refreshed, FallbackReason::Unprepared);
+        }
+    }
+    let mut snapshot = observe_directory(dir, false, next_sequence(), &mut || {}).0;
+    snapshot.storage_ready = snapshot.text.is_some();
+    snapshot.migration_report = Arc::new(Mutex::new(Some(MigrationReport::NotNeeded)));
+    let installed = install_newer(slot, Arc::new(snapshot));
+    if installed.storage_ready {
+        mark_prepared();
+    }
+    drop(lock);
+    ReloadOutcome::Repaired(installed)
+}
+
+#[cfg(test)]
+fn reload_in(slot: &Mutex<Option<Arc<ConfigSnapshot>>>, base: &Path) -> ReloadOutcome {
+    reload_folder_with(slot, Ok(base.join("Islora")), || {})
+}
+
+pub(crate) fn reload() -> ReloadOutcome {
+    reload_folder(&STORE, config_folder())
 }
 
 fn read_locked(lock: &WriterLock, path: &Path) -> io::Result<String> {
@@ -511,6 +580,16 @@ fn remember_core(
     value: &str,
     expected_snapshot: Option<&str>,
 ) -> (io::Result<()>, Committed, bool) {
+    transform_core(path, expected_snapshot, |text| {
+        island_core::config::write_value(text, key, value)
+    })
+}
+
+fn transform_core(
+    path: &Path,
+    expected_snapshot: Option<&str>,
+    transform: impl FnOnce(&str) -> String,
+) -> (io::Result<()>, Committed, bool) {
     let mut conflict = false;
     let mut committed = Committed::None;
     let result = (|| {
@@ -523,7 +602,7 @@ fn remember_core(
             conflict = true;
             return Err(io::Error::other(super::config_fs::PrimaryChanged));
         }
-        let updated = prepared_write(&text, key, value)?;
+        let updated = settings::prepared_transform(&text, transform)?;
         match config_commit::commit_primary(lock.directory(), path, &updated, Some(text.as_bytes()))
         {
             Ok(()) => {
@@ -603,11 +682,16 @@ fn locked_update_core<T>(
 }
 
 fn gate(slot: &Mutex<Option<Arc<ConfigSnapshot>>>) -> io::Result<Arc<ConfigSnapshot>> {
-    slot.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-        .filter(|snapshot| snapshot.writes_allowed())
-        .ok_or_else(mode_refused)
+    let snapshot = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    match snapshot {
+        Some(snapshot) if snapshot.writes_allowed() => Ok(snapshot),
+        Some(snapshot) => Err(mode_refused(match snapshot.mode {
+            RuntimeMode::ReadOnly => RefusedMode::ReadOnly,
+            RuntimeMode::Recovery => RefusedMode::Recovery,
+            _ => RefusedMode::NotReady,
+        })),
+        None => Err(mode_refused(RefusedMode::NotReady)),
+    }
 }
 
 fn finish(
@@ -631,7 +715,9 @@ fn finish(
             let inventory = path
                 .parent()
                 .and_then(|p| ConfigDir::open(p).ok())
-                .map_or_else(ArtifactInventory::default, |dir| inventory(&dir));
+                .map_or_else(config_recovery::closed, |dir| {
+                    config_recovery::inventory_or_closed(&dir)
+                });
             let mode = effective_outcome(plan_startup(&observe(Ok(text.clone())), &inventory));
             let snapshot = Arc::new(ConfigSnapshot {
                 sequence,
@@ -722,6 +808,14 @@ pub(crate) fn update(key: &str, value: &str) -> io::Result<()> {
     result
 }
 
+pub(crate) fn transform(f: impl FnOnce(&str) -> String) -> io::Result<()> {
+    let (result, conflict) = run_update(&STORE, writable_path, |path, expected| {
+        transform_core(path, expected, f)
+    });
+    request_reload_on_conflict(&RELOAD_REQUEST, &result, conflict);
+    result
+}
+
 pub(crate) fn update_with<T>(
     action: impl FnOnce(&str, &mut dyn FnMut(&str, &str) -> io::Result<()>) -> io::Result<T>,
 ) -> io::Result<T> {
@@ -770,11 +864,32 @@ mod tests {
     }
 
     #[test]
+    fn gate_classifies_refusing_snapshot() {
+        for (mode, ready, expected) in [
+            (RuntimeMode::ReadOnly, true, RefusedMode::ReadOnly),
+            (RuntimeMode::Recovery, true, RefusedMode::Recovery),
+            (RuntimeMode::Recovery, false, RefusedMode::Recovery),
+            (RuntimeMode::Normal, false, RefusedMode::NotReady),
+        ] {
+            let slot = Mutex::new(Some(Arc::new(ConfigSnapshot {
+                mode,
+                storage_ready: ready,
+                ..sample()
+            })));
+            assert_eq!(refused_mode(&gate(&slot).unwrap_err()), Some(expected));
+        }
+        assert_eq!(
+            refused_mode(&gate(&Mutex::new(None)).unwrap_err()),
+            Some(RefusedMode::NotReady)
+        );
+    }
+
+    #[test]
     fn refused_on_empty_slot() {
         let slot = Mutex::new(None);
-        assert!(is_mode_refused(
-            &update_in(&slot, Path::new("unused"), "x", "y").unwrap_err()
-        ));
+        assert!(
+            refused_mode(&update_in(&slot, Path::new("unused"), "x", "y").unwrap_err()).is_some()
+        );
     }
 
     #[test]
@@ -789,7 +904,7 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert!(is_mode_refused(&err));
+        assert!(refused_mode(&err).is_some());
         assert!(!called.get());
     }
 
@@ -806,9 +921,10 @@ mod tests {
         let slot = Mutex::new(Some(Arc::new(bootstrap_at(&base, false))));
         let bytes = std::fs::read(&path).unwrap();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-        assert!(is_mode_refused(
-            &update_in(&slot, &path, "x", "y").unwrap_err()
-        ));
+        assert_eq!(
+            refused_mode(&update_in(&slot, &path, "x", "y").unwrap_err()),
+            Some(RefusedMode::ReadOnly)
+        );
         assert_eq!(bytes, std::fs::read(&path).unwrap());
         assert_eq!(
             modified,
@@ -832,7 +948,7 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert!(is_mode_refused(&err));
+        assert_eq!(refused_mode(&err), Some(RefusedMode::Recovery));
         assert!(!called.get());
     }
 
@@ -1250,9 +1366,7 @@ mod tests {
         let slot = Mutex::new(Some(Arc::new(sample())));
         let path = base.join("Islora/config.toml");
         let before = std::fs::read(&path).unwrap();
-        assert!(is_mode_refused(
-            &update_in(&slot, &path, "new_key", "value").unwrap_err()
-        ));
+        assert!(refused_mode(&update_in(&slot, &path, "new_key", "value").unwrap_err()).is_some());
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
@@ -1342,6 +1456,256 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), migrated);
     }
 
+    fn start_production_child(base: &Path, marker: &str, phase: &str, test_name: &str) {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(marker, phase)
+            .env("APPDATA", base)
+            .env("LOCALAPPDATA", base)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "production bootstrap test process failed on {phase}:\n{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn production_bootstrap_migrates_legacy_once() {
+        const PHASE: &str = "ISLORA_TEST_PRODUCTION_BOOTSTRAP_PHASE";
+        if let Ok(phase) = std::env::var(PHASE) {
+            let base = PathBuf::from(std::env::var_os("APPDATA").unwrap());
+            assert_eq!(base.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(base.join(PHASE).is_file());
+
+            let snapshot = bootstrap(true);
+            let report = snapshot.take_migration_report();
+            match phase.as_str() {
+                "first" => assert!(
+                    matches!(report, Some(MigrationReport::Migrated { .. })),
+                    "production bootstrap should migrate legacy settings, got {report:?}"
+                ),
+                "restart" => assert_eq!(report, Some(MigrationReport::NotNeeded)),
+                _ => panic!("unexpected test phase: {phase}"),
+            }
+            assert_eq!(snapshot.mode(), &RuntimeMode::Normal);
+            assert!(snapshot.writes_allowed());
+            let disk =
+                fs::read_to_string(base.join("Islora").join(settings::PRIMARY_NAME)).unwrap();
+            assert_eq!(snapshot.text(), Some(disk.as_str()));
+            return;
+        }
+
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        fs::write(base.join(PHASE), []).unwrap();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let path = folder.join(settings::PRIMARY_NAME);
+        let legacy = b"# Keep my settings\r\nui_density = \"minimal\"\r\n";
+        fs::write(&path, legacy).unwrap();
+
+        // Each test process starts with its own empty production STORE.
+        let test_name = concat!(
+            module_path!(),
+            "::production_bootstrap_migrates_legacy_once"
+        );
+        let (_, test_name) = test_name.split_once("::").unwrap();
+        let start = |phase| start_production_child(&base, PHASE, phase, test_name);
+        start("first");
+
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            read_value(&migrated, "config_version").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            read_value(&migrated, "indicator_style").as_deref(),
+            Some("ring")
+        );
+        assert_eq!(
+            read_value(&migrated, "media_layout").as_deref(),
+            Some("compact")
+        );
+        let protected = || {
+            config_recovery::inventory(&ConfigDir::open(&folder).unwrap())
+                .unwrap()
+                .protected_backups
+        };
+        let backups = protected();
+        assert_eq!(backups.len(), 1);
+        let backup = folder.join(backups[0].file_name());
+        assert_eq!(fs::read(&backup).unwrap(), legacy);
+        assert!(fs::metadata(&backup).unwrap().permissions().readonly());
+
+        start("restart");
+
+        assert_eq!(fs::read_to_string(path).unwrap(), migrated);
+        assert_eq!(protected(), backups);
+        assert_eq!(fs::read(backup).unwrap(), legacy);
+    }
+
+    #[test]
+    fn production_second_copy_never_migrates() {
+        const PHASE: &str = "ISLORA_TEST_SECOND_COPY_PHASE";
+        if std::env::var_os(PHASE).is_some() {
+            let base = PathBuf::from(std::env::var_os("APPDATA").unwrap());
+            assert_eq!(base.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(base.join(PHASE).is_file());
+            let snapshot = bootstrap(false);
+            assert_eq!(
+                snapshot.take_migration_report(),
+                Some(MigrationReport::NotNeeded)
+            );
+            assert_eq!(snapshot.mode(), &RuntimeMode::LegacyCompatible);
+            return;
+        }
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        fs::write(base.join(PHASE), []).unwrap();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let legacy = "ui_density = \"minimal\"\r\n";
+        fs::write(folder.join(settings::PRIMARY_NAME), legacy).unwrap();
+        let name = concat!(module_path!(), "::production_second_copy_never_migrates");
+        start_production_child(&base, PHASE, "second", name.split_once("::").unwrap().1);
+        assert_acceptance_files(&folder, &[(settings::PRIMARY_NAME, legacy)]);
+    }
+
+    #[test]
+    fn failed_bootstrap_never_retries_in_run() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_legacy_fixture();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let backup = acceptance_backup(1, ACCEPTANCE_LEGACY).file_name();
+        config_migrate::AFTER_BACKUP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| {
+                super::super::config_fs::FAIL_DRAFT_SYNC.with(|flag| flag.set(true));
+            }));
+        });
+        let snapshot = bootstrap_at(&base, true);
+        assert_eq!(snapshot.mode(), &RuntimeMode::LegacyCompatible);
+        assert_eq!(
+            snapshot.take_migration_report(),
+            Some(MigrationReport::Fallback(FallbackReason::Failed(
+                FailureStage::Commit
+            )))
+        );
+        let failure = acceptance_failure(FailureStage::Commit, ACCEPTANCE_LEGACY, 1);
+        let expected = [
+            (settings::PRIMARY_NAME, ACCEPTANCE_LEGACY),
+            ("config.toml.bak", ACCEPTANCE_ROLLING),
+            (config_commit::FAILURE_RECORD_NAME, failure.as_str()),
+            (backup.as_str(), ACCEPTANCE_LEGACY),
+        ];
+        assert_acceptance_files(&folder, &expected);
+        let slot = Mutex::new(Some(Arc::new(snapshot)));
+        assert_eq!(
+            refresh_in(&slot, &base).mode(),
+            &RuntimeMode::LegacyCompatible
+        );
+        assert_acceptance_files(&folder, &expected);
+        update_in(
+            &slot,
+            &folder.join(settings::PRIMARY_NAME),
+            "custom_setting",
+            "after",
+        )
+        .unwrap();
+        assert_eq!(
+            slot.lock().unwrap().as_ref().unwrap().mode(),
+            &RuntimeMode::LegacyCompatible
+        );
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, ACCEPTANCE_EDITED),
+                ("config.toml.bak", ACCEPTANCE_LEGACY),
+                (config_commit::FAILURE_RECORD_NAME, failure.as_str()),
+                (backup.as_str(), ACCEPTANCE_LEGACY),
+            ],
+        );
+    }
+
+    #[test]
+    fn failed_migration_edit_then_restart_retries_once() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_legacy_fixture();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let old_backup = acceptance_backup(1, ACCEPTANCE_LEGACY).file_name();
+        config_migrate::AFTER_BACKUP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| {
+                super::super::config_fs::FAIL_DRAFT_SYNC.with(|flag| flag.set(true));
+            }));
+        });
+        let first = bootstrap_at(&base, true);
+        assert_eq!(
+            first.take_migration_report(),
+            Some(MigrationReport::Fallback(FallbackReason::Failed(
+                FailureStage::Commit
+            )))
+        );
+        let failure = acceptance_failure(FailureStage::Commit, ACCEPTANCE_LEGACY, 1);
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, ACCEPTANCE_LEGACY),
+                ("config.toml.bak", ACCEPTANCE_ROLLING),
+                (config_commit::FAILURE_RECORD_NAME, &failure),
+                (&old_backup, ACCEPTANCE_LEGACY),
+            ],
+        );
+        let slot = Mutex::new(Some(Arc::new(first)));
+        update_in(
+            &slot,
+            &folder.join(settings::PRIMARY_NAME),
+            "custom_setting",
+            "after",
+        )
+        .unwrap();
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, ACCEPTANCE_EDITED),
+                ("config.toml.bak", ACCEPTANCE_LEGACY),
+                (config_commit::FAILURE_RECORD_NAME, &failure),
+                (&old_backup, ACCEPTANCE_LEGACY),
+            ],
+        );
+        let second = bootstrap_at(&base, true);
+        let new_backup = acceptance_backup(2, ACCEPTANCE_EDITED);
+        let migrated = assert_acceptance_migrated(&second, ACCEPTANCE_EDITED, new_backup.clone());
+        assert_eq!(
+            read_value(&migrated, "custom_setting").as_deref(),
+            Some("after")
+        );
+        let new_name = new_backup.file_name();
+        let expected = [
+            (settings::PRIMARY_NAME, migrated.as_str()),
+            ("config.toml.bak", ACCEPTANCE_EDITED),
+            (&old_backup, ACCEPTANCE_LEGACY),
+            (&new_name, ACCEPTANCE_EDITED),
+        ];
+        assert_acceptance_files(&folder, &expected);
+        let third = bootstrap_at(&base, true);
+        assert_eq!(
+            third.take_migration_report(),
+            Some(MigrationReport::NotNeeded)
+        );
+        assert_acceptance_files(&folder, &expected);
+    }
+
     #[test]
     fn disabled_and_refresh_never_migrate() {
         let _serial = super::super::config_fs::TEST_WRITER_SERIAL
@@ -1365,7 +1729,8 @@ mod tests {
         assert_eq!(refreshed.text().unwrap().as_bytes(), legacy);
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
         assert!(
-            inventory(&ConfigDir::open(&folder).unwrap())
+            config_recovery::inventory(&ConfigDir::open(&folder).unwrap())
+                .unwrap()
                 .protected_backups
                 .is_empty()
         );
@@ -1561,7 +1926,7 @@ mod tests {
             |snapshot, path| {
                 let slot = Mutex::new(Some(Arc::new(snapshot)));
                 let error = update_in(&slot, path, "indicator_style", "edge").unwrap_err();
-                assert!(is_mode_refused(&error));
+                assert!(refused_mode(&error).is_some());
             },
         );
     }
@@ -1616,7 +1981,10 @@ mod tests {
             let path = folder.join(name);
             assert_eq!(fs::read(&path).unwrap(), text.as_bytes(), "{name}");
             if ProtectedBackupName::parse(name).is_some() {
-                assert!(fs::metadata(path).unwrap().permissions().readonly(), "{name}");
+                assert!(
+                    fs::metadata(path).unwrap().permissions().readonly(),
+                    "{name}"
+                );
             }
         }
     }
@@ -1906,7 +2274,9 @@ mod tests {
         let path = folder.join(settings::PRIMARY_NAME);
         let earlier_backup = acceptance_backup(1, ACCEPTANCE_LEGACY).file_name();
         config_migrate::AFTER_BACKUP.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || fs::write(path, ACCEPTANCE_EDITED).unwrap()));
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(path, ACCEPTANCE_EDITED).unwrap()
+            }));
         });
 
         let first = bootstrap_at(&base, true);
@@ -1938,6 +2308,950 @@ mod tests {
                 (&backup.file_name(), ACCEPTANCE_EDITED),
             ],
         );
+    }
+
+    fn acceptance_current() -> String {
+        let island_core::migration::MigrationOutcome::Prepared { text } =
+            island_core::migration::prepare(ACCEPTANCE_LEGACY).unwrap()
+        else {
+            panic!("expected a migratable fixture");
+        };
+        text
+    }
+
+    fn acceptance_write_protected(folder: &Path, sequence: u32, source: &str) -> String {
+        let schema = match island_core::migration::prepare(source).unwrap() {
+            island_core::migration::MigrationOutcome::AlreadyCurrent => 2,
+            island_core::migration::MigrationOutcome::Prepared { .. } => 1,
+            island_core::migration::MigrationOutcome::Future { .. } => {
+                panic!("unexpected future fixture")
+            }
+        };
+        let name =
+            ProtectedBackupName::new(sequence, schema, ChangeFingerprint::of(source.as_bytes()))
+                .unwrap()
+                .file_name();
+        let path = folder.join(&name);
+        fs::write(&path, source).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+        name
+    }
+
+    fn acceptance_assert_recovery(snapshot: ConfigSnapshot, path: &Path) {
+        assert_eq!(snapshot.mode(), &RuntimeMode::Recovery);
+        assert_eq!(snapshot.text(), None);
+        assert!(!snapshot.writes_allowed());
+        assert_eq!(
+            snapshot.take_migration_report(),
+            Some(MigrationReport::Fallback(FallbackReason::Unprepared))
+        );
+        let slot = Mutex::new(Some(Arc::new(snapshot)));
+        assert!(
+            refused_mode(&update_in(&slot, path, "indicator_style", "edge").unwrap_err()).is_some()
+        );
+        let mut calls = 0;
+        let error = update_with_in(&slot, path, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(refused_mode(&error).is_some());
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn acceptance_o_trusted_rolling_backup_restores_beside_protected_backup() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let protected = acceptance_write_protected(&folder, 1, ACCEPTANCE_LEGACY);
+        let current = acceptance_current();
+        fs::write(folder.join("config.toml.bak"), &current).unwrap();
+
+        let snapshot = bootstrap_at(&base, true);
+        assert_acceptance_snapshot(
+            &snapshot,
+            RuntimeMode::Normal,
+            &current,
+            MigrationReport::NotNeeded,
+            true,
+        );
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, &current),
+                ("config.toml.bak", &current),
+                (&protected, ACCEPTANCE_LEGACY),
+            ],
+        );
+        assert!(
+            !fs::metadata(folder.join(settings::PRIMARY_NAME))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        let slot = Mutex::new(Some(Arc::new(snapshot)));
+        update_in(
+            &slot,
+            &folder.join(settings::PRIMARY_NAME),
+            "indicator_style",
+            "edge",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn acceptance_o_legacy_rolling_backup_restores_then_migrates() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let old = acceptance_write_protected(&folder, 1, ACCEPTANCE_ROLLING);
+        fs::write(folder.join("config.toml.bak"), ACCEPTANCE_LEGACY).unwrap();
+
+        let snapshot = bootstrap_at(&base, true);
+        let backup = acceptance_backup(2, ACCEPTANCE_LEGACY);
+        let migrated = assert_acceptance_migrated(&snapshot, ACCEPTANCE_LEGACY, backup.clone());
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, &migrated),
+                ("config.toml.bak", ACCEPTANCE_LEGACY),
+                (&old, ACCEPTANCE_ROLLING),
+                (&backup.file_name(), ACCEPTANCE_LEGACY),
+            ],
+        );
+    }
+
+    #[test]
+    fn acceptance_p_ambiguous_artifacts_refuse_restore() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for name in [
+            "config.toml.bak.new",
+            "config.toml.recover",
+            "config.pre-migration-1.bak",
+        ] {
+            let base = settings::tests::temp_base();
+            let folder = base.join("Islora");
+            fs::create_dir(&folder).unwrap();
+            let current = acceptance_current();
+            let ambiguous = "different artifact contents\n";
+            fs::write(folder.join("config.toml.bak"), &current).unwrap();
+            fs::write(folder.join(name), ambiguous).unwrap();
+            let expected = [("config.toml.bak", current.as_str()), (name, ambiguous)];
+            for _ in 0..2 {
+                acceptance_assert_recovery(
+                    bootstrap_at(&base, true),
+                    &folder.join(settings::PRIMARY_NAME),
+                );
+                assert_acceptance_files(&folder, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn acceptance_q_protected_legacy_restores_with_migration_suppressed() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let protected = acceptance_write_protected(&folder, 1, ACCEPTANCE_LEGACY);
+        let failure = acceptance_failure(FailureStage::Commit, ACCEPTANCE_LEGACY, 1);
+        fs::write(folder.join(config_commit::FAILURE_RECORD_NAME), &failure).unwrap();
+        let expected = [
+            (settings::PRIMARY_NAME, ACCEPTANCE_LEGACY),
+            (protected.as_str(), ACCEPTANCE_LEGACY),
+            (config_commit::FAILURE_RECORD_NAME, failure.as_str()),
+        ];
+        for _ in 0..2 {
+            assert_acceptance_snapshot(
+                &bootstrap_at(&base, true),
+                RuntimeMode::LegacyCompatible,
+                ACCEPTANCE_LEGACY,
+                MigrationReport::Fallback(FallbackReason::Suppressed),
+                true,
+            );
+            assert_acceptance_files(&folder, &expected);
+        }
+    }
+
+    fn acceptance_t_fixture() -> (settings::tests::Temp, PathBuf) {
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        (base, folder)
+    }
+
+    fn acceptance_t_normal_twice(
+        base: &Path,
+        folder: &Path,
+        source: &str,
+        expected: &[(&str, &str)],
+    ) {
+        for _ in 0..2 {
+            assert_acceptance_snapshot(
+                &bootstrap_at(base, true),
+                RuntimeMode::Normal,
+                source,
+                MigrationReport::NotNeeded,
+                true,
+            );
+            assert_acceptance_files(folder, expected);
+        }
+    }
+
+    #[test]
+    fn acceptance_t_protected_backup_restores_when_rolling_missing() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let current = acceptance_current();
+        let name = acceptance_write_protected(&folder, 1, &current);
+        acceptance_t_normal_twice(
+            &base,
+            &folder,
+            &current,
+            &[(settings::PRIMARY_NAME, &current), (&name, &current)],
+        );
+    }
+
+    #[test]
+    fn acceptance_t_newest_protected_backup_wins() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let first = "config_version = \"2\"\n# first\n";
+        let second = "config_version = \"2\"\n# second\n";
+        let a = acceptance_write_protected(&folder, 1, first);
+        let b = acceptance_write_protected(&folder, 2, second);
+        acceptance_t_normal_twice(
+            &base,
+            &folder,
+            second,
+            &[(settings::PRIMARY_NAME, second), (&a, first), (&b, second)],
+        );
+    }
+
+    #[test]
+    fn acceptance_t_valid_rolling_backup_beats_protected() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let current = acceptance_current();
+        let protected = acceptance_write_protected(&folder, 1, &current);
+        let rolling = "config_version = \"2\"\n# rolling\n";
+        fs::write(folder.join("config.toml.bak"), rolling).unwrap();
+        acceptance_t_normal_twice(
+            &base,
+            &folder,
+            rolling,
+            &[
+                (settings::PRIMARY_NAME, rolling),
+                ("config.toml.bak", rolling),
+                (&protected, &current),
+            ],
+        );
+    }
+
+    #[test]
+    fn acceptance_t_invalid_rolling_backup_falls_back_to_protected() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for rolling in [
+            "config_version = \"99\"\n",
+            "config_version = \"2\"\nconfig_version = \"2\"\n",
+        ] {
+            let (base, folder) = acceptance_t_fixture();
+            let _cleanup = RemoveProtectedReadOnly(folder.clone());
+            let current = acceptance_current();
+            let protected = acceptance_write_protected(&folder, 1, &current);
+            fs::write(folder.join("config.toml.bak"), rolling).unwrap();
+            acceptance_t_normal_twice(
+                &base,
+                &folder,
+                &current,
+                &[
+                    (settings::PRIMARY_NAME, &current),
+                    ("config.toml.bak", rolling),
+                    (&protected, &current),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn acceptance_t_equal_top_sequence_blocks_restore() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let atext = "config_version = \"2\"\n# a\n";
+        let btext = "config_version = \"2\"\n# b\n";
+        let a = acceptance_write_protected(&folder, 2, atext);
+        let b = acceptance_write_protected(&folder, 2, btext);
+        for _ in 0..2 {
+            acceptance_assert_recovery(
+                bootstrap_at(&base, true),
+                &folder.join(settings::PRIMARY_NAME),
+            );
+            assert_acceptance_files(&folder, &[(&a, atext), (&b, btext)]);
+        }
+    }
+
+    #[test]
+    fn acceptance_t_unsupported_lines_are_restored_verbatim() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let rolling = "config_version = \"2\"\r\nunsupported line\r\n";
+        fs::write(folder.join("config.toml.bak"), rolling).unwrap();
+        acceptance_t_normal_twice(
+            &base,
+            &folder,
+            rolling,
+            &[
+                (settings::PRIMARY_NAME, rolling),
+                ("config.toml.bak", rolling),
+            ],
+        );
+    }
+
+    #[test]
+    fn acceptance_t_current_restore_clears_failure_record() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let current = acceptance_current();
+        fs::write(folder.join("config.toml.bak"), &current).unwrap();
+        fs::write(
+            folder.join(config_commit::FAILURE_RECORD_NAME),
+            acceptance_failure(FailureStage::Commit, ACCEPTANCE_LEGACY, 1),
+        )
+        .unwrap();
+        acceptance_t_normal_twice(
+            &base,
+            &folder,
+            &current,
+            &[
+                (settings::PRIMARY_NAME, &current),
+                ("config.toml.bak", &current),
+            ],
+        );
+    }
+
+    #[test]
+    fn acceptance_t_legacy_restore_keeps_suppressing_failure_record() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let failure = acceptance_failure(FailureStage::Commit, ACCEPTANCE_LEGACY, 1);
+        fs::write(folder.join("config.toml.bak"), ACCEPTANCE_LEGACY).unwrap();
+        fs::write(folder.join(config_commit::FAILURE_RECORD_NAME), &failure).unwrap();
+        for _ in 0..2 {
+            assert_acceptance_snapshot(
+                &bootstrap_at(&base, true),
+                RuntimeMode::LegacyCompatible,
+                ACCEPTANCE_LEGACY,
+                MigrationReport::Fallback(FallbackReason::Suppressed),
+                true,
+            );
+            assert_acceptance_files(
+                &folder,
+                &[
+                    (settings::PRIMARY_NAME, ACCEPTANCE_LEGACY),
+                    ("config.toml.bak", ACCEPTANCE_LEGACY),
+                    (config_commit::FAILURE_RECORD_NAME, &failure),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn acceptance_t_misnamed_protected_backup_is_not_restored() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (base, folder) = acceptance_t_fixture();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let name = acceptance_write_protected(&folder, 1, "config_version = \"2\"\n# name\n");
+        let path = folder.join(&name);
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+        let actual = "config_version = \"2\"\n# actual\n";
+        fs::write(&path, actual).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        for _ in 0..2 {
+            acceptance_assert_recovery(
+                bootstrap_at(&base, true),
+                &folder.join(settings::PRIMARY_NAME),
+            );
+            assert_acceptance_files(&folder, &[(&name, actual)]);
+        }
+    }
+
+    #[test]
+    fn acceptance_q_untrusted_rolling_backup_is_not_restored() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for source in [
+            "config_version = \"99\"\r\nindicator_style = \"ring\"\r\n",
+            "ui_density = \"minimal\"\r\nui_density = \"minimal\"\r\n",
+        ] {
+            let base = settings::tests::temp_base();
+            let folder = base.join("Islora");
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("config.toml.bak"), source).unwrap();
+            acceptance_assert_recovery(
+                bootstrap_at(&base, true),
+                &folder.join(settings::PRIMARY_NAME),
+            );
+            assert_acceptance_files(&folder, &[("config.toml.bak", source)]);
+        }
+    }
+
+    #[test]
+    fn acceptance_u_normal_reload_takes_no_lock() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let snapshot = bootstrap_at(&base, true);
+        let slot = Mutex::new(Some(Arc::new(snapshot)));
+        let _lock = WriterLock::acquire(&base.join("Islora")).unwrap();
+        let outcome = std::thread::scope(|s| s.spawn(|| reload_in(&slot, &base)).join().unwrap());
+        let ReloadOutcome::Refreshed(snapshot) = outcome else {
+            panic!("expected refresh")
+        };
+        assert_eq!(snapshot.mode(), &RuntimeMode::Normal);
+        assert!(snapshot.writes_allowed());
+    }
+
+    #[test]
+    fn acceptance_u_reload_restores_deleted_primary() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let slot = Mutex::new(Some(Arc::new(bootstrap_at(&base, true))));
+        let folder = base.join("Islora");
+        let primary = folder.join(settings::PRIMARY_NAME);
+        let current = acceptance_current();
+        fs::write(folder.join("config.toml.bak"), &current).unwrap();
+        fs::remove_file(&primary).unwrap();
+        assert_eq!(refresh_in(&slot, &base).mode(), &RuntimeMode::Recovery);
+        let ReloadOutcome::Repaired(snapshot) = reload_in(&slot, &base) else {
+            panic!("expected repair")
+        };
+        assert_eq!(fs::read(&primary).unwrap(), current.as_bytes());
+        assert_eq!(
+            fs::read(folder.join("config.toml.bak")).unwrap(),
+            current.as_bytes()
+        );
+        assert_eq!(snapshot.mode(), &RuntimeMode::Normal);
+        assert!(snapshot.writes_allowed());
+        assert_eq!(
+            snapshot.take_migration_report(),
+            Some(MigrationReport::NotNeeded)
+        );
+    }
+
+    #[test]
+    fn acceptance_u_reload_after_unprepared_start() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let current = acceptance_current();
+        fs::write(folder.join(settings::PRIMARY_NAME), &current).unwrap();
+        let lock = WriterLock::acquire(&folder).unwrap();
+        let initial = std::thread::scope(|s| s.spawn(|| bootstrap_at(&base, true)).join().unwrap());
+        assert!(!initial.storage_ready);
+        assert!(!initial.writes_allowed());
+        drop(lock);
+        let slot = Mutex::new(Some(Arc::new(initial)));
+        let ReloadOutcome::Repaired(snapshot) = reload_in(&slot, &base) else {
+            panic!("expected repair")
+        };
+        assert!(snapshot.storage_ready && snapshot.writes_allowed());
+        assert_eq!(
+            fs::read(folder.join(settings::PRIMARY_NAME)).unwrap(),
+            current.as_bytes()
+        );
+    }
+
+    #[test]
+    fn acceptance_u_busy_reload_stays_refused() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        let slot = Mutex::new(Some(Arc::new(bootstrap_at(&base, true))));
+        let current = acceptance_current();
+        fs::write(folder.join("config.toml.bak"), &current).unwrap();
+        fs::remove_file(folder.join(settings::PRIMARY_NAME)).unwrap();
+        let lock = WriterLock::acquire(&folder).unwrap();
+        let outcome = std::thread::scope(|s| s.spawn(|| reload_in(&slot, &base)).join().unwrap());
+        let ReloadOutcome::StillRefused(snapshot, FallbackReason::Busy) = outcome else {
+            panic!("expected busy")
+        };
+        assert_eq!(snapshot.mode(), &RuntimeMode::Recovery);
+        assert!(!snapshot.writes_allowed());
+        assert!(!folder.join(settings::PRIMARY_NAME).exists());
+        assert_eq!(
+            fs::read(folder.join("config.toml.bak")).unwrap(),
+            current.as_bytes()
+        );
+        drop(lock);
+    }
+
+    #[test]
+    fn acceptance_u_blocked_reload_stays_refused() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        let slot = Mutex::new(Some(Arc::new(bootstrap_at(&base, true))));
+        let current = acceptance_current();
+        fs::write(folder.join("config.toml.bak"), &current).unwrap();
+        fs::write(folder.join("config.toml.recover"), b"ambiguous").unwrap();
+        fs::remove_file(folder.join(settings::PRIMARY_NAME)).unwrap();
+        let ReloadOutcome::StillRefused(snapshot, FallbackReason::Unprepared) =
+            reload_in(&slot, &base)
+        else {
+            panic!("expected refusal")
+        };
+        assert_eq!(snapshot.mode(), &RuntimeMode::Recovery);
+        assert!(!snapshot.writes_allowed());
+        assert_acceptance_files(
+            &folder,
+            &[
+                ("config.toml.bak", &current),
+                ("config.toml.recover", "ambiguous"),
+            ],
+        );
+    }
+
+    #[test]
+    fn acceptance_u_legacy_restore_on_reload_is_not_migrated() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        let slot = Mutex::new(Some(Arc::new(bootstrap_at(&base, true))));
+        fs::write(folder.join("config.toml.bak"), ACCEPTANCE_LEGACY).unwrap();
+        fs::remove_file(folder.join(settings::PRIMARY_NAME)).unwrap();
+        let ReloadOutcome::Repaired(snapshot) = reload_in(&slot, &base) else {
+            panic!("expected repair")
+        };
+        assert_eq!(snapshot.mode(), &RuntimeMode::LegacyCompatible);
+        assert!(snapshot.writes_allowed());
+        assert_eq!(
+            snapshot.take_migration_report(),
+            Some(MigrationReport::NotNeeded)
+        );
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, ACCEPTANCE_LEGACY),
+                ("config.toml.bak", ACCEPTANCE_LEGACY),
+            ],
+        );
+    }
+
+    #[test]
+    fn acceptance_u_reload_never_creates_folder_or_template() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        let slot = Mutex::new(Some(Arc::new(observe_folder(Ok(folder.clone()), false))));
+        let ReloadOutcome::StillRefused(snapshot, FallbackReason::Unprepared) =
+            reload_in(&slot, &base)
+        else {
+            panic!("expected refusal")
+        };
+        assert!(!snapshot.writes_allowed());
+        assert!(!folder.exists());
+        fs::create_dir(&folder).unwrap();
+        let ReloadOutcome::StillRefused(snapshot, FallbackReason::Unprepared) =
+            reload_in(&slot, &base)
+        else {
+            panic!("expected refusal")
+        };
+        assert_eq!(snapshot.mode(), &RuntimeMode::Recovery);
+        assert!(!snapshot.writes_allowed());
+        assert!(!folder.join(settings::PRIMARY_NAME).exists());
+        assert_acceptance_files(&folder, &[]);
+    }
+
+    #[test]
+    fn missing_reload_retains_last_known_text() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let initial = Arc::new(bootstrap_at(&base, true));
+        let old_text = initial.text().unwrap().to_owned();
+        let slot = Mutex::new(Some(initial));
+        fs::remove_file(base.join("Islora").join(settings::PRIMARY_NAME)).unwrap();
+        let ReloadOutcome::StillRefused(snapshot, FallbackReason::Unprepared) =
+            reload_in(&slot, &base)
+        else {
+            panic!("expected refusal");
+        };
+        assert_eq!(snapshot.text(), Some(old_text.as_str()));
+        assert_eq!(snapshot.mode(), &RuntimeMode::Recovery);
+        assert!(!snapshot.writes_allowed());
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            slot.lock().unwrap().as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn reload_updates_production_storage_gate_only_after_repair() {
+        const CHILD: &str = "ISLORA_TEST_RELOAD_STORAGE_GATE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let _serial = TEST_WRITER_SERIAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let base = settings::tests::temp_base();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("platform::config_store::tests::reload_updates_production_storage_gate_only_after_repair")
+                .env(CHILD, "1")
+                .env("APPDATA", &*base)
+                .env("LOCALAPPDATA", &*base)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = PathBuf::from(std::env::var_os("APPDATA").unwrap());
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let current = acceptance_current();
+        fs::write(folder.join("config.toml.bak"), &current).unwrap();
+        let ambiguous = folder.join("config.toml.recover");
+        fs::write(&ambiguous, b"ambiguous").unwrap();
+        let snapshot = bootstrap_prepared(
+            &base,
+            settings::prepare_storage_locked_recorded(&base),
+            true,
+            || {},
+        );
+        assert!(!settings::storage_writable());
+        let slot = Mutex::new(Some(Arc::new(snapshot)));
+        assert!(matches!(
+            reload_folder(&slot, Ok(folder.clone())),
+            ReloadOutcome::StillRefused(_, FallbackReason::Unprepared)
+        ));
+        assert!(!settings::storage_writable());
+        fs::remove_file(ambiguous).unwrap();
+        assert!(matches!(
+            reload_folder(&slot, Ok(folder.clone())),
+            ReloadOutcome::Repaired(_)
+        ));
+        assert!(settings::storage_writable());
+        assert_eq!(
+            fs::read(folder.join(settings::PRIMARY_NAME)).unwrap(),
+            current.as_bytes()
+        );
+    }
+
+    #[test]
+    fn acceptance_u_stale_report_is_replaced() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(settings::PRIMARY_NAME), acceptance_current()).unwrap();
+        let lock = WriterLock::acquire(&folder).unwrap();
+        let initial = std::thread::scope(|s| s.spawn(|| bootstrap_at(&base, true)).join().unwrap());
+        assert_eq!(
+            *initial.migration_report.lock().unwrap(),
+            Some(MigrationReport::Fallback(FallbackReason::Busy))
+        );
+        drop(lock);
+        let old = Arc::new(initial);
+        let slot = Mutex::new(Some(Arc::clone(&old)));
+        let ReloadOutcome::Repaired(snapshot) = reload_in(&slot, &base) else {
+            panic!("expected repair")
+        };
+        assert!(!Arc::ptr_eq(
+            &old.migration_report,
+            &snapshot.migration_report
+        ));
+        assert_eq!(
+            snapshot.take_migration_report(),
+            Some(MigrationReport::NotNeeded)
+        );
+        assert_eq!(
+            old.take_migration_report(),
+            Some(MigrationReport::Fallback(FallbackReason::Busy))
+        );
+    }
+
+    #[test]
+    fn acceptance_r_live_repair_by_reload() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let protected = acceptance_write_protected(&folder, 1, ACCEPTANCE_LEGACY);
+        let failure = acceptance_failure(FailureStage::Commit, ACCEPTANCE_LEGACY, 1);
+        fs::write(folder.join(config_commit::FAILURE_RECORD_NAME), &failure).unwrap();
+        let path = folder.join(settings::PRIMARY_NAME);
+        let ambiguous = folder.join("config.toml.recover");
+        fs::write(&ambiguous, b"ambiguous").unwrap();
+        let initial = bootstrap_at(&base, true);
+        fs::remove_file(&ambiguous).unwrap();
+        assert_eq!(initial.mode(), &RuntimeMode::Recovery);
+        assert_eq!(initial.text(), None);
+        assert!(!initial.writes_allowed());
+        assert_eq!(
+            initial.take_migration_report(),
+            Some(MigrationReport::Fallback(FallbackReason::Unprepared))
+        );
+        let slot = Mutex::new(Some(Arc::new(initial)));
+        assert_acceptance_files(
+            &folder,
+            &[
+                (&protected, ACCEPTANCE_LEGACY),
+                (config_commit::FAILURE_RECORD_NAME, &failure),
+            ],
+        );
+
+        let current = acceptance_current();
+        fs::write(&path, &current).unwrap();
+        let expected = [
+            (settings::PRIMARY_NAME, current.as_str()),
+            (&protected, ACCEPTANCE_LEGACY),
+            (config_commit::FAILURE_RECORD_NAME, failure.as_str()),
+        ];
+        assert_acceptance_files(&folder, &expected);
+        let refreshed = refresh_in(&slot, &base);
+        assert_eq!(refreshed.mode(), &RuntimeMode::Normal);
+        assert_eq!(refreshed.text(), Some(current.as_str()));
+        assert!(!refreshed.writes_allowed());
+        assert!(
+            refused_mode(&update_in(&slot, &path, "indicator_style", "edge").unwrap_err())
+                .is_some()
+        );
+        assert_acceptance_files(&folder, &expected);
+
+        let ReloadOutcome::Repaired(restarted) = reload_in(&slot, &base) else {
+            panic!("expected repair")
+        };
+        assert_acceptance_snapshot(
+            &restarted,
+            RuntimeMode::Normal,
+            &current,
+            MigrationReport::NotNeeded,
+            true,
+        );
+        assert_acceptance_files(&folder, &expected);
+        let restarted_slot = Mutex::new(Some(restarted));
+        update_in(&restarted_slot, &path, "indicator_style", "edge").unwrap();
+        let updated = text_in(&restarted_slot).unwrap();
+        assert_eq!(
+            read_value(&updated, "indicator_style").as_deref(),
+            Some("edge")
+        );
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, &updated),
+                ("config.toml.bak", &current),
+                (&protected, ACCEPTANCE_LEGACY),
+                (config_commit::FAILURE_RECORD_NAME, &failure),
+            ],
+        );
+    }
+
+    #[test]
+    fn acceptance_r_refresh_never_migrates_a_repaired_legacy_primary() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let _cleanup = RemoveProtectedReadOnly(folder.clone());
+        let protected = acceptance_write_protected(&folder, 1, ACCEPTANCE_LEGACY);
+        let failure = acceptance_failure(FailureStage::Commit, ACCEPTANCE_LEGACY, 1);
+        fs::write(folder.join(config_commit::FAILURE_RECORD_NAME), &failure).unwrap();
+        let path = folder.join(settings::PRIMARY_NAME);
+        let ambiguous = folder.join("config.toml.recover");
+        fs::write(&ambiguous, b"ambiguous").unwrap();
+        let initial = bootstrap_at(&base, true);
+        fs::remove_file(&ambiguous).unwrap();
+        assert_eq!(initial.mode(), &RuntimeMode::Recovery);
+        assert_eq!(initial.text(), None);
+        assert!(!initial.writes_allowed());
+        assert_eq!(
+            initial.take_migration_report(),
+            Some(MigrationReport::Fallback(FallbackReason::Unprepared))
+        );
+        let slot = Mutex::new(Some(Arc::new(initial)));
+        assert_acceptance_files(
+            &folder,
+            &[
+                (&protected, ACCEPTANCE_LEGACY),
+                (config_commit::FAILURE_RECORD_NAME, &failure),
+            ],
+        );
+        fs::write(&path, ACCEPTANCE_LEGACY).unwrap();
+        let expected = [
+            (settings::PRIMARY_NAME, ACCEPTANCE_LEGACY),
+            (&protected, ACCEPTANCE_LEGACY),
+            (config_commit::FAILURE_RECORD_NAME, failure.as_str()),
+        ];
+        assert_acceptance_files(&folder, &expected);
+        let refreshed = refresh_in(&slot, &base);
+        assert_eq!(refreshed.mode(), &RuntimeMode::LegacyCompatible);
+        assert_eq!(refreshed.text(), Some(ACCEPTANCE_LEGACY));
+        assert!(!refreshed.writes_allowed());
+        assert!(
+            refused_mode(&update_in(&slot, &path, "indicator_style", "edge").unwrap_err())
+                .is_some()
+        );
+        assert_acceptance_files(&folder, &expected);
+        let restarted = bootstrap_at(&base, true);
+        assert_acceptance_snapshot(
+            &restarted,
+            RuntimeMode::LegacyCompatible,
+            ACCEPTANCE_LEGACY,
+            MigrationReport::Fallback(FallbackReason::Suppressed),
+            true,
+        );
+        let _restarted_slot = Mutex::new(Some(Arc::new(restarted)));
+        assert_acceptance_files(&folder, &expected);
+    }
+
+    #[test]
+    fn acceptance_s_future_edit_after_start_is_refused_without_changes() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let base = settings::tests::temp_base();
+        let folder = base.join("Islora");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join(settings::PRIMARY_NAME);
+        let current = acceptance_current();
+        fs::write(&path, &current).unwrap();
+        fs::write(folder.join("config.toml.bak"), ACCEPTANCE_ROLLING).unwrap();
+        let initial = bootstrap_at(&base, true);
+        assert_acceptance_snapshot(
+            &initial,
+            RuntimeMode::Normal,
+            &current,
+            MigrationReport::NotNeeded,
+            true,
+        );
+        let slot = Mutex::new(Some(Arc::new(initial)));
+        assert_acceptance_files(
+            &folder,
+            &[
+                (settings::PRIMARY_NAME, &current),
+                ("config.toml.bak", ACCEPTANCE_ROLLING),
+            ],
+        );
+        let future = "config_version = \"99\"\r\nindicator_style = \"ring\"\r\n";
+        fs::write(&path, future).unwrap();
+        let expected = [
+            (settings::PRIMARY_NAME, future),
+            ("config.toml.bak", ACCEPTANCE_ROLLING),
+        ];
+        assert_acceptance_files(&folder, &expected);
+        let error = update_in(&slot, &path, "indicator_style", "edge").unwrap_err();
+        assert!(config_commit::is_primary_changed(&error));
+        assert_acceptance_files(&folder, &expected);
+        let mut conflict_calls = 0;
+        let error = update_with_in(&slot, &path, |_, _| {
+            conflict_calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(config_commit::is_primary_changed(&error));
+        assert_eq!(conflict_calls, 0);
+        assert_acceptance_files(&folder, &expected);
+        let refreshed = refresh_in(&slot, &base);
+        assert_eq!(refreshed.mode(), &RuntimeMode::ReadOnly);
+        assert_eq!(refreshed.text(), Some(future));
+        assert!(!refreshed.writes_allowed());
+        assert!(
+            refused_mode(&update_in(&slot, &path, "indicator_style", "edge").unwrap_err())
+                .is_some()
+        );
+        let mut calls = 0;
+        let error = update_with_in(&slot, &path, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(refused_mode(&error).is_some());
+        assert_eq!(calls, 0);
+        assert_acceptance_files(&folder, &expected);
+        let restarted = bootstrap_at(&base, true);
+        assert_acceptance_snapshot(
+            &restarted,
+            RuntimeMode::ReadOnly,
+            future,
+            MigrationReport::NotNeeded,
+            false,
+        );
+        let _restarted_slot = Mutex::new(Some(Arc::new(restarted)));
+        assert_acceptance_files(&folder, &expected);
     }
 
     #[derive(Clone, Copy)]
@@ -2028,9 +3342,7 @@ mod tests {
         );
         assert!(!snapshot.writes_allowed());
         let slot = Mutex::new(Some(Arc::new(snapshot)));
-        assert!(is_mode_refused(
-            &update_in(&slot, &path, "x", "y").unwrap_err()
-        ));
+        assert!(refused_mode(&update_in(&slot, &path, "x", "y").unwrap_err()).is_some());
         assert_eq!(std::fs::read(&path).unwrap(), replacement);
     }
 
@@ -2087,7 +3399,8 @@ mod tests {
         assert!(!snapshot.writes_allowed());
         assert!(!path.exists());
         assert_eq!(
-            inventory(&ConfigDir::open(&folder).unwrap())
+            config_recovery::inventory(&ConfigDir::open(&folder).unwrap())
+                .unwrap()
                 .protected_backups
                 .len(),
             1
@@ -2448,8 +3761,10 @@ mod tests {
             record.encode(),
         )
         .unwrap();
-        let found = inventory(&ConfigDir::open(&base).unwrap());
+        let found = config_recovery::inventory(&ConfigDir::open(&base).unwrap()).unwrap();
         assert_eq!(found.recorded_failure, Some(record.source));
+        assert!(found.failure_record_present);
+        assert_eq!(found.leftover_drafts, 0);
     }
 
     #[test]
@@ -2461,10 +3776,10 @@ mod tests {
         let folder = base.join("Islora");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join(config_commit::FAILURE_RECORD_NAME), b"corrupt").unwrap();
-        assert_eq!(
-            inventory(&ConfigDir::open(&folder).unwrap()).recorded_failure,
-            None
-        );
+        let found = config_recovery::inventory(&ConfigDir::open(&folder).unwrap()).unwrap();
+        assert_eq!(found.recorded_failure, None);
+        assert!(found.failure_record_present);
+        assert_eq!(found.leftover_drafts, 0);
         let snapshot = bootstrap_at(&base, false);
         assert_eq!(snapshot.mode(), &RuntimeMode::Recovery);
         assert!(!folder.join("config.toml").exists());
@@ -2476,14 +3791,16 @@ mod tests {
         let upper = settings::tests::temp_base();
         std::fs::write(lower.join("config.toml.bak"), b"backup").unwrap();
         std::fs::write(upper.join("CONFIG.TOML.BAK"), b"backup").unwrap();
-        let lower_inventory = inventory(&ConfigDir::open(&lower).unwrap());
-        let upper_inventory = inventory(&ConfigDir::open(&upper).unwrap());
+        let lower_inventory =
+            config_recovery::inventory(&ConfigDir::open(&lower).unwrap()).unwrap();
+        let upper_inventory =
+            config_recovery::inventory(&ConfigDir::open(&upper).unwrap()).unwrap();
         assert!(lower_inventory.rolling_backup);
         assert_eq!(upper_inventory, lower_inventory);
     }
 
     #[test]
-    fn bootstrap_v1_is_legacy_fallback_bytes_unchanged() {
+    fn disabled_bootstrap_v1_is_legacy_fallback_bytes_unchanged() {
         let _serial = super::super::config_fs::TEST_WRITER_SERIAL
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -2577,6 +3894,26 @@ mod tests {
         assert!(!folder.join("config.toml").exists());
         assert!(snap.text().is_none());
         assert_eq!(std::fs::read(path).unwrap(), b"backup");
+    }
+
+    #[test]
+    fn missing_primary_with_failure_record_refuses_template() {
+        let _serial = TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for name in ["config.toml.failure", "CONFIG.TOML.FAILURE"] {
+            let base = settings::tests::temp_base();
+            let folder = base.join("Islora");
+            fs::create_dir(&folder).unwrap();
+            let failure = folder.join(name);
+            fs::write(&failure, b"failure").unwrap();
+            let snap = bootstrap_at(&base, false);
+            assert!(!snap.storage_ready && !snap.writes_allowed());
+            assert_eq!(snap.mode(), &RuntimeMode::Recovery);
+            assert!(snap.text().is_none());
+            assert!(!folder.join(settings::PRIMARY_NAME).exists());
+            assert_eq!(fs::read(failure).unwrap(), b"failure");
+        }
     }
 
     #[test]
@@ -2816,15 +4153,22 @@ mod tests {
 
     #[test]
     fn mode_refused_round_trip() {
-        let error = mode_refused();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(is_mode_refused(&error));
-        assert!(!is_mode_refused(&io::Error::from(
-            io::ErrorKind::PermissionDenied
-        )));
+        for mode in [
+            RefusedMode::ReadOnly,
+            RefusedMode::Recovery,
+            RefusedMode::NotReady,
+        ] {
+            let error = mode_refused(mode);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(refused_mode(&error), Some(mode));
+            assert!(!super::super::config_commit::is_primary_changed(&error));
+            assert!(!error.to_string().contains(['/', '\\']));
+        }
+        assert_eq!(
+            refused_mode(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            None
+        );
         let changed = io::Error::other(super::super::config_fs::PrimaryChanged);
-        assert!(!is_mode_refused(&changed));
-        assert!(!super::super::config_commit::is_primary_changed(&error));
-        assert!(!error.to_string().contains(['/', '\\']));
+        assert_eq!(refused_mode(&changed), None);
     }
 }
