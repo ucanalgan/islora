@@ -64,6 +64,7 @@ use crate::platform::settings_window::{
     self, MSG_OPEN_SETTINGS, MSG_SETTINGS_CLOSED, SettingsWindow,
 };
 use crate::platform::tray::{self, Command, MSG_TRAY, Tray};
+use crate::platform::uia::{self, A11yNode, A11yRole, MSG_UIA_INVOKE, UiaHost};
 use crate::platform::window::{self, Placement};
 use crate::platform::{accessibility, autostart, drop_target, hotkey, native_osd, settings, shell};
 use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveConfig, WaveMotion};
@@ -280,6 +281,7 @@ struct App {
     /// The startup migration report, taken once; the settings status (2C-4 S3) reads it.
     migration_report: Option<MigrationReport>,
     island_window: HWND,
+    island_uia: UiaHost,
     edge_window: HWND,
     placement: Placement,
     selected_monitor: Option<String>,
@@ -529,6 +531,7 @@ pub fn run() -> Result<()> {
     let mut app = App {
         migration_report,
         island_window,
+        island_uia: UiaHost::new(island_window, "Islora", "IsloraIslandRoot"),
         edge_window,
         placement,
         selected_monitor,
@@ -831,10 +834,17 @@ impl App {
         if let Err(error) = self.present(&frame, now) {
             eprintln!("present failed: {error}");
         }
+        self.sync_island_uia(&frame, now);
         self.arm_wake(frame.wake_at, now);
         self.arm_media_tick(&frame);
         self.arm_clock_tick(&frame);
         if frame.chime {
+            if let Some(activity) = frame.activity.as_ref()
+                && !activity.title.is_empty()
+            {
+                self.island_uia
+                    .announce("islora.completion", &activity.title, true);
+            }
             unsafe {
                 let _ = MessageBeep(MB_ICONASTERISK);
             }
@@ -1459,6 +1469,7 @@ impl App {
                 controls.move_focus_in(&targets, forward, now);
             }
             self.refresh();
+            self.island_uia.notify_focus_changed();
             return;
         }
         if !matches!(key, VK_RETURN | VK_SPACE) {
@@ -3674,7 +3685,238 @@ impl App {
             },
             now,
         );
+        let announcement = if detail.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}. {detail}")
+        };
+        let assertive = matches!(icon, Icon::Warning | Icon::BatteryLow);
+        self.island_uia
+            .announce("islora.notice", &announcement, assertive);
+        if let Some(window) = &self.settings {
+            window.announce("islora.settings.notice", &announcement, assertive);
+        }
         self.refresh();
+    }
+
+    fn quick_controls_targets(&self, page: QuickPage, modes_offered: bool) -> Vec<QuickTarget> {
+        match page {
+            QuickPage::Main => QuickTarget::ALL.to_vec(),
+            QuickPage::Timer => {
+                let mut targets = vec![QuickTarget::Back];
+                if modes_offered {
+                    targets.extend(StartMode::ALL.into_iter().map(QuickTarget::TimerMode));
+                }
+                targets.extend((0..4).map(QuickTarget::TimerPreset));
+                targets.push(QuickTarget::Privacy);
+                targets.push(QuickTarget::Settings);
+                targets
+            }
+            QuickPage::Calendar => {
+                let mut targets = vec![QuickTarget::Back];
+                if self.island.quick_calendar().state == CalendarState::NotSet {
+                    targets.push(QuickTarget::CalendarSetup);
+                }
+                targets.push(QuickTarget::Privacy);
+                targets.push(QuickTarget::Settings);
+                targets
+            }
+            QuickPage::Volume => {
+                let mut targets = vec![QuickTarget::Back, QuickTarget::Slider];
+                if self.island.quick_volume().is_some() {
+                    targets.push(QuickTarget::Mute);
+                }
+                targets.push(QuickTarget::Privacy);
+                targets.push(QuickTarget::Settings);
+                targets
+            }
+            QuickPage::Brightness => vec![
+                QuickTarget::Back,
+                QuickTarget::Slider,
+                QuickTarget::Privacy,
+                QuickTarget::Settings,
+            ],
+        }
+    }
+
+    fn quick_target_bounds(target: QuickTarget) -> Option<island_core::geometry::Rect> {
+        match target {
+            QuickTarget::Control(control) => Some(control.bounds()),
+            QuickTarget::Privacy => Some(quick_controls::PRIVACY_BOUNDS),
+            QuickTarget::Settings => Some(quick_controls::SETTINGS_BOUNDS),
+            QuickTarget::Back => Some(quick_controls::BACK_BOUNDS),
+            QuickTarget::Slider => Some(quick_controls::SLIDER_BOUNDS),
+            QuickTarget::Mute => Some(quick_controls::MUTE_BOUNDS),
+            QuickTarget::CalendarSetup => Some(quick_controls::CALENDAR_SETUP_BOUNDS),
+            QuickTarget::TimerMode(mode) => Some(quick_controls::timer_mode_bounds(mode)),
+            QuickTarget::TimerPreset(index) => quick_controls::timer_preset_bounds(index as usize),
+        }
+    }
+
+    fn sync_island_uia(&self, frame: &Frame, _now: Millis) {
+        if let Some(PanelView::QuickControls(view)) = &frame.panel {
+            let targets = self.quick_controls_targets(view.page, view.modes_offered);
+            let focused = self.island.quick_controls().and_then(|c| c.focused);
+            let scale = self.placement.scale;
+            let mut nodes = Vec::with_capacity(targets.len());
+            for (idx, target) in targets.into_iter().enumerate() {
+                let Some(rect) = Self::quick_target_bounds(target) else {
+                    continue;
+                };
+                let (left, top, width, height) = uia::dip_rect_to_screen(
+                    self.island_window,
+                    scale,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                );
+                let (name, role, toggled, value_text) = match target {
+                    QuickTarget::Control(QuickControl::Wifi) => (
+                        "Wi-Fi".to_owned(),
+                        A11yRole::Switch,
+                        Some(view.wifi == quick_controls::RadioState::On),
+                        None,
+                    ),
+                    QuickTarget::Control(QuickControl::Bluetooth) => (
+                        "Bluetooth".to_owned(),
+                        A11yRole::Switch,
+                        Some(view.bluetooth == quick_controls::RadioState::On),
+                        None,
+                    ),
+                    QuickTarget::Control(QuickControl::Volume) => (
+                        "Ses düzeyi".to_owned(),
+                        A11yRole::Button,
+                        None,
+                        view.volume.map(|(pct, _)| format!("%{pct}")),
+                    ),
+                    QuickTarget::Control(QuickControl::Brightness) => (
+                        "Parlaklık".to_owned(),
+                        A11yRole::Button,
+                        None,
+                        view.brightness.map(|pct| format!("%{pct}")),
+                    ),
+                    QuickTarget::Control(QuickControl::Timer) => {
+                        ("Zamanlayıcı".to_owned(), A11yRole::Button, None, None)
+                    }
+                    QuickTarget::Control(QuickControl::Calendar) => {
+                        ("Takvim".to_owned(), A11yRole::Button, None, None)
+                    }
+                    QuickTarget::Privacy => (
+                        "Gizlilik modu".to_owned(),
+                        A11yRole::Switch,
+                        Some(view.privacy),
+                        None,
+                    ),
+                    QuickTarget::Settings => ("Ayarlar".to_owned(), A11yRole::Button, None, None),
+                    QuickTarget::Back => ("Geri".to_owned(), A11yRole::Button, None, None),
+                    QuickTarget::Slider => {
+                        let (label, value) = match view.page {
+                            QuickPage::Volume => (
+                                "Ses kaydırıcısı",
+                                view.volume.map(|(pct, _)| format!("%{pct}")),
+                            ),
+                            QuickPage::Brightness => (
+                                "Parlaklık kaydırıcısı",
+                                view.brightness.map(|pct| format!("%{pct}")),
+                            ),
+                            _ => ("Kaydırıcı", None),
+                        };
+                        (label.to_owned(), A11yRole::Slider, None, value)
+                    }
+                    QuickTarget::Mute => (
+                        "Sessize al".to_owned(),
+                        A11yRole::Switch,
+                        view.volume.map(|(_, muted)| muted),
+                        None,
+                    ),
+                    QuickTarget::CalendarSetup => {
+                        ("Takvim ayarla".to_owned(), A11yRole::Button, None, None)
+                    }
+                    QuickTarget::TimerMode(mode) => (
+                        match mode {
+                            StartMode::Timer => "Sayaç".to_owned(),
+                            StartMode::Focus => "Odak".to_owned(),
+                        },
+                        A11yRole::TabItem,
+                        Some(view.mode == mode),
+                        None,
+                    ),
+                    QuickTarget::TimerPreset(index) => {
+                        let mins = view.presets.get(index as usize).copied().unwrap_or(0);
+                        (format!("{mins} dakika"), A11yRole::Button, None, None)
+                    }
+                };
+                nodes.push(A11yNode {
+                    runtime_id: idx as i32 + 1,
+                    automation_id: format!("qc_{}", idx + 1),
+                    name,
+                    role,
+                    left,
+                    top,
+                    width,
+                    height,
+                    enabled: true,
+                    focused: focused == Some(target),
+                    toggled,
+                    value_text,
+                });
+            }
+            self.island_uia.update_nodes(nodes);
+        } else if uia::clients_listening() {
+            let mut nodes = Vec::new();
+            if let Some(activity) = frame.activity.as_ref().filter(|a| !a.title.is_empty()) {
+                let (left, top, width, height) = uia::dip_rect_to_screen(
+                    self.island_window,
+                    self.placement.scale,
+                    0.0,
+                    0.0,
+                    quick_controls::PANEL_WIDTH,
+                    48.0,
+                );
+                nodes.push(A11yNode {
+                    runtime_id: 1,
+                    automation_id: "island_status".into(),
+                    name: activity.title.clone(),
+                    role: A11yRole::Text,
+                    left,
+                    top,
+                    width,
+                    height,
+                    enabled: true,
+                    focused: false,
+                    toggled: None,
+                    value_text: (!activity.detail.is_empty()).then(|| activity.detail.clone()),
+                });
+            }
+            self.island_uia.update_nodes(nodes);
+        } else {
+            self.island_uia.update_nodes(Vec::new());
+        }
+    }
+
+    fn on_island_uia_invoke(&mut self, runtime_id: i32) {
+        let now = self.now();
+        let Some(PanelView::QuickControls(view)) = self.island.frame(now).panel else {
+            return;
+        };
+        let targets = self.quick_controls_targets(view.page, view.modes_offered);
+        let Some(index) = runtime_id
+            .checked_sub(1)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return;
+        };
+        let Some(&target) = targets.get(index) else {
+            return;
+        };
+        if let Some(rect) = Self::quick_target_bounds(target) {
+            self.on_quick_controls_click(
+                rect.x + rect.width / 2.0,
+                rect.y + rect.height / 2.0,
+                now,
+            );
+        }
     }
 
     fn track_pointer(&mut self) {
@@ -5182,6 +5424,16 @@ unsafe extern "system" fn island_proc(
                 }
             });
         }
+        WM_GETOBJECT => {
+            if let Some(Some(result)) = with_app(|app| app.island_uia.on_get_object(wparam, lparam))
+            {
+                return result;
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        MSG_UIA_INVOKE => {
+            with_app(|app| app.on_island_uia_invoke(wparam.0 as i32));
+        }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
         }
@@ -5336,6 +5588,27 @@ unsafe extern "system" fn settings_proc(
         WM_TIMER => {
             with_app(|app| app.settings.as_mut().map(SettingsWindow::on_timer));
             return LRESULT(0);
+        }
+        WM_GETOBJECT => {
+            if let Some(Some(result)) = with_app(|app| {
+                app.settings
+                    .as_ref()
+                    .and_then(|window| window.on_get_object(wparam, lparam))
+            }) {
+                return result;
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        MSG_UIA_INVOKE => {
+            let action = with_app(|app| {
+                app.settings
+                    .as_ref()
+                    .and_then(|window| window.action_for_uia_id(wparam.0 as i32))
+            })
+            .flatten();
+            if let Some(action) = action {
+                with_app(|app| app.on_settings_action(action));
+            }
         }
         WM_DESTROY => {
             with_app(|app| {

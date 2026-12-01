@@ -1899,4 +1899,39 @@ mod tests {
             .unwrap();
         assert_eq!(reset_all.label, "Tümünü sıfırla (onayla)");
     }
+
+    #[test]
+    fn keyboard_only_reaches_every_control_across_all_seven_pages_and_compact_width() {
+        for (width, height) in [
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        ] {
+            for page in Page::ALL {
+                let s = state(page);
+                let v = view_in(&s, width, height);
+                let order = v.focus_order(page);
+                assert!(
+                    !order.is_empty(),
+                    "focus order must not be empty on {page:?} at {width}x{height}"
+                );
+                for control in &v.controls {
+                    assert!(
+                        !control.label.trim().is_empty(),
+                        "every control must expose a non-empty accessible label on {page:?}"
+                    );
+                    assert!(
+                        order.contains(&Focus::Control(control.action)),
+                        "control {:?} on {page:?} ({width}x{height}) must be keyboard reachable",
+                        control.action
+                    );
+                }
+                if v.search_field.is_some() {
+                    assert!(order.contains(&Focus::Search));
+                }
+                if v.address_field.is_some() {
+                    assert!(order.contains(&Focus::Address));
+                }
+            }
+        }
+    }
 }

@@ -43,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
 use crate::platform::accessibility::{self, HighContrastColors};
+use crate::platform::uia::{self, A11yNode, A11yRole, UiaHost};
 use crate::render::{
     Align, BarRun, Bounds, Font, OutlineRun, Painter, Painting, RingRun, ShapeRun, TextRun,
 };
@@ -224,6 +225,7 @@ pub struct SettingsWindow {
     shapes: Vec<Shape>,
     /// The shapes it is moving from, and since when, after a change.
     transition: Option<(Vec<Shape>, Instant)>,
+    uia: UiaHost,
 }
 
 impl SettingsWindow {
@@ -347,10 +349,12 @@ impl SettingsWindow {
                 focus: None,
                 ring: false,
                 transition: None,
+                uia: UiaHost::new(hwnd, "Islora Ayarları", "IsloraSettingsRoot"),
             };
             window.fit_address_field();
             window.show_address_on_its_page();
             window.show_search_field();
+            window.sync_uia();
             let show = if hidden_away {
                 SW_SHOWNOACTIVATE
             } else {
@@ -456,6 +460,7 @@ impl SettingsWindow {
         self.fit_address_field();
         self.show_address_on_its_page();
         self.show_search_field();
+        self.sync_uia();
         self.repaint();
     }
 
@@ -584,6 +589,8 @@ impl SettingsWindow {
         unsafe {
             let _ = SetFocus(Some(target));
         }
+        self.sync_uia();
+        self.uia.notify_focus_changed();
         self.repaint();
     }
 
@@ -591,6 +598,56 @@ impl SettingsWindow {
     pub fn focus_on(&mut self, action: Action) {
         self.focus = Some(Focus::Control(action));
         self.ring = false;
+        self.sync_uia();
+        self.uia.notify_focus_changed();
+    }
+
+    pub fn on_get_object(&self, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        self.uia.on_get_object(wparam, lparam)
+    }
+
+    pub fn action_for_uia_id(&self, runtime_id: i32) -> Option<Action> {
+        let index = usize::try_from(runtime_id.checked_sub(1)?).ok()?;
+        self.view.controls.get(index).map(|control| control.action)
+    }
+
+    pub fn announce(&self, activity_id: &str, message: &str, assertive: bool) {
+        self.uia.announce(activity_id, message, assertive);
+    }
+
+    fn sync_uia(&self) {
+        let mut nodes = Vec::with_capacity(self.view.controls.len());
+        for (index, control) in self.view.controls.iter().enumerate() {
+            let (role, toggled) = match control.look {
+                Look::Tab { selected, .. } => (A11yRole::TabItem, Some(selected)),
+                Look::Switch { on } => (A11yRole::Switch, Some(on)),
+                Look::Choice { selected } => (A11yRole::Button, Some(selected)),
+                Look::Button | Look::Step => (A11yRole::Button, None),
+            };
+            let (left, top, width, height) = uia::dip_rect_to_screen(
+                self.hwnd,
+                self.scale,
+                control.bounds.x,
+                control.bounds.y,
+                control.bounds.width,
+                control.bounds.height,
+            );
+            nodes.push(A11yNode {
+                runtime_id: index as i32 + 1,
+                automation_id: format!("settings_ctrl_{}", index + 1),
+                name: control.label.clone(),
+                role,
+                left,
+                top,
+                width,
+                height,
+                enabled: true,
+                focused: self.focus == Some(Focus::Control(control.action)),
+                toggled,
+                value_text: None,
+            });
+        }
+        self.uia.update_nodes(nodes);
     }
 
     pub fn pointer_on_control(&self) -> bool {

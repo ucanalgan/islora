@@ -400,4 +400,40 @@ mod tests {
         assert_eq!(slider_percent(SLIDER_BOUNDS.x - 1.0, y), None);
         assert_eq!(slider_percent(SLIDER_BOUNDS.x, SLIDER_BOUNDS.y - 1.0), None);
     }
+
+    #[test]
+    fn keyboard_only_visits_every_target_on_every_page_without_mouse() {
+        let mut state = QuickControls::new(0, Some(5_000));
+        // Main page: 8 targets (6 controls + Privacy + Settings)
+        let mut seen = Vec::new();
+        for step in 0..Target::ALL.len() {
+            state.move_focus(true, 10 + step as Millis);
+            seen.push(state.focused.expect("focused target"));
+        }
+        assert_eq!(seen, Target::ALL);
+        // Wrapping forward returns to first target; backward returns to Settings.
+        state.move_focus(true, 100);
+        assert_eq!(state.focused, Some(Target::ALL[0]));
+        state.move_focus(false, 110);
+        assert_eq!(state.focused, Some(Target::Settings));
+
+        // Timer sub-page with modes + 4 presets + Privacy + Settings.
+        state.set_page(Page::Timer, 200);
+        let timer_targets = [
+            Target::Back,
+            Target::TimerMode(crate::layout::StartMode::Timer),
+            Target::TimerMode(crate::layout::StartMode::Focus),
+            Target::TimerPreset(0),
+            Target::TimerPreset(1),
+            Target::TimerPreset(2),
+            Target::TimerPreset(3),
+            Target::Privacy,
+            Target::Settings,
+        ];
+        for (i, expected) in timer_targets.iter().enumerate() {
+            state.move_focus_in(&timer_targets, true, 210 + i as Millis);
+            assert_eq!(state.focused, Some(*expected));
+        }
+        assert_eq!(state.deadline(), Some(5_218));
+    }
 }

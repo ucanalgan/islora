@@ -15,4 +15,5 @@ pub mod settings;
 pub mod settings_window;
 pub mod shell;
 pub mod tray;
+pub mod uia;
 pub mod window;
