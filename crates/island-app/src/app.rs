@@ -5908,6 +5908,9 @@ unsafe extern "system" fn island_proc(
         }
         WM_SYSCOLORCHANGE => {
             with_app(|app| {
+                if let Some(tray) = &mut app.tray {
+                    tray.follow_theme();
+                }
                 app.renderer.invalidate_layout();
                 app.apply_material();
                 app.refresh();
@@ -5934,7 +5937,7 @@ unsafe extern "system" fn island_proc(
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             with_app(|app| {
-                if let Some(tray) = &app.tray {
+                if let Some(tray) = &mut app.tray {
                     tray.restore();
                 } else {
                     app.tray = optional("system tray", Tray::add(app.island_window));

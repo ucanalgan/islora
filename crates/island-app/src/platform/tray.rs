@@ -55,7 +55,7 @@ impl Tray {
         let tip: Vec<u16> = "Islora".encode_utf16().collect();
         data.szTip[..tip.len()].copy_from_slice(&tip);
 
-        let tray = Self { data, white, black };
+        let mut tray = Self { data, white, black };
         tray.restore();
         Ok(tray)
     }
@@ -72,8 +72,14 @@ impl Tray {
         }
     }
 
-    /// Adds the icon. Also needed after Explorer restarts, which forgets it.
-    pub fn restore(&self) {
+    /// Adds the icon with the current taskbar theme. Also needed after Explorer
+    /// restarts, which forgets it.
+    pub fn restore(&mut self) {
+        self.data.hIcon = if taskbar_is_light() {
+            self.black
+        } else {
+            self.white
+        };
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &self.data);
         }

@@ -269,6 +269,36 @@ impl SettingsWindow {
                 Some(instance.into()),
                 None,
             )?;
+            if let Ok(big) = LoadImageW(
+                Some(instance.into()),
+                PCWSTR(std::ptr::without_provenance(APP_ICON)),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big.0 as isize)),
+                );
+            }
+            if let Ok(small) = LoadImageW(
+                Some(instance.into()),
+                PCWSTR(std::ptr::without_provenance(APP_ICON)),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_SHARED,
+            ) {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small.0 as isize)),
+                );
+            }
             let palette = ThemePalette::resolve(state.settings_theme);
             let dark: i32 = i32::from(palette.dark);
             let _ = DwmSetWindowAttribute(
@@ -1946,7 +1976,7 @@ fn music_marks(state: &SettingsState, task_beside: bool) -> Vec<Mark> {
             15.0,
         ),
         Mark::text(
-            "Kısa Şarkı",
+            crate::i18n::tf(state.language, "Short Track", "Kısa Şarkı"),
             Rect {
                 x: 46.0,
                 y: middle - 12.0,
@@ -2233,7 +2263,7 @@ mod screenshot_tests {
             autostart: true,
             language: island_core::settings::Language::English,
             battery_saver: false,
-            monitor_label: "Birincil ekran".into(),
+            monitor_label: "Primary Display".into(),
             suppress_native_osd: false,
             native_osd_status: None,
             demo_running: false,
@@ -2303,7 +2333,7 @@ mod screenshot_tests {
             });
             painting.colored.push((
                 TextRun {
-                    text: "Ayar ara...",
+                    text: crate::i18n::tf(state.language, "Search settings...", "Ayar ara..."),
                     bounds: to_bounds(Rect {
                         x: search_rect.x + 12.0,
                         y: search_rect.y,
