@@ -1,3 +1,4 @@
+pub mod accessibility;
 pub mod autostart;
 pub mod browser;
 pub mod config_commit;

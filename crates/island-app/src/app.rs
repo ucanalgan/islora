@@ -65,7 +65,7 @@ use crate::platform::settings_window::{
 };
 use crate::platform::tray::{self, Command, MSG_TRAY, Tray};
 use crate::platform::window::{self, Placement};
-use crate::platform::{autostart, drop_target, hotkey, native_osd, settings, shell};
+use crate::platform::{accessibility, autostart, drop_target, hotkey, native_osd, settings, shell};
 use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveConfig, WaveMotion};
 use crate::sources::audio::{AudioWatch, DEVICE_MICROPHONE, MSG_AUDIO_DEVICE};
 use crate::sources::bluetooth::BluetoothWatch;
@@ -1983,9 +1983,8 @@ impl App {
 
     /// Puts the chosen material on, unless Windows has a reason against it now.
     fn apply_material(&mut self) {
-        let material = self
-            .material
-            .in_effect(tray::transparency_is_on(), self.battery_saver);
+        let transparency = tray::transparency_is_on() && !accessibility::is_high_contrast();
+        let material = self.material.in_effect(transparency, self.battery_saver);
         if let Err(error) = self.renderer.set_material(material) {
             eprintln!("material failed: {error}");
         }
@@ -5149,12 +5148,19 @@ unsafe extern "system" fn island_proc(
             open_tray_menu(hwnd);
         }
         WM_SETTINGCHANGE => {
-            if tray::is_theme_change(lparam) {
+            if tray::is_theme_change(lparam)
+                || accessibility::is_accessibility_change(wparam, lparam)
+            {
                 with_app(|app| {
                     if let Some(tray) = &mut app.tray {
                         tray.follow_theme();
                     }
+                    app.renderer.painter().set_text_scale(
+                        accessibility::text_scale_factor()
+                            .clamp(1.0, accessibility::ISLAND_MAX_TEXT_SCALE),
+                    );
                     app.apply_material();
+                    app.refresh();
                     if let Some(page) = app.settings.as_ref().map(|w| w.state().page) {
                         let state = app.settings_state(page);
                         if let Some(window) = &mut app.settings {
@@ -5163,6 +5169,18 @@ unsafe extern "system" fn island_proc(
                     }
                 });
             }
+        }
+        WM_SYSCOLORCHANGE => {
+            with_app(|app| {
+                app.apply_material();
+                app.refresh();
+                if let Some(page) = app.settings.as_ref().map(|w| w.state().page) {
+                    let state = app.settings_state(page);
+                    if let Some(window) = &mut app.settings {
+                        window.update(state);
+                    }
+                }
+            });
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };

@@ -42,6 +42,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
 
+use crate::platform::accessibility::{self, HighContrastColors};
 use crate::render::{
     Align, BarRun, Bounds, Font, OutlineRun, Painter, Painting, RingRun, ShapeRun, TextRun,
 };
@@ -123,7 +124,34 @@ impl ThemePalette {
         }
     }
 
+    fn high_contrast(hc: HighContrastColors) -> Self {
+        Self {
+            dark: hc.dark,
+            background: hc.background,
+            sidebar: hc.background,
+            surface: hc.surface,
+            surface_hover: hc.highlight,
+            hairline: hc.border,
+            accent: hc.highlight,
+            switch_off: [
+                hc.disabled_rgb[0],
+                hc.disabled_rgb[1],
+                hc.disabled_rgb[2],
+                1.0,
+            ],
+            knob: hc.highlight_text,
+            focus_ring: hc.border,
+            text_rgb: hc.text_rgb,
+            wash_rgb: [hc.border[0], hc.border[1], hc.border[2]],
+            field_bg: hc.field_bg,
+            field_text: hc.field_text,
+        }
+    }
+
     fn resolve(theme: SettingsTheme) -> Self {
+        if let Some(hc) = accessibility::high_contrast_colors() {
+            return Self::high_contrast(hc);
+        }
         match theme {
             SettingsTheme::Dark => Self::dark(),
             SettingsTheme::Light => Self::light(),
@@ -181,6 +209,7 @@ pub struct SettingsWindow {
     address_font_scale: f32,
     field_brush: HBRUSH,
     scale: f32,
+    text_scale: f32,
     client_width: f32,
     client_height: f32,
     palette: ThemePalette,
@@ -306,6 +335,7 @@ impl SettingsWindow {
                 address_font_scale: 0.0,
                 field_brush,
                 scale,
+                text_scale: accessibility::text_scale_factor(),
                 client_width,
                 client_height,
                 palette,
@@ -391,6 +421,7 @@ impl SettingsWindow {
     }
 
     pub fn update(&mut self, state: SettingsState) {
+        self.text_scale = accessibility::text_scale_factor();
         let palette = ThemePalette::resolve(state.settings_theme);
         if palette != self.palette {
             self.apply_palette(palette);
@@ -723,10 +754,18 @@ impl SettingsWindow {
     /// Sizes the address box to the window's scale, with a font to match.
     fn fit_address_field(&mut self) {
         let scale = self.scale;
+        let scaled_font = accessibility::scale_font_size(
+            FIELD_FONT_SIZE,
+            self.text_scale,
+            accessibility::SETTINGS_MAX_TEXT_SCALE,
+        ) * scale;
+        // SAFETY: `self.address` and `self.search` are valid child EDIT controls owned by `self.hwnd`.
         unsafe {
-            if (self.address_font_scale - scale).abs() > 0.001 || self.address_font.is_invalid() {
+            if (self.address_font_scale - scaled_font).abs() > 0.001
+                || self.address_font.is_invalid()
+            {
                 let font = CreateFontW(
-                    -((FIELD_FONT_SIZE * scale).round() as i32),
+                    -(scaled_font.round() as i32),
                     0,
                     0,
                     0,
@@ -757,7 +796,7 @@ impl SettingsWindow {
                     let _ = DeleteObject(self.address_font.into());
                 }
                 self.address_font = font;
-                self.address_font_scale = scale;
+                self.address_font_scale = scaled_font;
             }
             if let Some(field) = self.view.address_field {
                 let _ = SetWindowPos(
@@ -792,7 +831,13 @@ impl SettingsWindow {
     }
 
     pub fn paint(&mut self, painter: &Painter) {
+        let prev_text_scale = painter.text_scale();
+        painter.set_text_scale(
+            self.text_scale
+                .clamp(1.0, accessibility::SETTINGS_MAX_TEXT_SCALE),
+        );
         let mut paint = PAINTSTRUCT::default();
+        // SAFETY: `self.hwnd` and `self.target` are valid UI-thread handles owned by `SettingsWindow`.
         unsafe {
             BeginPaint(self.hwnd, &mut paint);
             let [r, g, b, a] = self.palette.background;
@@ -807,6 +852,7 @@ impl SettingsWindow {
                 self.recreate_target();
             }
         }
+        painter.set_text_scale(prev_text_scale);
     }
 
     fn recreate_target(&mut self) {
