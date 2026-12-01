@@ -431,6 +431,7 @@ struct App {
     offers_repeat: bool,
     /// Where the position bar is being dragged to, from 0 to 1.
     scrub: Option<f32>,
+    quick_scrub: Option<QuickPage>,
     demo_step: Option<u32>,
     indicator_demo_step: Option<usize>,
 }
@@ -686,6 +687,7 @@ pub fn run() -> Result<()> {
         offers_shuffle: false,
         offers_repeat: false,
         scrub: None,
+        quick_scrub: None,
         demo_step: None,
         indicator_demo_step: None,
     };
@@ -1252,6 +1254,19 @@ impl App {
                     }
                 }
                 OpenView::QuickControls => {
+                    let drag_page = self.island.quick_controls().and_then(|c| {
+                        let draggable = (c.page == QuickPage::Volume
+                            && self.island.quick_volume().is_some())
+                            || (c.page == QuickPage::Brightness
+                                && self.island.quick_brightness().is_some());
+                        (draggable && quick_controls::SLIDER_BOUNDS.contains(pill_x, pill_y))
+                            .then_some(c.page)
+                    });
+                    if let Some(page) = drag_page {
+                        self.quick_scrub = Some(page);
+                        // SAFETY: `self.island_window` is the active island HWND; capture ends on button-up or capture-lost.
+                        unsafe { SetCapture(self.island_window) };
+                    }
                     self.on_quick_controls_click(pill_x, pill_y, now);
                     return;
                 }
@@ -3373,6 +3388,12 @@ impl App {
             }
             return;
         }
+        if self.quick_scrub.take().is_some() {
+            // SAFETY: Balances the `SetCapture` taken when slider drag started.
+            let _ = unsafe { ReleaseCapture() };
+            self.settle_hover();
+            return;
+        }
         if self.scrub.take().is_none() {
             return;
         }
@@ -3409,6 +3430,10 @@ impl App {
 
     fn on_capture_lost(&mut self) {
         self.pressed_file = None;
+        if self.quick_scrub.take().is_some() {
+            self.settle_hover();
+            self.refresh();
+        }
         if self.scrub.take().is_some() {
             self.settle_hover();
             self.refresh();
@@ -3601,6 +3626,36 @@ impl App {
                 let path = self.island.shelf().items().get(index)?.path.clone();
                 self.dragging_out = true;
                 return Some(vec![path]);
+            }
+            return None;
+        }
+        if let Some(page) = self.quick_scrub {
+            let (pill_x, _) = self.to_expanded_pill(x, 0);
+            let bounds = quick_controls::SLIDER_BOUNDS;
+            let percent =
+                (((pill_x - bounds.x) / bounds.width).clamp(0.0, 1.0) * 100.0).round() as u8;
+            let now = self.now();
+            if let Some(controls) = self.island.quick_controls_mut() {
+                controls.touch(now);
+            }
+            match page {
+                QuickPage::Volume => {
+                    if self.island.quick_volume().map(|(v, _)| v) != Some(percent)
+                        && let Some(Ok(Some(level))) = self
+                            .audio
+                            .as_ref()
+                            .map(|audio| audio.set_output_level(percent))
+                    {
+                        self.island.set_quick_volume(Some(level));
+                        self.refresh();
+                    }
+                }
+                QuickPage::Brightness if self.island.quick_brightness() != Some(percent) => {
+                    self.island.set_quick_brightness(Some(percent));
+                    self.quick_brightness.set(percent);
+                    self.refresh();
+                }
+                _ => {}
             }
             return None;
         }
@@ -4341,7 +4396,7 @@ impl App {
             return;
         }
         self.pointer_inside = false;
-        if self.scrub.is_some() {
+        if self.scrub.is_some() || self.quick_scrub.is_some() {
             return;
         }
         self.island.set_hovered(false, self.now());
@@ -4354,17 +4409,23 @@ impl App {
             return;
         }
         let mut quick_updated = false;
+        let quick_open = self.island.quick_controls().is_some();
         while let Ok(indicator) = self.indicators.try_recv() {
             let shown = match indicator {
                 Indicator::Volume { percent, muted } => {
                     self.island.set_quick_volume(Some((percent, muted)));
                     quick_updated = true;
-                    self.tracker.volume_changed(percent, muted)
+                    let changed = self.tracker.volume_changed(percent, muted);
+                    if quick_open { None } else { changed }
                 }
                 Indicator::Brightness { percent } => {
                     self.island.set_quick_brightness(Some(percent.min(100)));
                     quick_updated = true;
-                    Some(Indicator::Brightness { percent })
+                    if quick_open {
+                        None
+                    } else {
+                        Some(Indicator::Brightness { percent })
+                    }
                 }
                 Indicator::Microphone { muted } => self.tracker.microphone_changed(muted),
                 other if other.is_about_network() && self.now() < self.network_quiet_until => None,
@@ -4374,7 +4435,7 @@ impl App {
                 self.show_indicator(indicator);
             }
         }
-        if quick_updated && self.island.quick_controls().is_some() {
+        if quick_updated && quick_open {
             self.refresh();
         }
     }
@@ -4390,10 +4451,12 @@ impl App {
             PowerEvent::Brightness(percent) => {
                 self.island.set_quick_brightness(Some(percent.min(100)));
                 let shown = self.tracker.brightness_changed(percent, now);
-                if shown.is_none() && self.island.quick_controls().is_some() {
+                if self.island.quick_controls().is_some() {
                     self.refresh();
+                    None
+                } else {
+                    shown
                 }
-                shown
             }
             PowerEvent::Saver { source, on } => {
                 let indicator = self.tracker.saver_changed(source, on, now);
