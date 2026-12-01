@@ -37,15 +37,15 @@ $fixture = New-MediaFixture $Shots
 $calendar = New-CalendarFixture $Shots
 $playerLog = Join-Path $Shots 'player.txt'
 
+$player = $null
 try {
-    Get-Process islora, test_player -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Milliseconds 800
+    # Never stop the user's running Islora; always run an isolated --second-copy.
     [void][Win]::SetCursorPos($centerX, 600)
 
     'Two activities'
     $player = Start-TestPlayer $fixture 120 $playerLog
     Start-Sleep -Milliseconds 1200
-    Start-Process -FilePath $Exe -ArgumentList '--only-session', $TestSession, '--capturable', '--calendar-file', "`"$calendar`"", '--local-timers'
+    [void](Start-IsolatedIsland $Exe @('--only-session', $TestSession, '--capturable', '--calendar-file', $calendar, '--local-timers'))
     Start-Sleep -Milliseconds 2200
     $hwnd = (Island).ToInt64()
     # The pill fits its content, so the bubble is found by looking along the top.
@@ -120,7 +120,7 @@ try {
     Stop-Process -Id $player.Id -Force -ErrorAction SilentlyContinue
 
     'Timer running out'
-    Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--short-timers', '--local-timers')
+    [void](Start-IsolatedIsland $Exe ($NoSession + '--short-timers', '--local-timers'))
     Start-Sleep -Milliseconds 1500
     [Win]::Press(0x5B, 0x12, 0x20)
     Start-Sleep -Milliseconds 500
@@ -143,7 +143,7 @@ try {
     Stop-Island
 
     'Home view from a timer'
-    Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--local-timers')
+    [void](Start-IsolatedIsland $Exe ($NoSession + '--local-timers'))
     Start-Sleep -Milliseconds 1500
     [Win]::Press(0x5B, 0x12, 0x20)
     Start-Sleep -Milliseconds 500
@@ -161,7 +161,7 @@ try {
     Stop-Island
 
     'Notch'
-    Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--local-timers', '--notch')
+    [void](Start-IsolatedIsland $Exe ($NoSession + '--local-timers', '--notch'))
     Start-Sleep -Milliseconds 1500
     [Win]::Press(0x5B, 0x12, 0x20)
     Start-Sleep -Milliseconds 900
@@ -180,7 +180,7 @@ try {
     [void][Win]::SetCursorPos($centerX, 600)
 
     'Calendar out of reach'
-    Start-Process -FilePath $Exe -ArgumentList ($NoSession + '--local-timers', '--calendar-file', 'no-such-file.ics')
+    [void](Start-IsolatedIsland $Exe ($NoSession + '--local-timers', '--calendar-file', 'no-such-file.ics'))
     Start-Sleep -Milliseconds 1500
     [Win]::Press(0x5B, 0x12, 0x20)
     Start-Sleep -Milliseconds 500
@@ -194,7 +194,8 @@ try {
     if ($sessions.IsFocusActive) {
         '  skipped, a real session is running'
     } else {
-        Start-Process -FilePath $Exe -ArgumentList $NoSession
+        $focusRunDir = Join-Path $Shots ("focus-persist-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void](Start-IsolatedIsland $Exe $NoSession $focusRunDir)
         Start-Sleep -Milliseconds 1500
         [Win]::Press(0x5B, 0x12, 0x20)
         Start-Sleep -Milliseconds 500
@@ -206,7 +207,7 @@ try {
         Check 'it lights up' ((Get-ScreenRed $TimerChipX $TabY) -gt 20)
         Stop-Island
 
-        Start-Process -FilePath $Exe -ArgumentList $NoSession
+        [void](Start-IsolatedIsland $Exe $NoSession $focusRunDir)
         Start-Sleep -Milliseconds 1500
         [Win]::Press(0x5B, 0x12, 0x20)
         Start-Sleep -Milliseconds 500
@@ -244,12 +245,15 @@ try {
     }
 
     'Shutdown'
-    Check 'closes cleanly' (-not (Get-Process islora -ErrorAction SilentlyContinue))
+    Check 'closes cleanly' (Test-IslandClosed)
 }
 finally {
     [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     [void][Win]::SetCursorPos($saved.X, $saved.Y)
-    Get-Process islora, test_player -ErrorAction SilentlyContinue | Stop-Process -Force
+    Stop-Island
+    if ($player -and -not $player.HasExited) {
+        Stop-Process -Id $player.Id -Force -ErrorAction SilentlyContinue
+    }
 }
 
 "Screenshots: $Shots"

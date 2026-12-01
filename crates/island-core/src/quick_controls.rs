@@ -53,6 +53,13 @@ impl Control {
     }
 }
 
+pub const PRIVACY_BOUNDS: Rect = Rect {
+    x: 308.0,
+    y: 14.0,
+    width: 34.0,
+    height: 34.0,
+};
+
 pub const SETTINGS_BOUNDS: Rect = Rect {
     x: 350.0,
     y: 14.0,
@@ -63,6 +70,7 @@ pub const SETTINGS_BOUNDS: Rect = Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Control(Control),
+    Privacy,
     Settings,
     Back,
     Slider,
@@ -73,17 +81,21 @@ pub enum Target {
 }
 
 impl Target {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Control(Control::Wifi),
         Self::Control(Control::Bluetooth),
         Self::Control(Control::Volume),
         Self::Control(Control::Brightness),
         Self::Control(Control::Timer),
         Self::Control(Control::Calendar),
+        Self::Privacy,
         Self::Settings,
     ];
 
     pub fn at(x: f32, y: f32) -> Option<Self> {
+        if PRIVACY_BOUNDS.contains(x, y) {
+            return Some(Self::Privacy);
+        }
         if SETTINGS_BOUNDS.contains(x, y) {
             return Some(Self::Settings);
         }
@@ -179,6 +191,7 @@ pub struct QuickControls {
     inactivity: Option<Millis>,
     deadline: Option<Millis>,
     interacting: bool,
+    hovered: bool,
 }
 
 impl QuickControls {
@@ -190,6 +203,7 @@ impl QuickControls {
             inactivity,
             deadline: inactivity.map(|delay| now.saturating_add(delay)),
             interacting: false,
+            hovered: false,
         }
     }
 
@@ -202,7 +216,7 @@ impl QuickControls {
     }
 
     pub fn touch(&mut self, now: Millis) {
-        self.deadline = if self.interacting {
+        self.deadline = if self.interacting || self.hovered {
             None
         } else {
             self.inactivity.map(|delay| now.saturating_add(delay))
@@ -212,6 +226,13 @@ impl QuickControls {
     pub fn set_interacting(&mut self, interacting: bool, now: Millis) {
         self.interacting = interacting;
         self.touch(now);
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool, now: Millis) {
+        if self.hovered != hovered {
+            self.hovered = hovered;
+            self.touch(now);
+        }
     }
 
     pub fn set_page(&mut self, page: Page, now: Millis) {
@@ -327,6 +348,19 @@ mod tests {
     }
 
     #[test]
+    fn hover_and_interaction_hold_independently() {
+        let mut state = QuickControls::new(0, Some(1_000));
+        state.set_hovered(true, 100);
+        state.set_interacting(true, 200);
+        state.set_hovered(false, 300);
+        assert_eq!(state.deadline(), None);
+        state.set_interacting(false, 500);
+        assert_eq!(state.deadline(), Some(1_500));
+        state.set_hovered(false, 900);
+        assert_eq!(state.deadline(), Some(1_500));
+    }
+
+    #[test]
     fn keyboard_wraps_in_both_directions_and_timeout_can_be_disabled() {
         let mut state = QuickControls::new(0, None);
         state.move_focus(false, 1);
@@ -365,5 +399,41 @@ mod tests {
         );
         assert_eq!(slider_percent(SLIDER_BOUNDS.x - 1.0, y), None);
         assert_eq!(slider_percent(SLIDER_BOUNDS.x, SLIDER_BOUNDS.y - 1.0), None);
+    }
+
+    #[test]
+    fn keyboard_only_visits_every_target_on_every_page_without_mouse() {
+        let mut state = QuickControls::new(0, Some(5_000));
+        // Main page: 8 targets (6 controls + Privacy + Settings)
+        let mut seen = Vec::new();
+        for step in 0..Target::ALL.len() {
+            state.move_focus(true, 10 + step as Millis);
+            seen.push(state.focused.expect("focused target"));
+        }
+        assert_eq!(seen, Target::ALL);
+        // Wrapping forward returns to first target; backward returns to Settings.
+        state.move_focus(true, 100);
+        assert_eq!(state.focused, Some(Target::ALL[0]));
+        state.move_focus(false, 110);
+        assert_eq!(state.focused, Some(Target::Settings));
+
+        // Timer sub-page with modes + 4 presets + Privacy + Settings.
+        state.set_page(Page::Timer, 200);
+        let timer_targets = [
+            Target::Back,
+            Target::TimerMode(crate::layout::StartMode::Timer),
+            Target::TimerMode(crate::layout::StartMode::Focus),
+            Target::TimerPreset(0),
+            Target::TimerPreset(1),
+            Target::TimerPreset(2),
+            Target::TimerPreset(3),
+            Target::Privacy,
+            Target::Settings,
+        ];
+        for (i, expected) in timer_targets.iter().enumerate() {
+            state.move_focus_in(&timer_targets, true, 210 + i as Millis);
+            assert_eq!(state.focused, Some(*expected));
+        }
+        assert_eq!(state.deadline(), Some(5_218));
     }
 }
