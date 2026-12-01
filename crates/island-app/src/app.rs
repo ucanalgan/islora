@@ -4019,20 +4019,37 @@ impl App {
                     ),
                     QuickTarget::Settings => ("Ayarlar".to_owned(), A11yRole::Button, None, None),
                     QuickTarget::Back => ("Geri".to_owned(), A11yRole::Button, None, None),
-                    QuickTarget::Slider => {
-                        let (label, value) = match view.page {
-                            QuickPage::Volume => (
-                                "Ses kaydırıcısı",
-                                view.volume.map(|(pct, _)| format!("%{pct}")),
+                    QuickTarget::Slider => match view.page {
+                        QuickPage::Volume => match view.volume {
+                            Some((pct, _)) => (
+                                "Ses kaydırıcısı".to_owned(),
+                                A11yRole::Slider,
+                                None,
+                                Some(format!("%{pct}")),
                             ),
-                            QuickPage::Brightness => (
-                                "Parlaklık kaydırıcısı",
-                                view.brightness.map(|pct| format!("%{pct}")),
+                            None => (
+                                "Windows ses ayarlarını aç".to_owned(),
+                                A11yRole::Button,
+                                None,
+                                None,
                             ),
-                            _ => ("Kaydırıcı", None),
-                        };
-                        (label.to_owned(), A11yRole::Slider, None, value)
-                    }
+                        },
+                        QuickPage::Brightness => match view.brightness {
+                            Some(pct) => (
+                                "Parlaklık kaydırıcısı".to_owned(),
+                                A11yRole::Slider,
+                                None,
+                                Some(format!("%{pct}")),
+                            ),
+                            None => (
+                                "Windows ekran ayarlarını aç".to_owned(),
+                                A11yRole::Button,
+                                None,
+                                None,
+                            ),
+                        },
+                        _ => ("Kaydırıcı".to_owned(), A11yRole::Slider, None, None),
+                    },
                     QuickTarget::Mute => (
                         "Sessize al".to_owned(),
                         A11yRole::Switch,

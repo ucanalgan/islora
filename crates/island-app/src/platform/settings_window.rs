@@ -638,10 +638,15 @@ impl SettingsWindow {
                 control.bounds.width,
                 control.bounds.height,
             );
+            let name = match control.action {
+                Action::MonitorStep { next: false } => "Önceki ekran".to_owned(),
+                Action::MonitorStep { next: true } => "Sonraki ekran".to_owned(),
+                _ => control.label.clone(),
+            };
             nodes.push(A11yNode {
                 runtime_id: index as i32 + 1,
                 automation_id: format!("settings_ctrl_{}", index + 1),
-                name: control.label.clone(),
+                name,
                 role,
                 left,
                 top,
@@ -650,6 +655,30 @@ impl SettingsWindow {
                 enabled: true,
                 focused: self.focus == Some(Focus::Control(control.action)),
                 toggled,
+                value_text: None,
+            });
+        }
+        if let Some((ref banner, rect)) = self.view.status_banner {
+            let (left, top, width, height) = uia::dip_rect_to_screen(
+                self.hwnd,
+                self.scale,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+            );
+            nodes.push(A11yNode {
+                runtime_id: self.view.controls.len() as i32 + 1,
+                automation_id: "settings_config_status".to_owned(),
+                name: banner.clone(),
+                role: A11yRole::Text,
+                left,
+                top,
+                width,
+                height,
+                enabled: true,
+                focused: false,
+                toggled: None,
                 value_text: None,
             });
         }
@@ -1570,15 +1599,38 @@ fn create_target(hwnd: HWND, width: u32, height: u32) -> Result<ID2D1HwndRenderT
     }
 }
 
+/// Hidden `STATIC` sibling placed immediately before a Win32 `EDIT` in Z-order
+/// so Windows UIA/MSAA derives the edit control's accessible name reliably.
+fn create_edit_label(parent: HWND, instance: windows::Win32::Foundation::HINSTANCE, name: PCWSTR) {
+    // SAFETY: Standard child `STATIC` creation; failure is non-fatal.
+    unsafe {
+        let _ = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            name,
+            WS_CHILD,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            Some(instance),
+            None,
+        );
+    }
+}
+
 /// The address is a secret, so the box shows dots, which also stops it being copied.
 fn create_address_field(
     parent: HWND,
     instance: windows::Win32::Foundation::HINSTANCE,
     address: &str,
 ) -> Result<HWND> {
+    create_edit_label(parent, instance, w!("Takvim adresi (ICS)"));
     let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32;
     unsafe {
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("EDIT"),
             &HSTRING::from(address),
@@ -1591,7 +1643,9 @@ fn create_address_field(
             Some(HMENU(std::ptr::without_provenance_mut(ADDRESS_CONTROL_ID))),
             Some(instance),
             None,
-        )
+        )?;
+        uia::set_hwnd_accessible_name(hwnd, "Takvim adresi (ICS)");
+        Ok(hwnd)
     }
 }
 
@@ -1599,6 +1653,7 @@ fn create_search_field(
     parent: HWND,
     instance: windows::Win32::Foundation::HINSTANCE,
 ) -> Result<HWND> {
+    create_edit_label(parent, instance, w!("Ayar ara"));
     let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32;
     unsafe {
         let hwnd = CreateWindowExW(
@@ -1623,6 +1678,7 @@ fn create_search_field(
             Some(WPARAM(1)),
             Some(LPARAM(hint.as_ptr() as isize)),
         );
+        uia::set_hwnd_accessible_name(hwnd, "Ayar ara");
         Ok(hwnd)
     }
 }

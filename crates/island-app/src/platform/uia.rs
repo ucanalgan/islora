@@ -97,6 +97,32 @@ pub fn clients_listening() -> bool {
     unsafe { UiaClientsAreListening().as_bool() }
 }
 
+/// Annotates a native child Win32 control (such as an `EDIT` field) with an
+/// accessible UIA/MSAA name so screen readers never announce an unnamed pane.
+pub fn set_hwnd_accessible_name(hwnd: HWND, name: &str) {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{
+        CLSID_AccPropServices, IAccPropServices, PROPID_ACC_NAME,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT, OBJID_WINDOW};
+    use windows::core::HSTRING;
+
+    // SAFETY: COM is initialized on the UI thread; `SetHwndPropStr` is a
+    // standard UIA/MSAA annotation API that tolerates failure harmlessly.
+    unsafe {
+        if let Ok(svc) = CoCreateInstance::<_, IAccPropServices>(
+            &CLSID_AccPropServices,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            let wide = HSTRING::from(name);
+            for obj_id in [OBJID_CLIENT.0 as u32, OBJID_WINDOW.0 as u32] {
+                let _ = svc.SetHwndPropStr(hwnd, obj_id, CHILDID_SELF, PROPID_ACC_NAME, &wide);
+            }
+        }
+    }
+}
+
 /// Converts a client-area DIP rectangle to screen pixel coordinates for UIA.
 pub fn dip_rect_to_screen(
     hwnd: HWND,

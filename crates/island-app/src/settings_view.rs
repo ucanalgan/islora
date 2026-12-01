@@ -331,6 +331,8 @@ pub struct View {
     pub search_field: Option<Rect>,
     pub preview: Option<Rect>,
     pub address_field: Option<Rect>,
+    /// Persistent config health/status message on the General page for UIA.
+    pub status_banner: Option<(String, Rect)>,
 }
 
 impl View {
@@ -1409,6 +1411,20 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
     if let Some((what, todo)) = state.config_status {
         let status_y1 = version_y - 44.0;
         let status_y2 = version_y - 24.0;
+        let banner = if what.ends_with('.') {
+            format!("{what} {todo}")
+        } else {
+            format!("{what}. {todo}")
+        };
+        view.status_banner = Some((
+            banner,
+            Rect {
+                x: m.left,
+                y: status_y1,
+                width: m.width,
+                height: 38.0,
+            },
+        ));
         for (text, y, bold, opacity) in
             [(what, status_y1, true, 0.9), (todo, status_y2, false, 0.65)]
         {
