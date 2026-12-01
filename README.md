@@ -22,11 +22,17 @@ A live island for Windows 11. Islora shows what your PC is doing in a small blac
 </table>
 
 > [!NOTE]
-> Islora is at an early stage. The interface is in Turkish only, and Islora has only been run on a Windows 11 Insider build so far. The timer and calendar screens will change.
+> The interface is in Turkish only, and Islora targets 64-bit Windows 11.
 
 ## Download
 
-Get `islora.exe` from the [latest release](https://github.com/ucanalgan/islora/releases/latest), put it in any folder and run it. There is no installer. It needs 64-bit Windows 11.
+Get `islora.exe` and `SHA256SUMS.txt` from the [latest release](https://github.com/ucanalgan/islora/releases/latest), put `islora.exe` in any folder and run it. There is no installer and **no silent auto-update** (see [release policy](docs/RELEASE_POLICY.md)).
+
+Verify the download in PowerShell before running:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\islora.exe
+```
 
 The file is not signed, so SmartScreen may warn you the first time. Choose **More info**, then **Run anyway**.
 
@@ -36,8 +42,10 @@ The file is not signed, so SmartScreen may warn you the first time. Choose **Mor
 - **Timers:** Islora's own countdown, Windows Focus sessions in both directions, and running timers from the Clock app. Clock timers are read-only, as Windows offers no public way to create them.
 - **Calendar:** events from a private iCal address, as a bubble 30 minutes before they start, in the pill 5 minutes before, and as an alert when they begin.
 - **Files:** drag files to the top of the screen and three places open. **Raf** keeps them at hand to drag somewhere else later. **Telefona gönder** shows a code that a phone camera scans to download them over your network, with no app or account on the phone. When the phone is on another network, **Doğrudan bağlan** has the computer open a small Wi-Fi network of its own: the phone joins it with one code and downloads with a second, or, with Windows' Mobile Hotspot on, serves the files there. If no phone has opened the page after 45 seconds, the code suggests it, as some networks keep their devices apart. With Wi-Fi off and nothing else connected, the send waits and makes its code once Wi-Fi is back. **Dönüştür** saves pictures as JPG or PNG, or makes them smaller, next to the original.
-- **System changes:** volume, brightness, Caps Lock, Num Lock, charger, low battery, Energy Saver, Bluetooth, sound output, microphone, camera, internet, Wi-Fi, VPN, airplane mode, USB drives, displays, screenshots and screen clips, copied items, new songs and keyboard language.
-- **Windows notifications:** opt in under **Ayarlar > Bildirimler** and allow Windows access. Islora follows notifications from any app that posts them to Windows Notification Center, without an app list. It shows the sender's app icon and available message text; notifications without readable text still show their app name. Click to open the source app, or right click to mute that app in Islora. For WhatsApp Web in Chrome, a click selects an existing WhatsApp tab when available. The same page can clear muted apps. Focus sessions can hide these previews. With the standalone exe, Islora checks for new notifications about every five seconds; it does not save their text to disk. Windows' own notification remains in Notification Center. Clicking Islora's preview opens the app, not the exact message.
+- **System changes:** volume, brightness, Caps Lock, Num Lock, charger, low battery, Energy Saver, Bluetooth, supported wireless earbuds (per-bud battery levels and automatic pause when an earbud is removed), sound output, microphone, camera, internet, Wi-Fi, VPN, airplane mode, USB drives, displays, screenshots and screen clips, copied items, new songs, keyboard language, and CPU/RAM load alerts.
+- **Windows notifications:** opt in under **Ayarlar > Sistem ve Bildirimler** and allow Windows access. Islora follows notifications from any app that posts them to Windows Notification Center, without an app list. It shows the sender's app icon and available message text; notifications without readable text still show their app name. Click to open the source app, or right click to mute that app in Islora. For WhatsApp Web in Chrome, a click selects an existing WhatsApp tab when available. Notifications respect Windows Do Not Disturb, lock-screen redaction, manual Privacy Mode in Quick Controls, and per-app privacy (`private_apps`). With the standalone exe, Islora checks for new notifications about every five seconds; it does not save their text to disk. Windows' own notification remains in Notification Center. Clicking Islora's preview opens the app, not the exact message.
+- **Settings & backup:** a 7-section resizable Settings window with a collapsible sidebar, `System`/`Dark`/`Light` theme, local Turkish-aware search (`Ayar ara...`), live hover preview, override indicators, two-step confirmed resets, an Adaptive Health Dashboard, and SHA-256 verified portable JSON export/import (Smart Merge, excluding secrets and device-specific keys).
+- **Accessibility:** server-side Windows UI Automation providers and live screen-reader announcements for Settings and Quick Controls, Windows High Contrast palette override, Windows Text Scale Factor support, and full keyboard navigation.
 
 Two things can run at once: the main one sits in the pill and the second in a bubble beside it. A focus session, timer or file send keeps to the bubble by default while music plays, so the music stays where it was, and volume or brightness never covers an open code or panel.
 
@@ -86,6 +94,8 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `suppress_native_osd` | `on` enables guarded suppression of the Windows 11 volume/brightness flyout on verified builds (fail-open; single shell host means volume and brightness cannot be suppressed separately). | `off` |
 | `ui_density` | Interface density: `minimal`, `balanced`, or `detailed`. Also available under **Görünüm**. | `balanced` |
 | `quick_controls_timeout` | Inactivity before Quick Controls closes: `5`, `8`, `15`, `30`, or `60` seconds; `0` keeps it open. Also available under **Genel**. | `8` |
+| `settings_theme` | Settings window theme: `system`, `dark`, or `light` (overridden automatically when Windows High Contrast is active). | `system` |
+| `airpods_ear_pause` | `on` pauses media when a supported wireless earbud is removed and resumes when put back. Also available under **Müzik Çalar**. | `on` |
 | `autostart` | `on` starts Islora with Windows. A new copy turns it on by itself until you turn it off on the Genel page. | `on` |
 
 ## Privacy
@@ -125,15 +135,16 @@ Two explicit exceptions apply:
 
 ## Building
 
-You need current stable Rust and the MSVC build tools with the Windows SDK.
+You need the pinned Rust toolchain (`rust-toolchain.toml`) and the MSVC build tools with the Windows SDK.
 
 ```powershell
-cargo build --release
-cargo test -p island-core
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked
 ```
 
-The app is `target\release\islora.exe`. `crates/island-core` holds the logic and has no Windows dependency, so it can be tested on its own. `crates/island-app` holds the windows, settings UI, drawing and event sources. See [architecture](docs/ARCHITECTURE.md) for the boundary between them. `spikes` keeps the early experiments and is not part of the build.
+For a path-remapped, privacy-scanned release binary with `SHA256SUMS.txt`, run `.\scripts\release.ps1`. The binary is `target\release\islora.exe`. `crates/island-core` holds the logic and has no Windows dependency, so it can be tested on its own. `crates/island-app` holds the windows, settings UI, drawing and event sources. See [architecture](docs/ARCHITECTURE.md) for the boundary between them. `spikes` keeps the early experiments and is not part of the build.
 
 ## License
 
-No license has been chosen yet, so all rights are reserved for now.
+Licensed under the [MIT License](LICENSE).
