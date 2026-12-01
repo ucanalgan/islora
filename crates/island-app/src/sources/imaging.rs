@@ -3,7 +3,9 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 
 use island_core::convert::{self, JPG_QUALITY, SMALLER_QUALITY, Target};
 use island_core::files::extension;
@@ -50,19 +52,37 @@ pub struct Converted {
     pub preview: Option<Arc<[u8]>>,
 }
 
+enum Job {
+    Thumbnails { paths: Vec<String>, size: i32 },
+    Convert { paths: Vec<String>, target: Target },
+}
+
 pub struct Imaging {
-    window: isize,
-    sender: Sender<Made>,
+    jobs: Option<Sender<Job>>,
     receiver: Receiver<Made>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Imaging {
     pub fn new(window: HWND) -> Self {
         let (sender, receiver) = channel();
+        let (jobs_tx, jobs_rx) = channel::<Job>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let window_raw = window.0 as isize;
+        let worker = std::thread::Builder::new()
+            .name("imaging".into())
+            .spawn(move || {
+                run_worker(window_raw, jobs_rx, sender, worker_stop);
+            })
+            .inspect_err(|error| eprintln!("imaging thread failed to start: {error}"))
+            .ok();
         Self {
-            window: window.0 as isize,
-            sender,
+            jobs: Some(jobs_tx),
             receiver,
+            stop,
+            worker,
         }
     }
 
@@ -73,48 +93,87 @@ impl Imaging {
     /// Asks Windows for the pictures Explorer shows of these files, `size`
     /// pixels at most on each side.
     pub fn thumbnails(&self, paths: Vec<String>, size: i32) {
-        let (sender, window) = (self.sender.clone(), self.window);
-        std::thread::spawn(move || {
-            with_com(|wic| {
-                for path in paths {
-                    match thumbnail(wic, &path, size) {
-                        Ok(picture) => send(
-                            &sender,
-                            window,
-                            Made::Thumbnail {
-                                path,
-                                picture: picture.into(),
-                            },
-                        ),
-                        Err(error) => eprintln!("thumbnail failed: {error}"),
-                    }
-                }
-            });
-        });
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::Thumbnails { paths, size });
+        }
     }
 
     pub fn convert(&self, paths: Vec<String>, target: Target) {
-        let (sender, window) = (self.sender.clone(), self.window);
-        std::thread::spawn(move || {
-            let mut done = Converted {
-                outputs: Vec::new(),
-                failure: Some("Dönüştürülemedi".into()),
-                preview: None,
-            };
-            with_com(|wic| done = convert_all(wic, &paths, target));
-            send(&sender, window, Made::Converted(done));
-        });
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::Convert { paths, target });
+        }
     }
+}
+
+impl Drop for Imaging {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.jobs.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run_worker(window: isize, inbox: Receiver<Job>, sender: Sender<Made>, stop: Arc<AtomicBool>) {
+    // Wait for the first job before initializing COM/WIC so idle startup stays cheap.
+    let Ok(first) = inbox.recv() else {
+        return;
+    };
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    with_com(|wic| {
+        let mut next = Some(first);
+        while let Some(job) = next.take() {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            match job {
+                Job::Thumbnails { paths, size } => {
+                    for path in paths {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match thumbnail(wic, &path, size) {
+                            Ok(picture) => send(
+                                &sender,
+                                window,
+                                Made::Thumbnail {
+                                    path,
+                                    picture: picture.into(),
+                                },
+                            ),
+                            Err(error) => eprintln!("thumbnail failed: {error}"),
+                        }
+                    }
+                }
+                Job::Convert { paths, target } => {
+                    let done = convert_all(wic, &paths, target, &stop);
+                    if !stop.load(Ordering::Acquire) {
+                        send(&sender, window, Made::Converted(done));
+                    }
+                }
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            next = inbox.recv().ok();
+        }
+    });
 }
 
 fn send(sender: &Sender<Made>, window: isize, made: Made) {
     if sender.send(made).is_ok() {
+        // SAFETY: Posting a custom message to the app HWND is thread-safe; Windows ignores invalid handles.
         let _ = unsafe { PostMessageW(Some(HWND(window as _)), MSG_IMAGING, WPARAM(0), LPARAM(0)) };
     }
 }
 
 /// Runs `work` with its own apartment, which the shell and WIC need.
 fn with_com(work: impl FnOnce(&IWICImagingFactory)) {
+    // SAFETY: Initializes an STA COM apartment on this worker thread, creates WIC factory,
+    // and balances `CoInitializeEx` with `CoUninitialize` before returning.
     unsafe {
         let started = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         match CoCreateInstance::<_, IWICImagingFactory>(
@@ -132,6 +191,8 @@ fn with_com(work: impl FnOnce(&IWICImagingFactory)) {
 }
 
 fn thumbnail(wic: &IWICImagingFactory, path: &str, size: i32) -> Result<Vec<u8>> {
+    // SAFETY: `wic` is a valid STA WIC factory; `HBITMAP` from `GetImage` is deleted via `DeleteObject`
+    // after copying into a WIC bitmap; pixel buffers are sized to `stride * height`.
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let bitmap = item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT)?;
@@ -169,6 +230,8 @@ fn thumbnail(wic: &IWICImagingFactory, path: &str, size: i32) -> Result<Vec<u8>>
 
 /// A PNG of `source` in memory, which the painter decodes like any cover.
 fn encode_png(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8>> {
+    // SAFETY: `wic` and `source` are valid COM interfaces on this STA thread; `bytes` is
+    // allocated to `stat.cbSize` before `stream.Read` fills up to `bytes.len()`.
     unsafe {
         let stream = SHCreateMemStream(None).ok_or_else(Error::empty)?;
         let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
@@ -209,6 +272,7 @@ fn converted_to(
     source: &IWICBitmapSource,
     format: &windows::core::GUID,
 ) -> Result<IWICBitmapSource> {
+    // SAFETY: `wic`, `source`, and `format` are valid on this STA thread.
     unsafe {
         let converter = wic.CreateFormatConverter()?;
         converter.Initialize(
@@ -223,13 +287,21 @@ fn converted_to(
     }
 }
 
-fn convert_all(wic: &IWICImagingFactory, paths: &[String], target: Target) -> Converted {
+fn convert_all(
+    wic: &IWICImagingFactory,
+    paths: &[String],
+    target: Target,
+    stop: &AtomicBool,
+) -> Converted {
     let mut done = Converted {
         outputs: Vec::new(),
         failure: None,
         preview: None,
     };
     for path in paths {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match convert_one(wic, path, target) {
             Ok((output, result)) => {
                 if done.preview.is_none() {
@@ -251,13 +323,14 @@ fn convert_one(
     target: Target,
 ) -> std::result::Result<(String, IWICBitmapSource), String> {
     let unreadable = |error: Error| {
-        eprintln!("cannot read {path}: {error}");
+        eprintln!("image read failed: {}", error.code());
         match extension(path).as_str() {
             "heic" | "heif" => HEIF_MISSING.to_owned(),
             "avif" => AV1_MISSING.to_owned(),
             _ => "Görsel okunamadı".to_owned(),
         }
     };
+    // SAFETY: `wic` is a valid STA WIC factory on this thread and `HSTRING::from(path)` is NUL-terminated.
     let source = unsafe {
         let decoder = wic
             .CreateDecoderFromFilename(
@@ -272,7 +345,7 @@ fn convert_one(
     };
     let output = convert::output_path(path, target, |candidate| Path::new(candidate).exists());
     if let Err(error) = write(wic, &source, &output, target) {
-        eprintln!("cannot write {output}: {error}");
+        eprintln!("image write failed: {}", error.code());
         let _ = std::fs::remove_file(&output);
         return Err("Klasöre yazılamadı".to_owned());
     }
@@ -286,6 +359,7 @@ unsafe fn prepare(
     path: &str,
     target: Target,
 ) -> Result<IWICBitmapSource> {
+    // SAFETY: Caller guarantees `wic` and `frame` are valid COM interfaces on this STA thread.
     unsafe {
         let mut source: IWICBitmapSource = frame.cast()?;
         if target == Target::Smaller {
@@ -330,6 +404,8 @@ unsafe fn prepare(
 }
 
 fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+    // SAFETY: `frame` is a valid STA COM interface; `PROPVARIANT` union field `uiVal` is only
+    // read after confirming `inner.vt == VT_UI2`.
     unsafe {
         let Ok(reader) = frame.GetMetadataQueryReader() else {
             return 1;
@@ -371,6 +447,7 @@ fn turning(orientation: u16) -> WICBitmapTransformOptions {
 }
 
 fn has_alpha(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> bool {
+    // SAFETY: `wic` and `source` are valid STA COM interfaces.
     unsafe {
         let check = || -> Result<bool> {
             let format = source.GetPixelFormat()?;
@@ -384,6 +461,8 @@ fn has_alpha(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> bool {
 /// JPEG has no transparency. Transparent parts turn white, as they look on a
 /// page, instead of whatever colour happens to be stored under them.
 fn on_white(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<IWICBitmapSource> {
+    // SAFETY: `wic` and `source` are valid STA COM interfaces; `pixels` and `flat` are sized to
+    // match `width`, `height`, and `stride`.
     unsafe {
         let straight = converted_to(wic, source, &GUID_WICPixelFormat32bppBGRA)?;
         let (mut width, mut height) = (0, 0);
@@ -414,6 +493,8 @@ fn write(
     output: &str,
     target: Target,
 ) -> Result<()> {
+    // SAFETY: `wic` and `source` are valid STA COM interfaces; `PROPBAG2` points to a static
+    // wide string literal and `VARIANT` is initialized with `VT_R4` / `fltVal` before `Write`.
     unsafe {
         let stream = wic.CreateStream()?;
         stream.InitializeFromFilename(&HSTRING::from(output), GENERIC_WRITE.0)?;
@@ -460,6 +541,7 @@ fn write(
 /// A small PNG of a result, for the notice that says it is done.
 fn preview(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8>> {
     const SIDE: u32 = 96;
+    // SAFETY: `wic` and `source` are valid STA COM interfaces.
     unsafe {
         let (mut width, mut height) = (0, 0);
         source.GetSize(&mut width, &mut height)?;
@@ -473,5 +555,17 @@ fn preview(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8
             WICBitmapInterpolationModeHighQualityCubic,
         )?;
         encode_png(wic, &scaler.cast()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imaging_worker_stops_and_joins_cleanly_on_drop() {
+        let imaging = Imaging::new(HWND::default());
+        assert!(imaging.results().is_empty());
+        drop(imaging);
     }
 }
