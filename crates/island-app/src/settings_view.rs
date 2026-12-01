@@ -201,6 +201,7 @@ pub enum Action {
     Progress(ProgressStyle),
     MonitorStep { next: bool },
     SoundWave,
+    AirPodsEarPause,
     ReducedMotion,
     VisibleIdle,
     QuickTimeout { next: bool },
@@ -284,6 +285,7 @@ pub struct SettingsState {
     pub progress: ProgressStyle,
     pub monitor_label: String,
     pub sound_wave: bool,
+    pub airpods_ear_pause: bool,
     pub reduced_motion: bool,
     pub visible_idle: bool,
     pub suppress_native_osd: bool,
@@ -945,6 +947,20 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
+    let y4 = y3 + 66.0;
+    view.control(
+        Action::AirPodsEarPause,
+        Look::Switch {
+            on: state.airpods_ear_pause,
+        },
+        Rect {
+            x: m.left,
+            y: y4,
+            width: m.width,
+            height: 38.0,
+        },
+        "Kulaklık çıkınca duraklat",
+    );
 }
 
 fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
@@ -1463,6 +1479,7 @@ mod tests {
             progress: ProgressStyle::Ring,
             monitor_label: "Ekran 1 · Birincil".into(),
             sound_wave: true,
+            airpods_ear_pause: true,
             reduced_motion: false,
             visible_idle: false,
             suppress_native_osd: false,
@@ -1711,6 +1728,21 @@ mod tests {
         let preview = view.preview.unwrap();
         assert_eq!(view.action_at(preview.x + 5.0, preview.y + 5.0), None);
         assert_eq!(view.action_at(-1.0, -1.0), None);
+    }
+
+    #[test]
+    fn the_music_page_shows_whether_earbuds_pause_the_music() {
+        for on in [true, false] {
+            let mut current = state(Page::MusicPlayer);
+            current.airpods_ear_pause = on;
+            let view = view(&current);
+            let control = view
+                .controls
+                .iter()
+                .find(|control| control.action == Action::AirPodsEarPause)
+                .unwrap();
+            assert_eq!(control.look, Look::Switch { on });
+        }
     }
 
     #[test]

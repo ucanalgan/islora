@@ -138,6 +138,7 @@ pub struct MusicPlayer {
     pub wave_style: Option<WaveStyle>,
     pub wave_shape: Option<WaveShape>,
     pub wave_pattern: Option<WavePattern>,
+    pub airpods_ear_pause: Option<bool>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Activities {
@@ -235,6 +236,7 @@ impl Settings {
                 wave_pattern: WavePattern::ALL
                     .into_iter()
                     .find(|v| wave_pattern.as_deref() == Some(v.setting())),
+                airpods_ear_pause: boolean(text, "airpods_ear_pause"),
             },
             activities: Activities {
                 task_layout: TaskLayout::ALL
@@ -317,6 +319,10 @@ impl MusicPlayer {
     }
     pub fn wave_pattern(&self) -> WavePattern {
         self.wave_pattern.unwrap_or_default()
+    }
+    /// Whether music pauses when an AirPods earbud comes out. On unless turned off.
+    pub fn airpods_ear_pause(&self) -> bool {
+        self.airpods_ear_pause.unwrap_or(true)
     }
 }
 impl Activities {
@@ -478,6 +484,7 @@ impl Feature {
                 "wave_style",
                 "wave_shape",
                 "wave_pattern",
+                "airpods_ear_pause",
             ],
             Self::Activities => &[
                 "task_layout",
@@ -512,6 +519,25 @@ pub fn reset_all(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_ear_pause_is_on_unless_turned_off() {
+        let ear = |text: &str| Settings::read(text).music.airpods_ear_pause();
+        assert!(ear(""));
+        assert!(ear("airpods_ear_pause = \"on\""));
+        assert!(!ear("airpods_ear_pause = \"off\""));
+        assert!(ear("airpods_ear_pause = \"maybe\""));
+        let reset = reset_feature(
+            "airpods_ear_pause = \"off\"
+unknown = \"keep\"
+",
+            Feature::MusicPlayer,
+        );
+        assert_eq!(
+            reset,
+            "unknown = \"keep\"
+"
+        );
+    }
     #[test]
     fn disabled_wave_stays_hidden_under_all_motion_constraints() {
         let settings = Settings::read("sound_wave = \"off\"\nwave_style = \"lively\"");
