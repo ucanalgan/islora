@@ -617,6 +617,7 @@ impl Wave {
         self.set_moving(compositor, false)?;
         self.shape = shape;
         self.rebuild_elements(compositor)?;
+        self.placement = None;
         if let Some((pill, origin, scale)) = self.last_layout {
             self.place(compositor, pill, origin, scale)?;
         }
@@ -966,6 +967,13 @@ impl Renderer {
 
     pub fn set_wave_pattern(&mut self, pattern: WavePattern) -> Result<()> {
         self.wave.set_pattern(&self.compositor, pattern)
+    }
+
+    /// Drops cached compact-pill text measurements and forces the next `present`
+    /// to re-measure and re-place the pill and wave (e.g. after a `TextScaleFactor` change).
+    pub fn invalidate_layout(&mut self) {
+        self.fitted = None;
+        self.scene = None;
     }
 
     pub fn set_style(&mut self, style: IslandStyle) -> Result<()> {
@@ -1323,6 +1331,11 @@ impl Renderer {
         }
 
         if self.scene.as_ref() == Some(&scene) {
+            if resized || bubble_changed {
+                let origin = self.pill_origin(pill);
+                self.wave
+                    .place(&self.compositor, pill, origin, self.scale)?;
+            }
             return Ok(resized);
         }
         // The companion occupies the wave's old space. Remove the old visual

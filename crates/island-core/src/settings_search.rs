@@ -183,6 +183,19 @@ pub const ENTRIES: &[SearchEntry] = &[
         description: "Dalga hareketinin hız ve genlik yoğunluğu",
     },
     SearchEntry {
+        key: "airpods_ear_pause",
+        section: Section::MusicPlayer,
+        name: "Kulaklık çıkınca duraklat",
+        aliases: &[
+            "airpods",
+            "kulaklık",
+            "duraklat",
+            "ear",
+            "otomatik duraklat",
+        ],
+        description: "AirPods kulaklığı çıkınca müziği duraklatır, takınca devam ettirir",
+    },
+    SearchEntry {
         key: "task_layout",
         section: Section::Activities,
         name: "Görev yerleşimi",

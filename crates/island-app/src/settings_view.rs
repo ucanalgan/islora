@@ -1967,4 +1967,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn no_two_controls_overlap_on_any_page_at_default_or_minimum_size() {
+        for (width, height) in [
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        ] {
+            for page in Page::ALL {
+                let s = state(page);
+                let v = view_in(&s, width, height);
+                for (i, a) in v.controls.iter().enumerate() {
+                    for b in &v.controls[i + 1..] {
+                        let overlap_x = a.bounds.x < b.bounds.x + b.bounds.width
+                            && b.bounds.x < a.bounds.x + a.bounds.width;
+                        let overlap_y = a.bounds.y < b.bounds.y + b.bounds.height
+                            && b.bounds.y < a.bounds.y + a.bounds.height;
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "controls {:?} and {:?} overlap on {page:?} at {width}x{height}",
+                            a.action,
+                            b.action
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

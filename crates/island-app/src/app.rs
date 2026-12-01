@@ -5634,6 +5634,7 @@ unsafe extern "system" fn island_proc(
                         accessibility::text_scale_factor()
                             .clamp(1.0, accessibility::ISLAND_MAX_TEXT_SCALE),
                     );
+                    app.renderer.invalidate_layout();
                     app.apply_material();
                     app.refresh();
                     if let Some(page) = app.settings.as_ref().map(|w| w.state().page) {
