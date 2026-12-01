@@ -17,7 +17,7 @@ A live island for Windows 11. Islora shows what your PC is doing in a small blac
   </tr>
   <tr>
     <td><img src="assets/screenshots/glass.png" alt="The glass material, showing the colours behind it"></td>
-    <td><img src="assets/screenshots/settings.png" alt="The settings window on its layout page, choosing how a send shares the island with music"></td>
+    <td><img src="assets/screenshots/settings.png" alt="The 7-section Settings window with local search, live preview, theme switcher, and appearance controls"></td>
   </tr>
 </table>
 

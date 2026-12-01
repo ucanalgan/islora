@@ -2114,3 +2114,329 @@ fn preview_shapes(state: &SettingsState, scene_width: f32) -> Vec<Shape> {
         _ => Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+    use crate::settings_view::{OverrideBadges, SettingsState};
+    use island_core::layout::{StartMode, WavePattern, WaveShape, WaveStyle};
+    use island_core::presentation::PresentationPreferences;
+    use island_core::settings::HealthState;
+
+    #[test]
+    #[ignore]
+    fn render_readme_settings_screenshot() {
+        let state = SettingsState {
+            page: Page::Appearance,
+            settings_theme: SettingsTheme::Dark,
+            material: Material::Glass,
+            preferences: PresentationPreferences::default(),
+            style: IslandStyle::Island,
+            layout: TaskLayout::Bubble,
+            progress: ProgressStyle::Edge,
+            presets: [5, 10, 15, 25],
+            mode: StartMode::Focus,
+            notices_off: Vec::new(),
+            windows_notifications: true,
+            notification_note: None,
+            focus_hides_notifications: true,
+            muted_app_count: 0,
+            sound_wave: true,
+            wave_style: WaveStyle::Normal,
+            wave_shape: WaveShape::FluidWave,
+            wave_pattern: WavePattern::Drift,
+            airpods_ear_pause: true,
+            reduced_motion: false,
+            visible_idle: false,
+            quick_timeout: 8,
+            autostart: true,
+            battery_saver: false,
+            monitor_label: "Birincil ekran".into(),
+            suppress_native_osd: false,
+            demo_running: false,
+            calendar_note: None,
+            config_status: None,
+            search_query: String::new(),
+            overrides: OverrideBadges::default(),
+            confirm_action: None,
+            health: HealthState::Healthy,
+            backup_note: None,
+            import_preview: None,
+        };
+        let scale = 1.25_f32;
+        let client_width = WINDOW_WIDTH;
+        let client_height = WINDOW_HEIGHT;
+        let view = view_in(&state, client_width, client_height);
+        let shapes = preview_shapes(&state, view.preview.map_or(0.0, |r| r.width));
+        let palette = ThemePalette::dark();
+
+        // Build the exact same Painting as SettingsWindow::painting without needing an HWND.
+        let mut painting = Painting::default();
+        let to_bounds = |rect: Rect| Bounds {
+            x: rect.x * scale,
+            y: rect.y * scale,
+            width: rect.width * scale,
+            height: rect.height * scale,
+        };
+        painting.shapes.push(ShapeRun {
+            bounds: to_bounds(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: view.sidebar_width,
+                height: client_height,
+            }),
+            radius: 0.0,
+            fill: palette.sidebar,
+            border: None,
+        });
+        if let Some(area) = view.preview {
+            painting.shapes.push(ShapeRun {
+                bounds: to_bounds(area),
+                radius: 16.0 * scale,
+                fill: palette.surface,
+                border: Some((palette.hairline, scale)),
+            });
+            for shape in &shapes {
+                let rect = Rect {
+                    x: area.x + shape.outline.at.x,
+                    y: area.y + shape.outline.at.y,
+                    width: shape.outline.at.width,
+                    height: shape.outline.at.height,
+                };
+                painting.shapes.push(ShapeRun {
+                    bounds: to_bounds(rect),
+                    radius: shape.outline.radius * scale,
+                    fill: shape.outline.fill,
+                    border: Some((palette.hairline, scale)),
+                });
+            }
+        }
+        if let Some(search_rect) = view.search_field {
+            painting.shapes.push(ShapeRun {
+                bounds: to_bounds(search_rect),
+                radius: 8.0 * scale,
+                fill: palette.surface,
+                border: Some((palette.hairline, scale)),
+            });
+            painting.colored.push((
+                TextRun {
+                    text: "Ayar ara...",
+                    bounds: to_bounds(Rect {
+                        x: search_rect.x + 12.0,
+                        y: search_rect.y,
+                        width: search_rect.width - 24.0,
+                        height: search_rect.height,
+                    }),
+                    size: 13.0 * scale,
+                    bold: false,
+                    opacity: 0.45,
+                    align: Align::Leading,
+                    font: Font::Text,
+                    even_digits: false,
+                },
+                palette.text_rgb,
+            ));
+        }
+        for control in &view.controls {
+            let bounds = to_bounds(control.bounds);
+            match control.look {
+                Look::Tab {
+                    selected,
+                    compact,
+                    icon,
+                } => {
+                    let fill = if selected {
+                        palette.wash(0.12)
+                    } else {
+                        [0.0; 4]
+                    };
+                    painting.shapes.push(ShapeRun {
+                        bounds,
+                        radius: 8.0 * scale,
+                        fill,
+                        border: None,
+                    });
+                    let icon_rect = if compact {
+                        control.bounds
+                    } else {
+                        Rect {
+                            x: control.bounds.x + 10.0,
+                            y: control.bounds.y,
+                            width: 22.0,
+                            height: control.bounds.height,
+                        }
+                    };
+                    painting.colored.push((
+                        TextRun {
+                            text: icon,
+                            bounds: to_bounds(icon_rect),
+                            size: 15.0 * scale,
+                            bold: false,
+                            opacity: if selected { 0.98 } else { 0.65 },
+                            align: Align::Center,
+                            font: Font::Icons,
+                            even_digits: false,
+                        },
+                        palette.text_rgb,
+                    ));
+                    if !compact {
+                        painting.colored.push((
+                            TextRun {
+                                text: &control.label,
+                                bounds: to_bounds(Rect {
+                                    x: control.bounds.x + 36.0,
+                                    y: control.bounds.y,
+                                    width: (control.bounds.width - 42.0).max(20.0),
+                                    height: control.bounds.height,
+                                }),
+                                size: 13.0 * scale,
+                                bold: selected,
+                                opacity: if selected { 0.96 } else { 0.68 },
+                                align: Align::Leading,
+                                font: Font::Text,
+                                even_digits: false,
+                            },
+                            palette.text_rgb,
+                        ));
+                    }
+                }
+                Look::Choice { selected } => {
+                    painting.shapes.push(ShapeRun {
+                        bounds,
+                        radius: 10.0 * scale,
+                        fill: if selected {
+                            palette.accent
+                        } else {
+                            palette.surface
+                        },
+                        border: (!selected).then_some((palette.hairline, scale)),
+                    });
+                    painting.colored.push((
+                        TextRun {
+                            text: &control.label,
+                            bounds,
+                            size: 13.0 * scale,
+                            bold: selected,
+                            opacity: if selected { 1.0 } else { 0.88 },
+                            align: Align::Center,
+                            font: Font::Text,
+                            even_digits: false,
+                        },
+                        if selected {
+                            [0.08, 0.08, 0.10]
+                        } else {
+                            palette.text_rgb
+                        },
+                    ));
+                }
+                Look::Switch { on } => {
+                    painting.shapes.push(ShapeRun {
+                        bounds,
+                        radius: 10.0 * scale,
+                        fill: palette.surface,
+                        border: Some((palette.hairline, scale)),
+                    });
+                    painting.colored.push((
+                        TextRun {
+                            text: &control.label,
+                            bounds: to_bounds(Rect {
+                                x: control.bounds.x + 14.0,
+                                y: control.bounds.y,
+                                width: control.bounds.width - 74.0,
+                                height: control.bounds.height,
+                            }),
+                            size: 13.5 * scale,
+                            bold: false,
+                            opacity: 0.92,
+                            align: Align::Leading,
+                            font: Font::Text,
+                            even_digits: false,
+                        },
+                        palette.text_rgb,
+                    ));
+                    let track = Rect {
+                        x: control.bounds.x + control.bounds.width - 52.0,
+                        y: control.bounds.y + (control.bounds.height - 22.0) / 2.0,
+                        width: 40.0,
+                        height: 22.0,
+                    };
+                    painting.shapes.push(ShapeRun {
+                        bounds: to_bounds(track),
+                        radius: 11.0 * scale,
+                        fill: if on {
+                            palette.accent
+                        } else {
+                            palette.switch_off
+                        },
+                        border: None,
+                    });
+                    let knob_x = if on { track.x + 21.0 } else { track.x + 3.0 };
+                    painting.shapes.push(ShapeRun {
+                        bounds: to_bounds(Rect {
+                            x: knob_x,
+                            y: track.y + 3.0,
+                            width: 16.0,
+                            height: 16.0,
+                        }),
+                        radius: 8.0 * scale,
+                        fill: palette.knob,
+                        border: None,
+                    });
+                }
+                Look::Button | Look::Step => {
+                    painting.shapes.push(ShapeRun {
+                        bounds,
+                        radius: 10.0 * scale,
+                        fill: palette.surface,
+                        border: Some((palette.hairline, scale)),
+                    });
+                    painting.colored.push((
+                        TextRun {
+                            text: &control.label,
+                            bounds,
+                            size: 13.0 * scale,
+                            bold: false,
+                            opacity: 0.90,
+                            align: Align::Center,
+                            font: Font::Text,
+                            even_digits: false,
+                        },
+                        palette.text_rgb,
+                    ));
+                }
+            }
+        }
+        for label in &view.labels {
+            painting.colored.push((
+                TextRun {
+                    text: &label.text,
+                    bounds: to_bounds(label.bounds),
+                    size: label.size * scale,
+                    bold: label.bold,
+                    opacity: label.opacity,
+                    align: if label.centered {
+                        Align::Center
+                    } else {
+                        Align::Leading
+                    },
+                    font: Font::Text,
+                    even_digits: false,
+                },
+                palette.text_rgb,
+            ));
+        }
+
+        let out = format!(
+            "{}/../../assets/screenshots/settings.png",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        Painter::render_to_png(
+            (client_width * scale).round() as u32,
+            (client_height * scale).round() as u32,
+            palette.background,
+            &painting,
+            &out,
+        )
+        .expect("render settings screenshot");
+    }
+}

@@ -194,7 +194,7 @@ struct DecodedImage {
 /// device would only buy memory use: loading the display driver costs about
 /// 45 MB of private memory, and on hybrid laptops can wake the discrete GPU.
 pub struct Painter {
-    graphics: CompositionGraphicsDevice,
+    graphics: Option<CompositionGraphicsDevice>,
     dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
     /// The last cover, since the expanded view repaints once a second.
@@ -231,12 +231,101 @@ impl Painter {
             let initial_scale =
                 accessibility::text_scale_factor().clamp(1.0, accessibility::ISLAND_MAX_TEXT_SCALE);
             Ok(Self {
-                graphics,
+                graphics: Some(graphics),
                 dwrite,
                 wic,
                 decoded: RefCell::new(None),
                 text_scale: Cell::new(initial_scale),
             })
+        }
+    }
+
+    #[cfg(test)]
+    pub fn render_to_png(
+        width: u32,
+        height: u32,
+        bg: [f32; 4],
+        painting: &Painting,
+        out_path: &str,
+    ) -> Result<()> {
+        use windows::Win32::Foundation::GENERIC_WRITE;
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+        };
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Imaging::{
+            GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad,
+            WICBitmapEncoderNoCache,
+        };
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::core::HSTRING;
+
+        // SAFETY: Initializes STA COM for headless software D2D/WIC rendering to a PNG file.
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let result = (|| -> Result<()> {
+                let d2d: ID2D1Factory1 =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+                let dwrite = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+                let wic: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+                let painter = Self {
+                    graphics: None,
+                    dwrite,
+                    wic: wic.clone(),
+                    decoded: RefCell::new(None),
+                    text_scale: Cell::new(1.0),
+                };
+                let bitmap = wic.CreateBitmap(
+                    width,
+                    height,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )?;
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    ..Default::default()
+                };
+                let target = d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+                let dc: ID2D1DeviceContext = target.cast()?;
+                dc.BeginDraw();
+                dc.Clear(Some(&D2D1_COLOR_F {
+                    r: bg[0],
+                    g: bg[1],
+                    b: bg[2],
+                    a: bg[3],
+                }));
+                painter.draw_on(&dc, painting)?;
+                dc.EndDraw(None, None)?;
+
+                let stream = wic.CreateStream()?;
+                stream.InitializeFromFilename(&HSTRING::from(out_path), GENERIC_WRITE.0)?;
+                let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+                encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+                let mut frame = None;
+                encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+                let frame = frame.ok_or_else(Error::empty)?;
+                frame.Initialize(None)?;
+                frame.SetSize(width, height)?;
+                let mut format = GUID_WICPixelFormat32bppPBGRA;
+                frame.SetPixelFormat(&mut format)?;
+                frame.WriteSource(&bitmap, std::ptr::null())?;
+                frame.Commit()?;
+                encoder.Commit()
+            })();
+            if com {
+                CoUninitialize();
+            }
+            result
         }
     }
 
@@ -250,14 +339,17 @@ impl Painter {
     }
 
     pub fn create_surface(&self, width: f32, height: f32) -> Result<CompositionDrawingSurface> {
-        self.graphics.CreateDrawingSurface(
-            Size {
-                Width: width,
-                Height: height,
-            },
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            DirectXAlphaMode::Premultiplied,
-        )
+        self.graphics
+            .as_ref()
+            .ok_or_else(Error::empty)?
+            .CreateDrawingSurface(
+                Size {
+                    Width: width,
+                    Height: height,
+                },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )
     }
 
     pub fn draw(&self, surface: &CompositionDrawingSurface, painting: &Painting) -> Result<()> {
