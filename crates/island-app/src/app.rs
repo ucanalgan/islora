@@ -5648,6 +5648,7 @@ unsafe extern "system" fn island_proc(
         }
         WM_SYSCOLORCHANGE => {
             with_app(|app| {
+                app.renderer.invalidate_layout();
                 app.apply_material();
                 app.refresh();
                 if let Some(page) = app.settings.as_ref().map(|w| w.state().page) {
@@ -5808,6 +5809,10 @@ unsafe extern "system" fn settings_proc(
                     .as_mut()
                     .map(|window| window.on_size(width, height))
             });
+            return LRESULT(0);
+        }
+        WM_MOVE => {
+            with_app(|app| app.settings.as_ref().map(SettingsWindow::on_move));
             return LRESULT(0);
         }
         WM_DPICHANGED => {

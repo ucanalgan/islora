@@ -878,6 +878,7 @@ impl Renderer {
     pub fn set_metrics(&mut self, scale: f32, window_width: f32) -> Result<()> {
         self.scale = scale;
         self.window_width = window_width;
+        self.fitted = None;
         self.scene = None;
         self.dress_surfaces()?;
         self.snap_to_hidden()

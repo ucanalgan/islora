@@ -504,12 +504,18 @@ impl SettingsWindow {
         self.reconcile_focus();
         self.fit_address_field();
         self.show_search_field();
+        self.sync_uia();
         self.repaint();
+    }
+
+    pub fn on_move(&self) {
+        self.sync_uia();
     }
 
     pub fn on_edit_focus(&mut self, target: Focus) {
         self.focus = Some(target);
         self.ring = false;
+        self.sync_uia();
         self.repaint();
     }
 
@@ -805,6 +811,7 @@ impl SettingsWindow {
         self.reconcile_focus();
         self.fit_address_field();
         self.show_search_field();
+        self.sync_uia();
         self.repaint();
     }
 
