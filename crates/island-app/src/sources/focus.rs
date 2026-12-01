@@ -6,7 +6,10 @@
 //! then. See `island_core::focus` for how the sources are combined.
 
 use std::mem::size_of;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use island_core::focus::{self, ClockFocus, FocusRecord, FocusStatus};
@@ -14,7 +17,7 @@ use windows::ApplicationModel::AppService::{AppServiceConnection, AppServiceConn
 use windows::Foundation::Collections::ValueSet;
 use windows::Foundation::{IPropertyValue, PropertyValue, TypedEventHandler};
 use windows::UI::Shell::FocusSessionManager;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
     REG_NOTIFY_CHANGE_NAME, RRF_RT_REG_BINARY, RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue,
@@ -66,29 +69,33 @@ pub fn start_session(hwnd: HWND, minutes: u64) {
     let link = format!(
         "ms-clock://createfocustimer?skipBreaks=true&isAot=false&force=true&duration={minutes}"
     );
-    std::thread::spawn(move || {
-        unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        }
-        if focus_is_active() {
-            end_and_wait();
-        }
-        if !open_link(&link) {
+    let _ = std::thread::Builder::new()
+        .name("focus-start".into())
+        .spawn(move || {
+            // SAFETY: Initializing WinRT MTA on this dedicated worker thread has no preconditions.
             unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(window as _)),
-                    MSG_FOCUS_REFUSED,
-                    WPARAM(minutes as usize),
-                    LPARAM(0),
-                );
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
             }
-            return;
-        }
-        if wait_for_focus(true) {
-            end_and_wait();
-            open_link(&link);
-        }
-    });
+            if focus_is_active() {
+                end_and_wait();
+            }
+            if !open_link(&link) {
+                // SAFETY: Posting a custom message to the app HWND is thread-safe; Windows ignores invalid handles.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(window as _)),
+                        MSG_FOCUS_REFUSED,
+                        WPARAM(minutes as usize),
+                        LPARAM(0),
+                    );
+                }
+                return;
+            }
+            if wait_for_focus(true) {
+                end_and_wait();
+                open_link(&link);
+            }
+        });
 }
 
 fn focus_is_active() -> bool {
@@ -129,41 +136,66 @@ pub fn end_session() {
 
 /// Handing a link to its app can take a while, which the UI must not wait for.
 fn open_link_later(link: &'static str) {
-    std::thread::spawn(move || {
-        open_link(link);
-    });
+    let _ = std::thread::Builder::new()
+        .name("focus-link".into())
+        .spawn(move || {
+            open_link(link);
+        });
 }
 
 /// Returns whether Windows found an app for it.
 fn open_link(link: &str) -> bool {
+    // SAFETY: `w!("open")` and `HSTRING` are valid NUL-terminated UTF-16 strings for the call duration.
     let result =
         unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_HIDE) };
     // Values up to 32 are error codes.
     result.0 as isize > 32
 }
 
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was opened via `RegOpenKeyExW` and is owned exclusively by this wrapper.
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
 pub struct FocusWatch {
     updates: Receiver<FocusStatus>,
     changed: Option<HANDLE>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl FocusWatch {
     pub fn start(hwnd: HWND) -> Self {
         let (publish, updates) = mpsc::channel();
         let window = hwnd.0 as isize;
+        let stop = Arc::new(AtomicBool::new(false));
+        // SAFETY: Creating an unnamed auto-reset event with default security attributes has no preconditions.
         let changed = unsafe { CreateEventW(None, false, false, None) }.ok();
+        let mut worker = None;
         if let Some(event) = changed {
             let signal = event.0 as isize;
-            let spawned = std::thread::Builder::new()
+            let worker_stop = stop.clone();
+            match std::thread::Builder::new()
                 .name("focus".into())
                 .spawn(move || {
-                    run(window, HANDLE(signal as _), publish);
-                });
-            if let Err(error) = spawned {
-                eprintln!("focus thread failed to start: {error}");
+                    run(window, HANDLE(signal as _), worker_stop, publish);
+                }) {
+                Ok(handle) => worker = Some(handle),
+                Err(error) => eprintln!("focus thread failed to start: {error}"),
             }
         }
-        Self { updates, changed }
+        Self {
+            updates,
+            changed,
+            stop,
+            worker,
+        }
     }
 
     pub fn latest(&self) -> Option<FocusStatus> {
@@ -173,6 +205,7 @@ impl FocusWatch {
     /// Asks for a fresh report even though nothing seems to have changed.
     pub fn recheck(&self) {
         if let Some(changed) = self.changed {
+            // SAFETY: `changed` is a valid event handle owned by `FocusWatch` until `Drop`.
             unsafe {
                 let _ = SetEvent(changed);
             }
@@ -180,14 +213,37 @@ impl FocusWatch {
     }
 }
 
-fn open(path: PCWSTR) -> Option<HKEY> {
-    let mut key = HKEY::default();
-    let access = KEY_READ | KEY_NOTIFY;
-    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path, None, access, &mut key) };
-    status.is_ok().then_some(key)
+impl Drop for FocusWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(changed) = self.changed {
+            // SAFETY: `changed` is still open and valid until after `worker` is joined below.
+            unsafe {
+                let _ = SetEvent(changed);
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(changed) = self.changed.take() {
+            // SAFETY: The worker thread has exited, so no other thread holds or waits on `changed`.
+            unsafe {
+                let _ = CloseHandle(changed);
+            }
+        }
+    }
 }
 
-fn run(window: isize, changed: HANDLE, publish: Sender<FocusStatus>) {
+fn open(path: PCWSTR) -> Option<RegKey> {
+    let mut key = HKEY::default();
+    let access = KEY_READ | KEY_NOTIFY;
+    // SAFETY: `path` is a static NUL-terminated UTF-16 string and `key` is a valid out-pointer.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path, None, access, &mut key) };
+    status.is_ok().then_some(RegKey(key))
+}
+
+fn run(window: isize, changed: HANDLE, stop: Arc<AtomicBool>, publish: Sender<FocusStatus>) {
+    // SAFETY: Initializing WinRT MTA on this dedicated worker thread has no preconditions.
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
@@ -195,53 +251,81 @@ fn run(window: isize, changed: HANDLE, publish: Sender<FocusStatus>) {
     // The official event catches what the record misses, and the other way round.
     let manager = FocusSessionManager::GetDefault().ok();
     let signal = changed.0 as isize;
-    if let Some(manager) = &manager {
-        let _ = manager.IsFocusActiveChanged(
-            &TypedEventHandler::<FocusSessionManager, IInspectable>::new(move |_, _| {
-                unsafe {
-                    let _ = SetEvent(HANDLE(signal as _));
-                }
-                Ok(())
-            }),
-        );
-    }
+    let cb_stop = stop.clone();
+    let token = manager.as_ref().and_then(|manager| {
+        manager
+            .IsFocusActiveChanged(
+                &TypedEventHandler::<FocusSessionManager, IInspectable>::new(move |_, _| {
+                    if !cb_stop.load(Ordering::Acquire) {
+                        // SAFETY: `changed` stays open until `FocusWatch::drop` joins this thread
+                        // after removing the handler below.
+                        unsafe {
+                            let _ = SetEvent(HANDLE(signal as _));
+                        }
+                    }
+                    Ok(())
+                }),
+            )
+            .ok()
+    });
 
-    let mut folder = None;
+    let mut folder: Option<RegKey> = None;
     let mut first = true;
-    loop {
+    while !stop.load(Ordering::Acquire) {
         // The record only exists once a first session has run. Until then a new
         // key in the store is the sign to look again.
-        folder = folder.or_else(|| open(RECORD_FOLDER));
+        if folder.is_none() {
+            folder = open(RECORD_FOLDER);
+        }
         let store = if folder.is_none() { open(STORE) } else { None };
-        let armed = match (folder, store) {
+        let armed = match (folder.as_ref(), store.as_ref()) {
             // Windows replaces the record's key rather than writing into it, so
             // the folder above it is what stays valid to watch.
             (Some(folder), _) => {
                 let filter = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
-                unsafe { RegNotifyChangeKeyValue(folder, true, filter, Some(changed), true) }
+                // SAFETY: `folder.0` and `changed` are valid handles for this asynchronous registration.
+                unsafe { RegNotifyChangeKeyValue(folder.0, true, filter, Some(changed), true) }
             }
-            (None, Some(store)) => unsafe {
-                RegNotifyChangeKeyValue(store, false, REG_NOTIFY_CHANGE_NAME, Some(changed), true)
-            },
-            (None, None) => return,
+            (None, Some(store)) => {
+                // SAFETY: `store.0` and `changed` are valid handles for this asynchronous registration.
+                unsafe {
+                    RegNotifyChangeKeyValue(
+                        store.0,
+                        false,
+                        REG_NOTIFY_CHANGE_NAME,
+                        Some(changed),
+                        true,
+                    )
+                }
+            }
+            (None, None) => break,
         };
         if armed != WIN32_ERROR(0) {
-            return;
+            break;
         }
         if !first {
-            std::thread::sleep(SETTLE);
+            // Interruptible settle delay so shutdown does not stall for 400 ms.
+            // SAFETY: `changed` is a valid event handle.
+            unsafe {
+                WaitForSingleObject(changed, SETTLE.as_millis() as u32);
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
         }
         if publish.send(read_status(first)).is_err() {
-            return;
+            break;
         }
         first = false;
+        // SAFETY: Posting to the app window and waiting on `changed` are safe; `store` drops at loop end.
         unsafe {
             let _ = PostMessageW(Some(HWND(window as _)), MSG_FOCUS, WPARAM(0), LPARAM(0));
             WaitForSingleObject(changed, INFINITE);
-            if let Some(store) = store {
-                let _ = RegCloseKey(store);
-            }
         }
+    }
+
+    if let (Some(manager), Some(token)) = (manager, token) {
+        let _ = manager.RemoveIsFocusActiveChanged(token);
     }
 }
 
@@ -265,6 +349,7 @@ fn ask_clock() -> Option<ClockFocus> {
     let asking = std::thread::Builder::new()
         .name("focus clock".into())
         .spawn(move || {
+            // SAFETY: Initializing WinRT MTA on this dedicated worker thread has no preconditions.
             unsafe {
                 let _ = RoInitialize(RO_INIT_MULTITHREADED);
             }
@@ -278,9 +363,10 @@ fn read_record() -> Option<FocusRecord> {
     let key = open(RECORD)?;
     let mut record = [0_u8; 1024];
     let mut size = size_of::<[u8; 1024]>() as u32;
+    // SAFETY: `key.0` is an open registry key and `record` has length `size` bytes.
     let status = unsafe {
         RegGetValueW(
-            key,
+            key.0,
             None,
             w!("Data"),
             RRF_RT_REG_BINARY,
@@ -289,9 +375,6 @@ fn read_record() -> Option<FocusRecord> {
             Some(&mut size),
         )
     };
-    unsafe {
-        let _ = RegCloseKey(key);
-    }
     if status != WIN32_ERROR(0) {
         return None;
     }
@@ -317,4 +400,35 @@ fn clock_state() -> Result<Option<ClockFocus>> {
         .cast::<IPropertyValue>()?
         .GetString()?;
     Ok(focus::parse_clock_state(&json.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reg_key_and_stop_event_lifecycle_is_clean() {
+        // SAFETY: Creating an unnamed auto-reset event for testing has no preconditions.
+        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let raw = event.0 as isize;
+        let worker = std::thread::spawn(move || {
+            // SAFETY: `event` stays open until after `worker.join()`.
+            unsafe {
+                WaitForSingleObject(HANDLE(raw as _), INFINITE);
+            }
+            worker_stop.load(Ordering::Acquire)
+        });
+        stop.store(true, Ordering::Release);
+        // SAFETY: `event` is still valid.
+        unsafe {
+            let _ = SetEvent(event);
+        }
+        assert!(worker.join().unwrap());
+        // SAFETY: Worker has exited; `event` is closed once.
+        unsafe {
+            let _ = CloseHandle(event);
+        }
+    }
 }

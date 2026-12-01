@@ -17,9 +17,10 @@ use island_core::drop::{
 use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
+use island_core::indicator::{cpu_percent, memory_percent};
 use island_core::layout::{
-    QUICK_SHORTCUT, TIMER_PRESETS, WaveStyle, on_event_hide, on_home_shortcut, on_progress_bar,
-    on_settings_shortcut, preset_at, progress_fraction,
+    QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
+    on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
 };
 use island_core::media::{RepeatMode, Sides};
 use island_core::notifications::{Notice, NotificationQueue};
@@ -30,24 +31,27 @@ use island_core::quick_controls::{
 use island_core::transfer::{NUDGE_MS, Stage, Transfer, WAIT_MS};
 use island_core::{
     Activity, CalendarState, FocusView, Frame, FullscreenWatch, Icon, Indicator, Island,
-    IslandStyle, Kind, Material, MediaButton, MediaSnapshot, Millis, PanelView, Pill, Presentation,
-    ProgressStyle, StartMode, Suppression, SystemTracker, TaskLayout, TimerButton, Upcoming,
+    IslandStyle, Kind, LoadTracker, Material, MediaButton, MediaSnapshot, Millis, PanelView, Pill,
+    Presentation, ProgressStyle, StartMode, Suppression, SystemTracker, TaskLayout, TimerButton,
+    Upcoming,
 };
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::SystemInformation::{
+    GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetSystemTimes};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TME_CANCEL, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -60,9 +64,10 @@ use crate::platform::settings_window::{
     self, MSG_OPEN_SETTINGS, MSG_SETTINGS_CLOSED, SettingsWindow,
 };
 use crate::platform::tray::{self, Command, MSG_TRAY, Tray};
+use crate::platform::uia::{self, A11yNode, A11yRole, MSG_UIA_INVOKE, UiaHost};
 use crate::platform::window::{self, Placement};
-use crate::platform::{autostart, drop_target, hotkey, native_osd, settings, shell};
-use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveMotion};
+use crate::platform::{accessibility, autostart, drop_target, hotkey, native_osd, settings, shell};
+use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveConfig, WaveMotion};
 use crate::sources::audio::{AudioWatch, DEVICE_MICROPHONE, MSG_AUDIO_DEVICE};
 use crate::sources::bluetooth::BluetoothWatch;
 use crate::sources::calendar::{CalendarSource, CalendarUpdate, MSG_CALENDAR, unix_now};
@@ -76,7 +81,8 @@ use crate::sources::imaging::{Imaging, MSG_IMAGING, Made};
 use crate::sources::keys::KeyEvent;
 use crate::sources::media::{MSG_MEDIA, MediaSource};
 use crate::sources::notifications::{
-    MSG_NOTIFICATIONS, NotificationSource, Update as NotificationUpdate,
+    Health as NotificationHealth, MSG_NOTIFICATIONS, NotificationSource,
+    Update as NotificationUpdate,
 };
 use crate::sources::power::{self, PowerEvent, PowerWatch};
 use crate::sources::privacy::{CameraWatch, MSG_CAMERA};
@@ -104,6 +110,7 @@ const TIMER_FULLSCREEN: usize = 12;
 const TIMER_DRAG_LEAVE: usize = 13;
 const TIMER_SCREEN_CLIP: usize = 14;
 const TIMER_RAISE: usize = 15;
+const TIMER_LOAD: usize = 16;
 
 /// When the pill looks settled. The compositor's own completion event only
 /// fires about 1.2 s after an animation starts, long after it visibly stopped.
@@ -122,6 +129,8 @@ const DEMO_STEPS: u32 = 11;
 const INDICATOR_DEMO_STEP_MS: u32 = 1_500;
 /// Running time only needs repainting while it is on screen, once a second.
 const MEDIA_TICK_MS: u32 = 1_000;
+/// Throttled CPU/RAM check interval, armed only while at least one is enabled.
+const LOAD_SAMPLE_MS: u32 = 5_000;
 const USER_TIMER_MINIMUM_MS: Millis = 10;
 /// A waking laptop reconnects by itself, which needs no announcing.
 const NETWORK_QUIET_AFTER_WAKE_MS: Millis = 20_000;
@@ -168,8 +177,66 @@ thread_local! {
 
 /// Runs `f` on the app unless it is already borrowed. Win32 delivers some
 /// messages synchronously from inside calls the app itself makes.
+enum PendingFileDialog {
+    Export {
+        owner: HWND,
+        default_name: String,
+        json: String,
+    },
+    Import {
+        owner: HWND,
+    },
+}
+
+thread_local! {
+    static PENDING_FILE_DIALOG: RefCell<Option<PendingFileDialog>> = const { RefCell::new(None) };
+}
+
+fn queue_file_dialog(dialog: PendingFileDialog) {
+    PENDING_FILE_DIALOG.with(|slot| *slot.borrow_mut() = Some(dialog));
+}
+
+fn flush_pending_file_dialog() {
+    let pending = PENDING_FILE_DIALOG.with(|slot| slot.borrow_mut().take());
+    let Some(dialog) = pending else {
+        return;
+    };
+    match dialog {
+        PendingFileDialog::Export {
+            owner,
+            default_name,
+            json,
+        } => {
+            if let Some(path) = crate::platform::file_dialog::pick_save_json(owner, &default_name) {
+                let outcome = std::fs::write(&path, json.as_bytes());
+                with_app(|app| app.finish_backup_export(outcome));
+            }
+        }
+        PendingFileDialog::Import { owner } => {
+            if let Some(path) = crate::platform::file_dialog::pick_open_json(owner) {
+                let outcome = read_bounded_backup(&path);
+                with_app(|app| app.prepare_backup_import(outcome));
+            }
+        }
+    }
+}
+
+fn read_bounded_backup(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let limit = (island_core::backup::MAX_BACKUP_BYTES + 1) as u64;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+    let result = APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f));
+    if result.is_some() {
+        settings::flush_pending_errors();
+        flush_pending_file_dialog();
+    }
+    result
 }
 
 /// What the expanded pill shows, which decides what a click on it means.
@@ -198,31 +265,55 @@ impl OpenView {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreviewRestore {
+    material: Material,
+    style: IslandStyle,
+    preferences: island_core::presentation::PresentationPreferences,
+    wave_style: WaveStyle,
+    wave_shape: WaveShape,
+    wave_pattern: WavePattern,
+    task_layout: TaskLayout,
+    progress_style: ProgressStyle,
+}
+
 struct App {
     /// The startup migration report, taken once; the settings status (2C-4 S3) reads it.
     migration_report: Option<MigrationReport>,
     island_window: HWND,
+    island_uia: UiaHost,
     edge_window: HWND,
     placement: Placement,
     selected_monitor: Option<String>,
     island: Island,
     renderer: Renderer,
-    tray: Tray,
-    _presence: Presence,
+    tray: Option<Tray>,
+    presence: Option<Presence>,
     native_osd: Option<native_osd::NativeOsd>,
+    suppress_native_osd: bool,
     fullscreen: FullscreenWatch,
     /// Whether the island is out of the way for a full screen app right now.
     out_for_fullscreen: bool,
     /// Only there while open, so that it costs nothing the rest of the time.
     settings: Option<SettingsWindow>,
+    settings_theme: island_core::settings::SettingsTheme,
+    last_settings_page: Page,
+    last_settings_bounds: Option<island_core::settings::WindowBounds>,
+    preview_restore: Option<PreviewRestore>,
+    search_query: String,
+    backup_note: Option<String>,
+    pending_import: Option<(island_core::backup::PortableBackup, String)>,
     /// What the user chose, which Energy Saver can overrule for a while.
     material: Material,
     preferences: island_core::presentation::PresentationPreferences,
     sound_wave: bool,
     reduced_motion: bool,
+    visible_idle: bool,
     quick_timeout: u64,
     wave_still: bool,
     wave_style: WaveStyle,
+    wave_shape: WaveShape,
+    wave_pattern: WavePattern,
     battery_saver: bool,
     media: MediaSource,
     calendar: CalendarSource,
@@ -245,7 +336,10 @@ struct App {
     muted_apps: Vec<String>,
     notification_queue: NotificationQueue,
     notification_source: Option<NotificationSource>,
-    active_notification: Option<(Notice, Millis)>,
+    active_notification: Option<Notice>,
+    notification_note: Option<&'static str>,
+    confirm_action: Option<Action>,
+    escape_warned_calendar: bool,
     shown_notification: bool,
     /// Until when news about the network is left unsaid.
     network_quiet_until: Millis,
@@ -260,6 +354,8 @@ struct App {
     /// One preset step in milliseconds. Tests shorten it from minutes to seconds.
     preset_unit: Millis,
     tracker: SystemTracker,
+    load_tracker: LoadTracker,
+    cpu_sample: Option<(u64, u64, u64)>,
     indicators: Receiver<Indicator>,
     audio: Option<AudioWatch>,
     _power: Option<PowerWatch>,
@@ -355,18 +451,25 @@ pub fn run() -> Result<()> {
     )?;
     let sound_wave = stored_sound_wave();
     let reduced_motion = stored_reduced_motion();
+    let visible_idle = stored_visible_idle();
     let quick_timeout = stored_quick_timeout();
     render::set_reduced_motion(reduced_motion);
     let wave_still = argument_after("--wave").as_deref() == Some("still");
     let wave_style = stored_wave_style();
+    let wave_shape = stored_wave_shape();
+    let wave_pattern = stored_wave_pattern();
     let wave_motion = selected_wave_motion(sound_wave, false, wave_still || reduced_motion);
     let mut renderer = Renderer::new(
         island_window,
         placement.scale,
         placement.width,
         placement.style,
-        wave_motion,
-        wave_style,
+        WaveConfig {
+            motion: wave_motion,
+            style: wave_style,
+            shape: wave_shape,
+            pattern: wave_pattern,
+        },
     )?;
     let preferences = stored_preferences();
     renderer.set_preferences(preferences);
@@ -374,14 +477,15 @@ pub fn run() -> Result<()> {
     if !hotkey::register(island_window) {
         eprintln!("no global shortcut available, only the top edge will open the island");
     }
-    let tray = Tray::add(island_window)?;
-    let presence = Presence::start(island_window)?;
+    let tray = optional("system tray", Tray::add(island_window));
+    let presence = optional("fullscreen presence", Presence::start(island_window));
     let notices_off = stored_notices_off();
     let windows_notifications =
         stored_windows_notifications() && !std::env::args().any(|a| a == "--no-real-notices");
     // The shell uses one host for both levels, while brightness event delivery
     // is not guaranteed for every display. Leave Windows' fallback available.
-    let native_osd = optional("Windows level flyout", native_osd::NativeOsd::start(false));
+    let suppress_native_osd = stored_suppress_native_osd();
+    let native_osd = None;
 
     let mut island = Island::new();
     if std::env::args().any(|a| a == "--local-timers") {
@@ -393,7 +497,7 @@ pub fn run() -> Result<()> {
     let reported = fullscreen::fullscreen_now();
     let mut fullscreen_watch = FullscreenWatch::default();
     fullscreen_watch.report(reported, fullscreen::covers_island(island_window));
-    island.set_suppressed(Suppression::Fullscreen, fullscreen_watch.active());
+    island.set_suppressed(Suppression::Fullscreen, fullscreen_watch.active(), 0);
     if !fullscreen_watch.active() {
         window::show(edge_window);
     }
@@ -427,24 +531,36 @@ pub fn run() -> Result<()> {
     let mut app = App {
         migration_report,
         island_window,
+        island_uia: UiaHost::new(island_window, "Islora", "IsloraIslandRoot"),
         edge_window,
         placement,
         selected_monitor,
         island,
         renderer,
         tray,
-        _presence: presence,
+        presence,
         native_osd,
+        suppress_native_osd,
         fullscreen: fullscreen_watch,
         out_for_fullscreen: fullscreen_watch.active(),
         settings: None,
+        settings_theme: stored_settings_theme(),
+        last_settings_page: Page::default(),
+        last_settings_bounds: None,
+        preview_restore: None,
+        search_query: String::new(),
+        backup_note: None,
+        pending_import: None,
         material: stored_material(),
         preferences,
         sound_wave,
         reduced_motion,
+        visible_idle,
         quick_timeout,
         wave_still,
         wave_style,
+        wave_shape,
+        wave_pattern,
         battery_saver: false,
         media: MediaSource::start(island_window, started, argument_after("--only-session")),
         calendar: CalendarSource::start(
@@ -476,6 +592,9 @@ pub fn run() -> Result<()> {
                     .ok()
             }),
         active_notification: None,
+        notification_note: None,
+        confirm_action: None,
+        escape_warned_calendar: false,
         shown_notification: false,
         network_quiet_until: 0,
         clipboard_quiet_until: 0,
@@ -487,6 +606,8 @@ pub fn run() -> Result<()> {
             60_000
         },
         tracker,
+        load_tracker: LoadTracker::default(),
+        cpu_sample: None,
         indicators,
         audio,
         _power: None,
@@ -524,11 +645,18 @@ pub fn run() -> Result<()> {
         indicator_demo_step: None,
     };
     app.apply_material();
+    app.island.set_visible_idle(app.visible_idle);
+    app.sync_load_timer();
+    app.update_native_osd();
     app.notification_queue.set_muted(app.muted_apps.clone());
+    app.notification_queue
+        .set_high_priority(stored_high_priority_apps());
+    app.notification_queue
+        .set_private_apps(stored_private_apps());
     if let Some(notice) = startup_notice {
         let now = app.now();
         app.island
-            .upsert(config_notice::startup_activity(notice, now));
+            .upsert_at(config_notice::startup_activity(notice, now), now);
         app.refresh();
     }
     if std::env::args().any(|a| a == "--demo-quick-controls") {
@@ -547,8 +675,8 @@ pub fn run() -> Result<()> {
         };
         let mut activity = notice.activity(now);
         activity.expires_at = Some(now + 30_000);
-        app.active_notification = Some((notice, now + 30_000));
-        app.island.upsert(activity);
+        app.active_notification = Some(notice);
+        app.island.upsert_at(activity, now);
         app.refresh();
     }
     if std::env::args().any(|a| a == "--demo") {
@@ -638,6 +766,37 @@ fn report_after_reload(
     }
 }
 
+/// Keeps the active external notification aligned with the island scheduler.
+/// While the island is suppressed, incoming notifications wait in the queue.
+/// Returns true when a new notification was upserted into the island.
+fn sync_external_notification(
+    island: &mut Island,
+    queue: &mut NotificationQueue,
+    active: &mut Option<Notice>,
+    now: Millis,
+) -> bool {
+    let suppressed = island.is_suppressed();
+    queue.advance(now, suppressed);
+    if active.is_some() && !island.contains(Kind::ExternalNotification) {
+        *active = None;
+    }
+    if active.is_some() || suppressed || island.contains(Kind::ExternalNotification) {
+        return false;
+    }
+    let Some(queued) = queue.pop_at(now, false) else {
+        return false;
+    };
+    let activity = queued.activity(now);
+    *active = Some(queued.notice);
+    island.upsert_at(activity, now);
+    true
+}
+
+fn clear_external_notification(island: &mut Island, active: &mut Option<Notice>) {
+    *active = None;
+    island.remove(Kind::ExternalNotification);
+}
+
 impl App {
     fn now(&self) -> Millis {
         self.started.elapsed().as_millis() as Millis
@@ -647,15 +806,17 @@ impl App {
     /// its next deadline. This is the only path that changes what is shown.
     fn refresh(&mut self) {
         let now = self.now();
-        if self
-            .active_notification
-            .as_ref()
-            .is_some_and(|(_, until)| now >= *until)
-        {
-            self.active_notification = None;
-            self.show_next_notification(now);
+        let mut frame = self.island.frame(now);
+        if sync_external_notification(
+            &mut self.island,
+            &mut self.notification_queue,
+            &mut self.active_notification,
+            now,
+        ) {
+            let chime = frame.chime;
+            frame = self.island.frame(now);
+            frame.chime |= chime;
         }
-        let frame = self.island.frame(now);
         if self.island.quick_controls().is_none()
             && let Some(previous) = self.quick_previous_window.take()
         {
@@ -673,10 +834,17 @@ impl App {
         if let Err(error) = self.present(&frame, now) {
             eprintln!("present failed: {error}");
         }
+        self.sync_island_uia(&frame, now);
         self.arm_wake(frame.wake_at, now);
         self.arm_media_tick(&frame);
         self.arm_clock_tick(&frame);
         if frame.chime {
+            if let Some(activity) = frame.activity.as_ref()
+                && !activity.title.is_empty()
+            {
+                self.island_uia
+                    .announce("islora.completion", &activity.title, true);
+            }
             unsafe {
                 let _ = MessageBeep(MB_ICONASTERISK);
             }
@@ -849,6 +1017,7 @@ impl App {
                 self.look_again_for_fullscreen();
                 self.apply_fullscreen();
             }
+            TIMER_LOAD => self.sample_system_load(),
             _ => {}
         }
     }
@@ -874,9 +1043,9 @@ impl App {
     }
 
     fn finish_hiding(&mut self) {
+        self.clear_pointer_hover();
         window::hide(self.island_window);
         self.window_visible = false;
-        self.pointer_inside = false;
         if let Err(error) = self.renderer.release_content() {
             eprintln!("release failed: {error}");
         }
@@ -904,10 +1073,9 @@ impl App {
             return;
         }
         if self.shown_notification {
-            if let Some((notice, _)) = self.active_notification.take() {
+            if let Some(notice) = self.active_notification.clone() {
                 shell::launch_app(notice.app_id, notice.title);
-                self.island.remove(Kind::ExternalNotification);
-                self.show_next_notification(now);
+                clear_external_notification(&mut self.island, &mut self.active_notification);
                 self.refresh();
             }
             return;
@@ -1107,6 +1275,16 @@ impl App {
         if let Some(controls) = self.island.quick_controls_mut() {
             controls.touch(now);
         }
+        if quick_controls::PRIVACY_BOUNDS.contains(x, y) {
+            let privacy = !self.notification_queue.privacy_mode();
+            self.notification_queue.set_privacy_mode(privacy);
+            self.island.set_quick_privacy(privacy);
+            if privacy && self.active_notification.is_some() {
+                clear_external_notification(&mut self.island, &mut self.active_notification);
+            }
+            self.refresh();
+            return;
+        }
         if quick_controls::SETTINGS_BOUNDS.contains(x, y) {
             self.island.close_views();
             self.refresh();
@@ -1167,7 +1345,7 @@ impl App {
                     self.island.close_views();
                     self.refresh();
                     self.open_settings();
-                    self.on_settings_action(Action::Open(Page::Calendar));
+                    self.on_settings_action(Action::Open(Page::Activities));
                     return;
                 }
             }
@@ -1257,6 +1435,7 @@ impl App {
                         targets.extend(StartMode::ALL.into_iter().map(QuickTarget::TimerMode));
                     }
                     targets.extend((0..4).map(QuickTarget::TimerPreset));
+                    targets.push(QuickTarget::Privacy);
                     targets.push(QuickTarget::Settings);
                     targets
                 }
@@ -1265,6 +1444,7 @@ impl App {
                     if self.island.quick_calendar().state == CalendarState::NotSet {
                         targets.push(QuickTarget::CalendarSetup);
                     }
+                    targets.push(QuickTarget::Privacy);
                     targets.push(QuickTarget::Settings);
                     targets
                 }
@@ -1273,12 +1453,14 @@ impl App {
                     if self.island.quick_volume().is_some() {
                         targets.push(QuickTarget::Mute);
                     }
+                    targets.push(QuickTarget::Privacy);
                     targets.push(QuickTarget::Settings);
                     targets
                 }
                 QuickPage::Brightness => vec![
                     QuickTarget::Back,
                     QuickTarget::Slider,
+                    QuickTarget::Privacy,
                     QuickTarget::Settings,
                 ],
             };
@@ -1287,6 +1469,7 @@ impl App {
                 controls.move_focus_in(&targets, forward, now);
             }
             self.refresh();
+            self.island_uia.notify_focus_changed();
             return;
         }
         if !matches!(key, VK_RETURN | VK_SPACE) {
@@ -1300,6 +1483,10 @@ impl App {
                     bounds.y + bounds.height / 2.0,
                 ))
             }
+            Some(QuickTarget::Privacy) => Some((
+                quick_controls::PRIVACY_BOUNDS.x + 10.0,
+                quick_controls::PRIVACY_BOUNDS.y + 10.0,
+            )),
             Some(QuickTarget::Settings) => Some((
                 quick_controls::SETTINGS_BOUNDS.x + 10.0,
                 quick_controls::SETTINGS_BOUNDS.y + 10.0,
@@ -1546,8 +1733,7 @@ impl App {
             let focused = matches!(view, FocusView::Running { .. } | FocusView::Open);
             self.notification_queue.set_focus(focused);
             if focused {
-                self.active_notification = None;
-                self.island.remove(Kind::ExternalNotification);
+                clear_external_notification(&mut self.island, &mut self.active_notification);
             }
         }
         self.island.set_focus(view, now);
@@ -1558,37 +1744,58 @@ impl App {
         let Some(source) = &self.notification_source else {
             return;
         };
+        let now = self.now();
+        let suppressed = self.island.is_suppressed();
         let updates: Vec<_> = source.updates().collect();
+        let mut health_changed = false;
         for update in updates {
             match update {
                 NotificationUpdate::Seed(ids) => self.notification_queue.seed(ids),
-                NotificationUpdate::Added(notice) => self.notification_queue.add(notice),
+                NotificationUpdate::Added(notice) => {
+                    self.notification_queue.add_at(notice, now, suppressed)
+                }
                 NotificationUpdate::Removed(id) => {
                     self.notification_queue.remove(id);
                     if self
                         .active_notification
                         .as_ref()
-                        .is_some_and(|(notice, _)| notice.id == id)
+                        .is_some_and(|notice| notice.id == id)
                     {
-                        self.active_notification = None;
-                        self.island.remove(Kind::ExternalNotification);
+                        clear_external_notification(
+                            &mut self.island,
+                            &mut self.active_notification,
+                        );
+                    }
+                }
+                NotificationUpdate::Health(health) => {
+                    let note = match health {
+                        NotificationHealth::Ok => None,
+                        NotificationHealth::AccessDenied => Some(
+                            "Windows bildirim erişimi reddedildi — Windows Ayarları'ndan izin verin",
+                        ),
+                        NotificationHealth::WorkerFailed => {
+                            Some("Bildirim dinleyicisi durdu — kapatıp yeniden açmayı deneyin")
+                        }
+                    };
+                    if self.notification_note != note {
+                        self.notification_note = note;
+                        health_changed = true;
+                    }
+                }
+                NotificationUpdate::Dnd(dnd) => {
+                    self.notification_queue.set_dnd(dnd);
+                    if dnd {
+                        clear_external_notification(
+                            &mut self.island,
+                            &mut self.active_notification,
+                        );
                     }
                 }
             }
         }
-        self.show_next_notification(self.now());
         self.refresh();
-    }
-
-    fn show_next_notification(&mut self, now: Millis) {
-        if self.active_notification.is_some() {
-            return;
-        }
-        if let Some(notice) = self.notification_queue.pop() {
-            let activity = notice.activity(now);
-            let until = activity.expires_at.unwrap_or(now);
-            self.active_notification = Some((notice, until));
-            self.island.upsert(activity);
+        if health_changed {
+            self.sync_settings_window();
         }
     }
 
@@ -1596,20 +1803,23 @@ impl App {
         if !self.shown_notification {
             return;
         }
-        let Some((notice, until)) = self.active_notification.take() else {
+        let Some(app_id) = self
+            .active_notification
+            .as_ref()
+            .map(|notice| notice.app_id.clone())
+        else {
             return;
         };
-        if !self.muted_apps.contains(&notice.app_id) {
+        if !self.muted_apps.contains(&app_id) {
             let previous = self.muted_apps.clone();
             let previous_queue = self.notification_queue.clone();
-            self.muted_apps.push(notice.app_id.clone());
+            self.muted_apps.push(app_id);
             self.notification_queue.set_muted(self.muted_apps.clone());
             if !settings::persist_or_rollback("muted_apps", &self.muted_apps.join(","), || {
                 self.muted_apps = previous;
                 self.notification_queue = previous_queue;
                 true
             }) {
-                self.active_notification = Some((notice, until));
                 if config_store::take_reload_request() {
                     self.reload();
                 }
@@ -1621,8 +1831,7 @@ impl App {
                 self.reload();
             }
         }
-        self.island.remove(Kind::ExternalNotification);
-        self.show_next_notification(self.now());
+        clear_external_notification(&mut self.island, &mut self.active_notification);
         self.refresh();
         self.sync_settings_window();
     }
@@ -1709,6 +1918,7 @@ impl App {
     }
 
     fn reload(&mut self) {
+        self.preview_restore = None;
         let outcome = config_store::reload();
         self.migration_report = report_after_reload(self.migration_report.take(), &outcome);
         apply_settings(&mut self.island);
@@ -1732,6 +1942,10 @@ impl App {
         );
         self.muted_apps = stored_muted_apps();
         self.notification_queue.set_muted(self.muted_apps.clone());
+        self.notification_queue
+            .set_high_priority(stored_high_priority_apps());
+        self.notification_queue
+            .set_private_apps(stored_private_apps());
         let wanted_notifications = stored_windows_notifications() && !self.quiet;
         if wanted_notifications != self.windows_notifications {
             self.windows_notifications = wanted_notifications;
@@ -1744,21 +1958,34 @@ impl App {
                 });
             if !wanted_notifications {
                 self.notification_queue.clear();
-                self.active_notification = None;
-                self.island.remove(Kind::ExternalNotification);
+                self.notification_note = None;
+                clear_external_notification(&mut self.island, &mut self.active_notification);
             }
         }
+        self.suppress_native_osd = stored_suppress_native_osd();
         self.update_native_osd();
+        self.sync_load_timer();
         self.calendar.set_address(calendar_address());
         self.sound_wave = stored_sound_wave();
         self.reduced_motion = stored_reduced_motion();
+        self.visible_idle = stored_visible_idle();
+        self.island.set_visible_idle(self.visible_idle);
         self.quick_timeout = stored_quick_timeout();
         render::set_reduced_motion(self.reduced_motion);
         self.wave_style = stored_wave_style();
         if let Err(error) = self.renderer.set_wave_style(self.wave_style) {
             eprintln!("wave style failed: {error}");
         }
+        self.wave_shape = stored_wave_shape();
+        if let Err(error) = self.renderer.set_wave_shape(self.wave_shape) {
+            eprintln!("wave shape failed: {error}");
+        }
+        self.wave_pattern = stored_wave_pattern();
+        if let Err(error) = self.renderer.set_wave_pattern(self.wave_pattern) {
+            eprintln!("wave pattern failed: {error}");
+        }
         self.apply_wave();
+        self.settings_theme = stored_settings_theme();
         self.material = stored_material();
         self.apply_material();
         self.set_style(stored_style());
@@ -1767,9 +1994,8 @@ impl App {
 
     /// Puts the chosen material on, unless Windows has a reason against it now.
     fn apply_material(&mut self) {
-        let material = self
-            .material
-            .in_effect(tray::transparency_is_on(), self.battery_saver);
+        let transparency = tray::transparency_is_on() && !accessibility::is_high_contrast();
+        let material = self.material.in_effect(transparency, self.battery_saver);
         if let Err(error) = self.renderer.set_material(material) {
             eprintln!("material failed: {error}");
         }
@@ -1783,17 +2009,25 @@ impl App {
         let address = config_store::text()
             .and_then(|text| config::read_value(&text, "calendar_ics_url"))
             .unwrap_or_default();
+        let hidden_away = std::env::args().any(|a| a == "--settings-offscreen");
+        if !hidden_away && self.last_settings_bounds.is_none() {
+            let (saved_page, saved_bounds) = load_settings_window_state();
+            if let Some(saved_page) = saved_page {
+                self.last_settings_page = saved_page;
+            }
+            self.last_settings_bounds = saved_bounds;
+        }
         let page = argument_after("--settings-page")
             .and_then(|page| page.parse::<usize>().ok())
             .and_then(|page| Page::ALL.get(page).copied())
-            .unwrap_or_default();
-        let hidden_away = std::env::args().any(|a| a == "--settings-offscreen");
+            .unwrap_or(self.last_settings_page);
         let state = self.settings_state(page);
         match SettingsWindow::open(
             self.island_window,
             Some(settings_proc),
             state,
             &address,
+            self.last_settings_bounds,
             hidden_away,
         ) {
             Ok(window) => self.settings = Some(window),
@@ -1804,6 +2038,7 @@ impl App {
     fn settings_state(&self, page: Page) -> SettingsState {
         SettingsState {
             page,
+            settings_theme: self.settings_theme,
             material: self.material,
             preferences: self.preferences,
             style: self.placement.style,
@@ -1812,9 +2047,13 @@ impl App {
             monitor_label: self.monitor_label(),
             sound_wave: self.sound_wave,
             reduced_motion: self.reduced_motion,
+            visible_idle: self.visible_idle,
+            suppress_native_osd: self.suppress_native_osd,
             quick_timeout: self.quick_timeout,
             battery_saver: self.battery_saver,
             wave_style: self.wave_style,
+            wave_shape: self.wave_shape,
+            wave_pattern: self.wave_pattern,
             notices_off: self.notices_off.clone(),
             windows_notifications: self.windows_notifications,
             focus_hides_notifications: self.focus_hides_notifications,
@@ -1824,6 +2063,16 @@ impl App {
             autostart: autostart::is_on(),
             demo_running: self.demo_step.is_some(),
             calendar_note: None,
+            notification_note: self.notification_note,
+            confirm_action: self.confirm_action,
+            overrides: self.override_badges(),
+            search_query: self.search_query.clone(),
+            health: self.health_state(),
+            backup_note: self.backup_note.clone(),
+            import_preview: self
+                .pending_import
+                .as_ref()
+                .map(|(_, summary)| summary.clone()),
             config_status: config_store::snapshot()
                 .and_then(|s| {
                     config_notice::status(
@@ -1866,15 +2115,343 @@ impl App {
         }
     }
 
+    fn health_state(&self) -> island_core::settings::HealthState {
+        use crate::config_notice::ConfigStatus;
+        use island_core::settings::HealthState;
+        let Some(snapshot) = config_store::snapshot() else {
+            return HealthState::ReadOnly;
+        };
+        let status = config_notice::status(
+            self.migration_report.as_ref(),
+            snapshot.mode(),
+            snapshot.writes_allowed(),
+        );
+        match status {
+            Some(ConfigStatus::Recovery | ConfigStatus::MigrationFailed) => {
+                HealthState::RecoveryRequired
+            }
+            Some(ConfigStatus::ReadOnly | ConfigStatus::RestartNeeded) => HealthState::ReadOnly,
+            Some(ConfigStatus::Legacy) => HealthState::Limited,
+            None if snapshot.writes_allowed() => HealthState::Healthy,
+            None => HealthState::ReadOnly,
+        }
+    }
+
+    fn on_settings_search_changed(&mut self) {
+        let Some(query) = self.settings.as_ref().map(SettingsWindow::search_text) else {
+            return;
+        };
+        if query == self.search_query {
+            return;
+        }
+        self.clear_settings_preview();
+        self.search_query = query;
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
+    fn finish_backup_export(&mut self, outcome: std::io::Result<()>) {
+        self.backup_note = Some(match outcome {
+            Ok(()) => "Yedek başarıyla dışa aktarıldı (takvim adresi dahil edilmedi).".to_owned(),
+            Err(_) => "Yedek dosyası yazılamadı.".to_owned(),
+        });
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
+    fn prepare_backup_import(&mut self, outcome: std::io::Result<Vec<u8>>) {
+        self.pending_import = None;
+        match outcome {
+            Err(_) => {
+                self.backup_note = Some("Yedek dosyası okunamadı.".to_owned());
+            }
+            Ok(bytes) => match island_core::backup::parse_and_verify(&bytes) {
+                Ok(backup) => {
+                    let current = config_store::text().unwrap_or_default();
+                    let preview = island_core::backup::preview_merge(&current, &backup);
+                    let summary = format!(
+                        "Önizleme: {} eklenecek, {} değişecek, {} aynı (takvim adresi korunur)",
+                        preview.added_count(),
+                        preview.changed_count(),
+                        preview.unchanged_count(),
+                    );
+                    self.backup_note = None;
+                    self.pending_import = Some((backup, summary));
+                }
+                Err(err) => {
+                    use island_core::backup::BackupError;
+                    let msg = match err {
+                        BackupError::Oversized(_) => "Yedek dosyası çok büyük (en fazla 64 KB).",
+                        BackupError::InvalidJson(_) | BackupError::MissingField(_) => {
+                            "Geçersiz JSON yedek dosyası."
+                        }
+                        BackupError::UnsupportedFutureVersion(_) => {
+                            "Bu yedek sürümü desteklenmiyor."
+                        }
+                        BackupError::IntegrityMismatch => {
+                            "Yedek bütünlük doğrulaması (SHA-256) başarısız."
+                        }
+                        BackupError::UnsupportedKey(_) => {
+                            "Yedek desteklenmeyen veya taşınamaz bir anahtar içeriyor."
+                        }
+                        BackupError::InvalidValue(_) => {
+                            "Yedek geçersiz veya yasaklı karakter içeren bir değer barındırıyor."
+                        }
+                    };
+                    self.backup_note = Some(msg.to_owned());
+                }
+            },
+        }
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
+    fn on_settings_escape(&mut self) -> bool {
+        let Some(window) = &mut self.settings else {
+            return true;
+        };
+        if window.search_has_focus() || !self.search_query.is_empty() {
+            self.search_query.clear();
+            window.clear_search();
+            window.leave_search_focus();
+            let page = window.state().page;
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+            return false;
+        }
+        if window.address_has_focus() {
+            window.leave_address_focus();
+            self.escape_warned_calendar = false;
+            return false;
+        }
+        let page = window.state().page;
+        if page.has_address_field() {
+            let typed = window.address();
+            let saved = calendar_address().unwrap_or_default();
+            if typed != saved && !self.escape_warned_calendar {
+                self.escape_warned_calendar = true;
+                let state = SettingsState {
+                    calendar_note: Some(
+                        "Kaydedilmemiş takvim adresi var; kapatmak için tekrar Esc'ye basın",
+                    ),
+                    ..self.settings_state(page)
+                };
+                if let Some(window) = &mut self.settings {
+                    window.update(state);
+                }
+                return false;
+            }
+        }
+        self.confirm_action = None;
+        self.escape_warned_calendar = false;
+        true
+    }
+
+    fn override_badges(&self) -> crate::settings_view::OverrideBadges {
+        use island_core::settings::{RuntimeContext, Settings, preference_source};
+        let text = config_store::text().unwrap_or_default();
+        let parsed = Settings::read(&text);
+        let ctx = RuntimeContext {
+            energy_saver: self.battery_saver,
+            reduced_motion: self.reduced_motion,
+            force_wave_still: self.wave_still,
+            transparency_disabled: !tray::transparency_is_on(),
+        };
+        let material_constrained = parsed.material(ctx).constraint.is_some();
+        let wave_constrained = parsed
+            .wave(ctx)
+            .constraint
+            .is_some_and(|c| c != island_core::settings::Constraint::WaveDisabled);
+        crate::settings_view::OverrideBadges {
+            material: preference_source(parsed.appearance.material.is_some(), material_constrained),
+            island_style: preference_source(parsed.appearance.island_style.is_some(), false),
+            settings_theme: preference_source(parsed.appearance.settings_theme.is_some(), false),
+            indicator_style: preference_source(parsed.indicators.indicator_style.is_some(), false),
+            media_layout: preference_source(parsed.music.media_layout.is_some(), false),
+            sound_wave: preference_source(parsed.music.sound_wave.is_some(), wave_constrained),
+            wave_shape: preference_source(parsed.music.wave_shape.is_some(), false),
+            wave_pattern: preference_source(parsed.music.wave_pattern.is_some(), false),
+            wave_style: preference_source(parsed.music.wave_style.is_some(), false),
+            task_layout: preference_source(parsed.activities.task_layout.is_some(), false),
+            progress_style: preference_source(parsed.activities.progress_style.is_some(), false),
+            quick_timeout: preference_source(
+                parsed.quick_controls.timeout_seconds.is_some(),
+                false,
+            ),
+        }
+    }
+
+    fn apply_visual_state(&mut self, state: PreviewRestore) {
+        self.material = state.material;
+        self.apply_material();
+        if self.placement.style != state.style {
+            self.set_style(state.style);
+        }
+        self.preferences = state.preferences;
+        self.renderer.set_preferences(state.preferences);
+        self.wave_style = state.wave_style;
+        let _ = self.renderer.set_wave_style(state.wave_style);
+        self.wave_shape = state.wave_shape;
+        let _ = self.renderer.set_wave_shape(state.wave_shape);
+        self.wave_pattern = state.wave_pattern;
+        let _ = self.renderer.set_wave_pattern(state.wave_pattern);
+        self.task_layout = state.task_layout;
+        self.island.set_task_layout(state.task_layout);
+        self.progress_style = state.progress_style;
+        self.island.set_progress_style(state.progress_style);
+        self.refresh();
+    }
+
+    fn restore_settings_preview_visuals(&mut self) -> bool {
+        if let Some(saved) = self.preview_restore.take() {
+            self.apply_visual_state(saved);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_settings_preview(&mut self) {
+        if self.restore_settings_preview_visuals()
+            && let Some(page) = self.settings.as_ref().map(|w| w.state().page)
+        {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
+    fn on_settings_hover(&mut self, hovered: Option<Action>) {
+        let is_previewable = matches!(
+            hovered,
+            Some(
+                Action::Material(_)
+                    | Action::Style(_)
+                    | Action::IndicatorStyle(_)
+                    | Action::MediaLayout(_)
+                    | Action::WaveStyle(_)
+                    | Action::WaveShape(_)
+                    | Action::WavePattern(_)
+                    | Action::Layout(_)
+                    | Action::Progress(_)
+            )
+        );
+        if !is_previewable {
+            self.clear_settings_preview();
+            return;
+        }
+        let base = *self.preview_restore.get_or_insert(PreviewRestore {
+            material: self.material,
+            style: self.placement.style,
+            preferences: self.preferences,
+            wave_style: self.wave_style,
+            wave_shape: self.wave_shape,
+            wave_pattern: self.wave_pattern,
+            task_layout: self.task_layout,
+            progress_style: self.progress_style,
+        });
+        let mut candidate = base;
+        match hovered.unwrap() {
+            Action::Material(m) => candidate.material = m,
+            Action::Style(s) => candidate.style = s,
+            Action::IndicatorStyle(i) => candidate.preferences.indicator_style = i,
+            Action::MediaLayout(l) => candidate.preferences.media_layout = l,
+            Action::WaveStyle(w) => candidate.wave_style = w,
+            Action::WaveShape(w) => candidate.wave_shape = w,
+            Action::WavePattern(w) => candidate.wave_pattern = w,
+            Action::Layout(l) => candidate.task_layout = l,
+            Action::Progress(p) => candidate.progress_style = p,
+            _ => return,
+        }
+        self.apply_visual_state(candidate);
+        if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
+        }
+    }
+
     /// Every change takes effect at once, and the window then shows what is true.
     fn on_settings_action(&mut self, action: Action) {
+        self.clear_settings_preview();
         let Some(mut page) = self.settings.as_ref().map(|window| window.state().page) else {
             return;
         };
         let mut calendar_note = None;
+        self.escape_warned_calendar = false;
+        if self.confirm_action.is_some() && self.confirm_action != Some(action) {
+            self.confirm_action = None;
+        }
         match action {
-            Action::Open(chosen) => page = chosen,
+            Action::Open(chosen) => {
+                page = chosen;
+                self.last_settings_page = chosen;
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    if let Some(window) = &mut self.settings {
+                        window.clear_search();
+                    }
+                }
+            }
+            Action::SearchJump { section, .. } => {
+                page = Page::from_section(section);
+                self.last_settings_page = page;
+                self.search_query.clear();
+                if let Some(window) = &mut self.settings {
+                    window.clear_search();
+                    window.leave_search_focus();
+                }
+            }
+            Action::ClearSearch => {
+                self.search_query.clear();
+                if let Some(window) = &mut self.settings {
+                    window.clear_search();
+                    window.leave_search_focus();
+                }
+            }
             Action::Material(material) => self.choose_material(material),
+            Action::SettingsTheme(theme) => {
+                let previous = self.settings_theme;
+                self.settings_theme = theme;
+                settings::persist_or_rollback("settings_theme", theme.setting(), || {
+                    self.settings_theme = previous;
+                    true
+                });
+            }
+            Action::SuppressNativeOsd => {
+                let previous = self.suppress_native_osd;
+                self.suppress_native_osd = !self.suppress_native_osd;
+                self.update_native_osd();
+                settings::persist_or_rollback(
+                    "suppress_native_osd",
+                    if self.suppress_native_osd {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    || {
+                        self.suppress_native_osd = previous;
+                        self.update_native_osd();
+                        true
+                    },
+                );
+            }
             Action::IndicatorStyle(style) => {
                 let previous = self.preferences;
                 self.preferences.indicator_style = style;
@@ -1977,6 +2554,21 @@ impl App {
                     });
                 }
             }
+            Action::VisibleIdle => {
+                let previous = self.visible_idle;
+                self.visible_idle = !self.visible_idle;
+                self.island.set_visible_idle(self.visible_idle);
+                settings::persist_or_rollback(
+                    "visible_idle",
+                    if self.visible_idle { "on" } else { "off" },
+                    || {
+                        self.visible_idle = previous;
+                        self.island.set_visible_idle(previous);
+                        true
+                    },
+                );
+                self.refresh();
+            }
             Action::QuickTimeout { next } => {
                 let choices = config::QUICK_TIMEOUTS;
                 let current = choices
@@ -2022,6 +2614,52 @@ impl App {
                     });
                 }
             },
+            Action::WaveShape(shape) => match self.renderer.set_wave_shape(shape) {
+                Ok(()) => {
+                    let previous = self.wave_shape;
+                    self.wave_shape = shape;
+                    settings::persist_or_rollback("wave_shape", shape.setting(), || {
+                        if self.renderer.set_wave_shape(previous).is_ok() {
+                            self.wave_shape = previous;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                Err(error) => {
+                    eprintln!("wave shape failed: {error}");
+                    let restored = self.renderer.set_wave_shape(self.wave_shape).is_ok();
+                    settings::report_error(if restored {
+                        "Dalga şekli uygulanamadı; önceki şekil geri yüklendi."
+                    } else {
+                        "Dalga şekli uygulanamadı ve önceki şekil geri yüklenemedi. Ayarı kontrol edin."
+                    });
+                }
+            },
+            Action::WavePattern(pattern) => match self.renderer.set_wave_pattern(pattern) {
+                Ok(()) => {
+                    let previous = self.wave_pattern;
+                    self.wave_pattern = pattern;
+                    settings::persist_or_rollback("wave_pattern", pattern.setting(), || {
+                        if self.renderer.set_wave_pattern(previous).is_ok() {
+                            self.wave_pattern = previous;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                Err(error) => {
+                    eprintln!("wave pattern failed: {error}");
+                    let restored = self.renderer.set_wave_pattern(self.wave_pattern).is_ok();
+                    settings::report_error(if restored {
+                        "Dalga deseni uygulanamadı; önceki desen geri yüklendi."
+                    } else {
+                        "Dalga deseni uygulanamadı ve önceki desen geri yüklenemedi. Ayarı kontrol edin."
+                    });
+                }
+            },
             Action::Notice(index) => self.toggle_notice(NOTICES[index].0),
             Action::WindowsNotifications => {
                 if !self.windows_notifications {
@@ -2059,8 +2697,11 @@ impl App {
                         true
                     }) {
                         self.notification_queue.clear();
-                        self.active_notification = None;
-                        self.island.remove(Kind::ExternalNotification);
+                        self.notification_note = None;
+                        clear_external_notification(
+                            &mut self.island,
+                            &mut self.active_notification,
+                        );
                         self.refresh();
                     }
                 }
@@ -2090,15 +2731,20 @@ impl App {
                 );
             }
             Action::ClearMutedApps => {
-                let previous = self.muted_apps.clone();
-                let previous_queue = self.notification_queue.clone();
-                self.muted_apps.clear();
-                self.notification_queue.set_muted(Vec::new());
-                settings::persist_or_rollback("muted_apps", "", || {
-                    self.muted_apps = previous;
-                    self.notification_queue = previous_queue;
-                    true
-                });
+                if self.confirm_action != Some(Action::ClearMutedApps) {
+                    self.confirm_action = Some(Action::ClearMutedApps);
+                } else {
+                    self.confirm_action = None;
+                    let previous = self.muted_apps.clone();
+                    let previous_queue = self.notification_queue.clone();
+                    self.muted_apps.clear();
+                    self.notification_queue.set_muted(Vec::new());
+                    settings::persist_or_rollback("muted_apps", "", || {
+                        self.muted_apps = previous;
+                        self.notification_queue = previous_queue;
+                        true
+                    });
+                }
             }
             Action::Preset { index, longer } => {
                 let mut presets = self.island.presets();
@@ -2135,6 +2781,69 @@ impl App {
             Action::Demo => self.toggle_demo(),
             Action::Reload => self.reload(),
             Action::EditFile => settings::open_in_editor(),
+            Action::ExportBackup => {
+                let owner = self
+                    .settings
+                    .as_ref()
+                    .map_or(self.island_window, SettingsWindow::hwnd);
+                let default_name = crate::platform::file_dialog::backup_filename();
+                let current = config_store::text().unwrap_or_default();
+                let json = island_core::backup::export_json(&current);
+                queue_file_dialog(PendingFileDialog::Export {
+                    owner,
+                    default_name,
+                    json,
+                });
+            }
+            Action::ImportBackup => {
+                let owner = self
+                    .settings
+                    .as_ref()
+                    .map_or(self.island_window, SettingsWindow::hwnd);
+                queue_file_dialog(PendingFileDialog::Import { owner });
+            }
+            Action::ConfirmImport => {
+                if let Some((backup, _)) = self.pending_import.take() {
+                    if settings::transform_or_report(|text| {
+                        island_core::backup::apply_merge(text, &backup)
+                    }) {
+                        self.reload();
+                        self.backup_note = Some("Yedek içe aktarıldı.".to_owned());
+                    } else {
+                        self.backup_note =
+                            Some("Yedek uygulanamadı; mevcut ayarlar korundu.".to_owned());
+                    }
+                }
+            }
+            Action::CancelImport => {
+                self.pending_import = None;
+                self.backup_note = Some("İçe aktarma iptal edildi.".to_owned());
+            }
+            Action::ResetFeature(feature) => {
+                if self.confirm_action != Some(action) {
+                    self.confirm_action = Some(action);
+                } else {
+                    self.confirm_action = None;
+                    if settings::transform_or_report(|text| {
+                        island_core::settings::reset_feature(text, feature)
+                    }) {
+                        self.reload();
+                    }
+                }
+            }
+            Action::ResetAll => {
+                if self.confirm_action != Some(action) {
+                    self.confirm_action = Some(action);
+                } else {
+                    self.confirm_action = None;
+                    if settings::transform_or_report(island_core::settings::reset_all) {
+                        if autostart::is_on() {
+                            let _ = autostart::set(false);
+                        }
+                        self.reload();
+                    }
+                }
+            }
             Action::Quit => {
                 unsafe {
                     let _ = DestroyWindow(self.island_window);
@@ -2260,12 +2969,15 @@ impl App {
     fn toggle_notice(&mut self, name: &str) {
         let previous = self.notices_off.clone();
         self.notices_off = toggled_notice(&self.notices_off, name);
+        self.suppress_native_osd = stored_suppress_native_osd();
         self.update_native_osd();
+        self.sync_load_timer();
         self.island
             .set_track_notices(!self.is_turned_off("track_change"));
         settings::persist_or_rollback("notices_off", &self.notices_off.join(", "), || {
             self.notices_off = previous;
             self.update_native_osd();
+            self.sync_load_timer();
             self.island
                 .set_track_notices(!self.is_turned_off("track_change"));
             true
@@ -2273,9 +2985,57 @@ impl App {
         self.on_camera();
     }
 
-    fn update_native_osd(&self) {
-        if let Some(osd) = &self.native_osd {
-            osd.set_enabled(false);
+    fn sync_load_timer(&mut self) {
+        let want_cpu = !self.quiet && !self.is_turned_off("cpu");
+        let want_mem = !self.quiet && !self.is_turned_off("memory");
+        if want_cpu || want_mem {
+            if want_cpu && self.cpu_sample.is_none() {
+                self.cpu_sample = read_cpu_times();
+            }
+            self.set_timer(TIMER_LOAD, LOAD_SAMPLE_MS);
+        } else {
+            self.cancel_timer(TIMER_LOAD);
+            self.cpu_sample = None;
+        }
+    }
+
+    fn sample_system_load(&mut self) {
+        let cpu = if !self.is_turned_off("cpu") {
+            let current = read_cpu_times();
+            let usage = match (self.cpu_sample, current) {
+                (Some((pi, pk, pu)), Some((i, k, u))) => cpu_percent(pi, pk, pu, i, k, u),
+                _ => None,
+            };
+            self.cpu_sample = current;
+            usage
+        } else {
+            self.cpu_sample = None;
+            None
+        };
+        let memory = if !self.is_turned_off("memory") {
+            read_memory_percent()
+        } else {
+            None
+        };
+        for indicator in self.load_tracker.update(cpu, memory) {
+            self.show_indicator(indicator);
+        }
+    }
+
+    fn update_native_osd(&mut self) {
+        let want = !self.quiet
+            && self.suppress_native_osd
+            && !self.is_turned_off("volume")
+            && !self.is_turned_off("brightness");
+        if want {
+            if self.native_osd.is_none() {
+                self.native_osd = optional(
+                    "Windows level flyout",
+                    native_osd::NativeOsd::start_guarded(),
+                );
+            }
+        } else {
+            self.native_osd = None;
         }
     }
 
@@ -2362,6 +3122,7 @@ impl App {
 
     /// Brings the pill back from nothing, after a change to how it is placed.
     fn reappear(&mut self) {
+        self.clear_pointer_hover();
         self.shown = Presentation::Hidden;
         self.window_visible = false;
         window::hide(self.island_window);
@@ -2425,6 +3186,11 @@ impl App {
 
     /// The pointer may have left during the drag without the island hearing.
     fn settle_hover(&mut self) {
+        if self.island.is_suppressed() || !self.window_visible || self.shown == Presentation::Hidden
+        {
+            self.clear_pointer_hover();
+            return;
+        }
         let mut cursor = POINT::default();
         let inside = unsafe {
             GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == self.island_window
@@ -2616,7 +3382,7 @@ impl App {
         if (loopback || prints_address())
             && let Ok(sharing) = &started
         {
-            eprintln!("sharing at {}", sharing.url);
+            eprintln!("sharing listening on {}", sharing.endpoint());
         }
         let Some((sharing, code)) = started.ok().and_then(|sharing| {
             let code = QrMatrix::encode(&sharing.url)?;
@@ -2758,7 +3524,7 @@ impl App {
         match ready {
             Some((sharing, download, join)) => {
                 if prints_address() {
-                    eprintln!("direct network {network} sharing at {}", sharing.url);
+                    eprintln!("direct sharing listening on {}", sharing.endpoint());
                 }
                 self.island.transfer_direct_ready(join, network, download);
                 self.sharing = Some(sharing);
@@ -2784,7 +3550,7 @@ impl App {
         match ready {
             Some((download, sharing)) => {
                 if prints_address() {
-                    eprintln!("hotspot sharing at {}", sharing.url);
+                    eprintln!("hotspot sharing listening on {}", sharing.endpoint());
                 }
                 self.island
                     .transfer_hotspot(download, "Mobil etkin nokta".into());
@@ -2880,16 +3646,19 @@ impl App {
                                 Some(reason) => format!("{} · {reason}", file_name(first)),
                                 None => file_name(first).to_owned(),
                             };
-                            self.island.upsert(Activity {
-                                title,
-                                detail,
-                                icon: Some(Icon::Convert),
-                                preview: done.preview.clone(),
-                                file: Some(first.clone()),
-                                reveal: true,
-                                expires_at: Some(now + CONVERTED_MS),
-                                ..Activity::new(Kind::Notification)
-                            });
+                            self.island.upsert_at(
+                                Activity {
+                                    title,
+                                    detail,
+                                    icon: Some(Icon::Convert),
+                                    preview: done.preview.clone(),
+                                    file: Some(first.clone()),
+                                    reveal: true,
+                                    expires_at: Some(now + CONVERTED_MS),
+                                    ..Activity::new(Kind::Notification)
+                                },
+                                now,
+                            );
                             self.converted = done.outputs;
                         }
                         None => {
@@ -2906,18 +3675,256 @@ impl App {
 
     fn notify(&mut self, title: &str, detail: &str, icon: Icon) {
         let now = self.now();
-        self.island.upsert(Activity {
-            title: title.to_owned(),
-            detail: detail.to_owned(),
-            icon: Some(icon),
-            expires_at: Some(now + NOTIFICATION_MS),
-            ..Activity::new(Kind::Notification)
-        });
+        self.island.upsert_at(
+            Activity {
+                title: title.to_owned(),
+                detail: detail.to_owned(),
+                icon: Some(icon),
+                expires_at: Some(now + NOTIFICATION_MS),
+                ..Activity::new(Kind::Notification)
+            },
+            now,
+        );
+        let announcement = if detail.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}. {detail}")
+        };
+        let assertive = matches!(icon, Icon::Warning | Icon::BatteryLow);
+        self.island_uia
+            .announce("islora.notice", &announcement, assertive);
+        if let Some(window) = &self.settings {
+            window.announce("islora.settings.notice", &announcement, assertive);
+        }
         self.refresh();
     }
 
+    fn quick_controls_targets(&self, page: QuickPage, modes_offered: bool) -> Vec<QuickTarget> {
+        match page {
+            QuickPage::Main => QuickTarget::ALL.to_vec(),
+            QuickPage::Timer => {
+                let mut targets = vec![QuickTarget::Back];
+                if modes_offered {
+                    targets.extend(StartMode::ALL.into_iter().map(QuickTarget::TimerMode));
+                }
+                targets.extend((0..4).map(QuickTarget::TimerPreset));
+                targets.push(QuickTarget::Privacy);
+                targets.push(QuickTarget::Settings);
+                targets
+            }
+            QuickPage::Calendar => {
+                let mut targets = vec![QuickTarget::Back];
+                if self.island.quick_calendar().state == CalendarState::NotSet {
+                    targets.push(QuickTarget::CalendarSetup);
+                }
+                targets.push(QuickTarget::Privacy);
+                targets.push(QuickTarget::Settings);
+                targets
+            }
+            QuickPage::Volume => {
+                let mut targets = vec![QuickTarget::Back, QuickTarget::Slider];
+                if self.island.quick_volume().is_some() {
+                    targets.push(QuickTarget::Mute);
+                }
+                targets.push(QuickTarget::Privacy);
+                targets.push(QuickTarget::Settings);
+                targets
+            }
+            QuickPage::Brightness => vec![
+                QuickTarget::Back,
+                QuickTarget::Slider,
+                QuickTarget::Privacy,
+                QuickTarget::Settings,
+            ],
+        }
+    }
+
+    fn quick_target_bounds(target: QuickTarget) -> Option<island_core::geometry::Rect> {
+        match target {
+            QuickTarget::Control(control) => Some(control.bounds()),
+            QuickTarget::Privacy => Some(quick_controls::PRIVACY_BOUNDS),
+            QuickTarget::Settings => Some(quick_controls::SETTINGS_BOUNDS),
+            QuickTarget::Back => Some(quick_controls::BACK_BOUNDS),
+            QuickTarget::Slider => Some(quick_controls::SLIDER_BOUNDS),
+            QuickTarget::Mute => Some(quick_controls::MUTE_BOUNDS),
+            QuickTarget::CalendarSetup => Some(quick_controls::CALENDAR_SETUP_BOUNDS),
+            QuickTarget::TimerMode(mode) => Some(quick_controls::timer_mode_bounds(mode)),
+            QuickTarget::TimerPreset(index) => quick_controls::timer_preset_bounds(index as usize),
+        }
+    }
+
+    fn sync_island_uia(&self, frame: &Frame, _now: Millis) {
+        if let Some(PanelView::QuickControls(view)) = &frame.panel {
+            let targets = self.quick_controls_targets(view.page, view.modes_offered);
+            let focused = self.island.quick_controls().and_then(|c| c.focused);
+            let scale = self.placement.scale;
+            let mut nodes = Vec::with_capacity(targets.len());
+            for (idx, target) in targets.into_iter().enumerate() {
+                let Some(rect) = Self::quick_target_bounds(target) else {
+                    continue;
+                };
+                let (left, top, width, height) = uia::dip_rect_to_screen(
+                    self.island_window,
+                    scale,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                );
+                let (name, role, toggled, value_text) = match target {
+                    QuickTarget::Control(QuickControl::Wifi) => (
+                        "Wi-Fi".to_owned(),
+                        A11yRole::Switch,
+                        Some(view.wifi == quick_controls::RadioState::On),
+                        None,
+                    ),
+                    QuickTarget::Control(QuickControl::Bluetooth) => (
+                        "Bluetooth".to_owned(),
+                        A11yRole::Switch,
+                        Some(view.bluetooth == quick_controls::RadioState::On),
+                        None,
+                    ),
+                    QuickTarget::Control(QuickControl::Volume) => (
+                        "Ses düzeyi".to_owned(),
+                        A11yRole::Button,
+                        None,
+                        view.volume.map(|(pct, _)| format!("%{pct}")),
+                    ),
+                    QuickTarget::Control(QuickControl::Brightness) => (
+                        "Parlaklık".to_owned(),
+                        A11yRole::Button,
+                        None,
+                        view.brightness.map(|pct| format!("%{pct}")),
+                    ),
+                    QuickTarget::Control(QuickControl::Timer) => {
+                        ("Zamanlayıcı".to_owned(), A11yRole::Button, None, None)
+                    }
+                    QuickTarget::Control(QuickControl::Calendar) => {
+                        ("Takvim".to_owned(), A11yRole::Button, None, None)
+                    }
+                    QuickTarget::Privacy => (
+                        "Gizlilik modu".to_owned(),
+                        A11yRole::Switch,
+                        Some(view.privacy),
+                        None,
+                    ),
+                    QuickTarget::Settings => ("Ayarlar".to_owned(), A11yRole::Button, None, None),
+                    QuickTarget::Back => ("Geri".to_owned(), A11yRole::Button, None, None),
+                    QuickTarget::Slider => {
+                        let (label, value) = match view.page {
+                            QuickPage::Volume => (
+                                "Ses kaydırıcısı",
+                                view.volume.map(|(pct, _)| format!("%{pct}")),
+                            ),
+                            QuickPage::Brightness => (
+                                "Parlaklık kaydırıcısı",
+                                view.brightness.map(|pct| format!("%{pct}")),
+                            ),
+                            _ => ("Kaydırıcı", None),
+                        };
+                        (label.to_owned(), A11yRole::Slider, None, value)
+                    }
+                    QuickTarget::Mute => (
+                        "Sessize al".to_owned(),
+                        A11yRole::Switch,
+                        view.volume.map(|(_, muted)| muted),
+                        None,
+                    ),
+                    QuickTarget::CalendarSetup => {
+                        ("Takvim ayarla".to_owned(), A11yRole::Button, None, None)
+                    }
+                    QuickTarget::TimerMode(mode) => (
+                        match mode {
+                            StartMode::Timer => "Sayaç".to_owned(),
+                            StartMode::Focus => "Odak".to_owned(),
+                        },
+                        A11yRole::TabItem,
+                        Some(view.mode == mode),
+                        None,
+                    ),
+                    QuickTarget::TimerPreset(index) => {
+                        let mins = view.presets.get(index as usize).copied().unwrap_or(0);
+                        (format!("{mins} dakika"), A11yRole::Button, None, None)
+                    }
+                };
+                nodes.push(A11yNode {
+                    runtime_id: idx as i32 + 1,
+                    automation_id: format!("qc_{}", idx + 1),
+                    name,
+                    role,
+                    left,
+                    top,
+                    width,
+                    height,
+                    enabled: true,
+                    focused: focused == Some(target),
+                    toggled,
+                    value_text,
+                });
+            }
+            self.island_uia.update_nodes(nodes);
+        } else if uia::clients_listening() {
+            let mut nodes = Vec::new();
+            if let Some(activity) = frame.activity.as_ref().filter(|a| !a.title.is_empty()) {
+                let (left, top, width, height) = uia::dip_rect_to_screen(
+                    self.island_window,
+                    self.placement.scale,
+                    0.0,
+                    0.0,
+                    quick_controls::PANEL_WIDTH,
+                    48.0,
+                );
+                nodes.push(A11yNode {
+                    runtime_id: 1,
+                    automation_id: "island_status".into(),
+                    name: activity.title.clone(),
+                    role: A11yRole::Text,
+                    left,
+                    top,
+                    width,
+                    height,
+                    enabled: true,
+                    focused: false,
+                    toggled: None,
+                    value_text: (!activity.detail.is_empty()).then(|| activity.detail.clone()),
+                });
+            }
+            self.island_uia.update_nodes(nodes);
+        } else {
+            self.island_uia.update_nodes(Vec::new());
+        }
+    }
+
+    fn on_island_uia_invoke(&mut self, runtime_id: i32) {
+        let now = self.now();
+        let Some(PanelView::QuickControls(view)) = self.island.frame(now).panel else {
+            return;
+        };
+        let targets = self.quick_controls_targets(view.page, view.modes_offered);
+        let Some(index) = runtime_id
+            .checked_sub(1)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return;
+        };
+        let Some(&target) = targets.get(index) else {
+            return;
+        };
+        if let Some(rect) = Self::quick_target_bounds(target) {
+            self.on_quick_controls_click(
+                rect.x + rect.width / 2.0,
+                rect.y + rect.height / 2.0,
+                now,
+            );
+        }
+    }
+
     fn track_pointer(&mut self) {
-        if self.pointer_inside {
+        if self.pointer_inside
+            || self.island.is_suppressed()
+            || !self.window_visible
+            || self.shown == Presentation::Hidden
+        {
             return;
         }
         self.pointer_inside = true;
@@ -2934,7 +3941,31 @@ impl App {
         self.refresh();
     }
 
+    fn clear_pointer_hover(&mut self) {
+        if self.pointer_inside {
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_CANCEL | TME_LEAVE,
+                hwndTrack: self.island_window,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tracking);
+            }
+        }
+        self.pointer_inside = false;
+        self.island.clear_hover(self.now());
+    }
+
     fn on_pointer_left(&mut self) {
+        if self.island.is_suppressed() || !self.window_visible || self.shown == Presentation::Hidden
+        {
+            self.clear_pointer_hover();
+            return;
+        }
+        if !self.pointer_inside {
+            return;
+        }
         self.pointer_inside = false;
         if self.scrub.is_some() {
             return;
@@ -2955,6 +3986,11 @@ impl App {
                     self.island.set_quick_volume(Some((percent, muted)));
                     quick_updated = true;
                     self.tracker.volume_changed(percent, muted)
+                }
+                Indicator::Brightness { percent } => {
+                    self.island.set_quick_brightness(Some(percent.min(100)));
+                    quick_updated = true;
+                    Some(Indicator::Brightness { percent })
                 }
                 Indicator::Microphone { muted } => self.tracker.microphone_changed(muted),
                 other if other.is_about_network() && self.now() < self.network_quiet_until => None,
@@ -2977,7 +4013,14 @@ impl App {
         let indicator = match event {
             PowerEvent::Source { on_battery } => self.tracker.power_source_changed(on_battery),
             PowerEvent::Battery(percent) => self.tracker.battery_changed(percent),
-            PowerEvent::Brightness(percent) => self.tracker.brightness_changed(percent, now),
+            PowerEvent::Brightness(percent) => {
+                self.island.set_quick_brightness(Some(percent.min(100)));
+                let shown = self.tracker.brightness_changed(percent, now);
+                if shown.is_none() && self.island.quick_controls().is_some() {
+                    self.refresh();
+                }
+                shown
+            }
             PowerEvent::Saver { source, on } => {
                 let indicator = self.tracker.saver_changed(source, on, now);
                 self.battery_saver = self.tracker.saver_on();
@@ -3013,14 +4056,20 @@ impl App {
             eprintln!("{} ms: {indicator:?}", self.now());
         }
         let is_volume = matches!(&indicator, Indicator::Volume { .. });
-        let mut activity = indicator.into_activity(self.now());
+        let is_low_battery = matches!(&indicator, Indicator::LowBattery { .. });
+        let now = self.now();
+        let mut activity = indicator.into_activity(now);
         if is_volume
             && let Some(name) = self.tracker.audio_output()
             && let Some(context) = &mut activity.indicator_context
         {
             context.subtitle = Some(name.to_owned());
         }
-        self.island.upsert(activity);
+        if is_low_battery {
+            self.island.refresh_low_battery(activity, now);
+        } else {
+            self.island.upsert_at(activity, now);
+        }
         self.refresh();
     }
 
@@ -3185,7 +4234,12 @@ impl App {
             return;
         }
         self.out_for_fullscreen = active;
-        self.island.set_suppressed(Suppression::Fullscreen, active);
+        let now = self.now();
+        self.island
+            .set_suppressed(Suppression::Fullscreen, active, now);
+        if active {
+            self.clear_pointer_hover();
+        }
         if active {
             window::hide(self.edge_window);
         } else {
@@ -3195,7 +4249,17 @@ impl App {
     }
 
     fn set_suppressed(&mut self, reason: Suppression, active: bool) {
-        self.island.set_suppressed(reason, active);
+        let now = self.now();
+        if reason == Suppression::SessionLocked {
+            self.notification_queue.set_session_locked(active);
+            if active && self.active_notification.is_some() {
+                clear_external_notification(&mut self.island, &mut self.active_notification);
+            }
+        }
+        self.island.set_suppressed(reason, active, now);
+        if active {
+            self.clear_pointer_hover();
+        }
         self.refresh();
     }
 
@@ -3337,15 +4401,18 @@ impl App {
                 }
             }
             12 => {
-                self.island.upsert(Activity {
-                    title: "Dönüştürüldü".into(),
-                    detail: "Kapadokya.png".into(),
-                    icon: Some(Icon::Convert),
-                    file: Some(r"C:\Demo\Kapadokya.png".into()),
-                    reveal: true,
-                    expires_at: Some(now + 60_000),
-                    ..Activity::new(Kind::Notification)
-                });
+                self.island.upsert_at(
+                    Activity {
+                        title: "Dönüştürüldü".into(),
+                        detail: "Kapadokya.png".into(),
+                        icon: Some(Icon::Convert),
+                        file: Some(r"C:\Demo\Kapadokya.png".into()),
+                        reveal: true,
+                        expires_at: Some(now + 60_000),
+                        ..Activity::new(Kind::Notification)
+                    },
+                    now,
+                );
             }
             14 => {
                 // A browser video: no tracks to skip, so the sides jump instead.
@@ -3542,6 +4609,27 @@ fn monitor_count() -> u32 {
     unsafe { GetSystemMetrics(SM_CMONITORS) as u32 }
 }
 
+fn filetime_u64(time: FILETIME) -> u64 {
+    ((time.dwHighDateTime as u64) << 32) | (time.dwLowDateTime as u64)
+}
+
+fn read_cpu_times() -> Option<(u64, u64, u64)> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()? };
+    Some((filetime_u64(idle), filetime_u64(kernel), filetime_u64(user)))
+}
+
+fn read_memory_percent() -> Option<u8> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut status).ok()? };
+    memory_percent(status.ullTotalPhys, status.ullAvailPhys)
+}
+
 fn stored_notices_off() -> Vec<String> {
     config_store::text().map_or_else(Vec::new, |text| config::read_notices_off(&text))
 }
@@ -3565,8 +4653,20 @@ fn stored_focus_hides_notifications() -> bool {
 }
 
 fn stored_muted_apps() -> Vec<String> {
+    stored_app_list("muted_apps")
+}
+
+fn stored_high_priority_apps() -> Vec<String> {
+    stored_app_list("high_priority_apps")
+}
+
+fn stored_private_apps() -> Vec<String> {
+    stored_app_list("private_apps")
+}
+
+fn stored_app_list(key: &str) -> Vec<String> {
     config_store::text()
-        .and_then(|text| config::read_value(&text, "muted_apps"))
+        .and_then(|text| config::read_value(&text, key))
         .map_or_else(Vec::new, |value| {
             value
                 .split(',')
@@ -3656,6 +4756,98 @@ fn stored_reduced_motion() -> bool {
     })
 }
 
+fn stored_visible_idle() -> bool {
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .appearance
+            .visible_idle()
+    })
+}
+
+fn stored_suppress_native_osd() -> bool {
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .indicators
+            .suppress_native_osd()
+    })
+}
+
+fn stored_settings_theme() -> island_core::settings::SettingsTheme {
+    config_store::text().map_or_else(island_core::settings::SettingsTheme::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .appearance
+            .settings_theme()
+    })
+}
+
+fn settings_window_state_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("Islora")
+            .join("settings_window.txt"),
+    )
+}
+
+fn load_settings_window_state() -> (Option<Page>, Option<island_core::settings::WindowBounds>) {
+    let Some(path) = settings_window_state_path() else {
+        return (None, None);
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut page = None;
+    let mut x = None;
+    let mut y = None;
+    let mut width = None;
+    let mut height = None;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
+            match k.trim() {
+                "page" => page = Page::from_id(v),
+                "x" => x = v.parse::<i32>().ok(),
+                "y" => y = v.parse::<i32>().ok(),
+                "width" => width = v.parse::<i32>().ok(),
+                "height" => height = v.parse::<i32>().ok(),
+                _ => {}
+            }
+        }
+    }
+    let bounds = match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) if width > 0 && height > 0 => {
+            Some(island_core::settings::WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            })
+        }
+        _ => None,
+    };
+    (page, bounds)
+}
+
+fn save_settings_window_state(page: Page, bounds: Option<island_core::settings::WindowBounds>) {
+    if std::env::args().any(|a| a == "--settings-offscreen") {
+        return;
+    }
+    let Some(path) = settings_window_state_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = format!("page={}\n", page.id());
+    if let Some(b) = bounds {
+        out.push_str(&format!(
+            "x={}\ny={}\nwidth={}\nheight={}\n",
+            b.x, b.y, b.width, b.height
+        ));
+    }
+    let _ = std::fs::write(path, out);
+}
+
 fn stored_quick_timeout() -> u64 {
     config_store::text().map_or(8, |text| {
         island_core::settings::Settings::read(&text)
@@ -3669,6 +4861,22 @@ fn stored_wave_style() -> WaveStyle {
         island_core::settings::Settings::read(&text)
             .music
             .wave_style()
+    })
+}
+
+fn stored_wave_shape() -> WaveShape {
+    config_store::text().map_or_else(WaveShape::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .music
+            .wave_shape()
+    })
+}
+
+fn stored_wave_pattern() -> WavePattern {
+    config_store::text().map_or_else(WavePattern::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .music
+            .wave_pattern()
     })
 }
 
@@ -3950,10 +5158,15 @@ unsafe extern "system" fn island_proc(
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            let repeated = (lparam.0 & (1 << 30)) != 0;
+            if repeated && matches!(key, VK_SPACE | VK_RETURN) {
+                return LRESULT(0);
+            }
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             if with_app(|app| {
                 if app.island.quick_controls().is_some() {
-                    app.on_quick_controls_key(VIRTUAL_KEY(wparam.0 as u16), shift);
+                    app.on_quick_controls_key(key, shift);
                     true
                 } else {
                     false
@@ -4177,18 +5390,67 @@ unsafe extern "system" fn island_proc(
             open_tray_menu(hwnd);
         }
         WM_SETTINGCHANGE => {
-            if tray::is_theme_change(lparam) {
+            if tray::is_theme_change(lparam)
+                || accessibility::is_accessibility_change(wparam, lparam)
+            {
                 with_app(|app| {
-                    app.tray.follow_theme();
+                    if let Some(tray) = &mut app.tray {
+                        tray.follow_theme();
+                    }
+                    app.renderer.painter().set_text_scale(
+                        accessibility::text_scale_factor()
+                            .clamp(1.0, accessibility::ISLAND_MAX_TEXT_SCALE),
+                    );
                     app.apply_material();
+                    app.refresh();
+                    if let Some(page) = app.settings.as_ref().map(|w| w.state().page) {
+                        let state = app.settings_state(page);
+                        if let Some(window) = &mut app.settings {
+                            window.update(state);
+                        }
+                    }
                 });
             }
+        }
+        WM_SYSCOLORCHANGE => {
+            with_app(|app| {
+                app.apply_material();
+                app.refresh();
+                if let Some(page) = app.settings.as_ref().map(|w| w.state().page) {
+                    let state = app.settings_state(page);
+                    if let Some(window) = &mut app.settings {
+                        window.update(state);
+                    }
+                }
+            });
+        }
+        WM_GETOBJECT => {
+            if let Some(Some(result)) = with_app(|app| app.island_uia.on_get_object(wparam, lparam))
+            {
+                return result;
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        MSG_UIA_INVOKE => {
+            with_app(|app| app.on_island_uia_invoke(wparam.0 as i32));
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
         }
-        _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            with_app(|app| app.tray.restore());
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            with_app(|app| {
+                if let Some(tray) = &app.tray {
+                    tray.restore();
+                } else {
+                    app.tray = optional("system tray", Tray::add(app.island_window));
+                }
+                if let Some(presence) = &app.presence {
+                    presence.reregister_appbar();
+                } else {
+                    app.presence =
+                        optional("fullscreen presence", Presence::start(app.island_window));
+                }
+            });
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -4207,10 +5469,26 @@ unsafe extern "system" fn settings_proc(
         WM_PAINT if with_app(App::paint_settings) == Some(true) => return LRESULT(0),
         WM_MOUSEMOVE => {
             let (x, y) = pointer_position(lparam);
-            with_app(|app| app.settings.as_mut().map(|window| window.on_pointer(x, y)));
+            with_app(|app| {
+                let changed = app
+                    .settings
+                    .as_mut()
+                    .and_then(|window| window.on_pointer(x, y));
+                if let Some(hovered) = changed {
+                    app.on_settings_hover(hovered);
+                }
+            });
         }
         WM_MOUSELEAVE => {
-            with_app(|app| app.settings.as_mut().map(SettingsWindow::on_pointer_left));
+            with_app(|app| {
+                let left = app
+                    .settings
+                    .as_mut()
+                    .is_some_and(SettingsWindow::on_pointer_left);
+                if left {
+                    app.on_settings_hover(None);
+                }
+            });
         }
         WM_LBUTTONDOWN => {
             with_app(|app| app.settings.as_ref().map(SettingsWindow::take_focus));
@@ -4218,6 +5496,27 @@ unsafe extern "system" fn settings_proc(
         WM_LBUTTONUP => {
             let (x, y) = pointer_position(lparam);
             with_app(|app| app.on_settings_click(x, y));
+        }
+        WM_COMMAND => {
+            let control_id = wparam.0 & 0xFFFF;
+            let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if control_id == settings_window::SEARCH_CONTROL_ID && notify == EN_CHANGE {
+                with_app(App::on_settings_search_changed);
+            } else if notify == EN_SETFOCUS {
+                if control_id == settings_window::SEARCH_CONTROL_ID {
+                    with_app(|app| {
+                        app.settings
+                            .as_mut()
+                            .map(|w| w.on_edit_focus(crate::settings_view::Focus::Search))
+                    });
+                } else if control_id == settings_window::ADDRESS_CONTROL_ID {
+                    with_app(|app| {
+                        app.settings
+                            .as_mut()
+                            .map(|w| w.on_edit_focus(crate::settings_view::Focus::Address))
+                    });
+                }
+            }
         }
         WM_CTLCOLOREDIT => {
             let dc = HDC(wparam.0 as _);
@@ -4227,12 +5526,22 @@ unsafe extern "system" fn settings_proc(
                 return brush;
             }
         }
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+            let repeated = (lparam.0 & (1 << 30)) != 0;
+            if !repeated && with_app(App::on_settings_escape) != Some(false) {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
         WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            let repeated = (lparam.0 & (1 << 30)) != 0;
+            if repeated && matches!(key, VK_SPACE | VK_RETURN) {
+                return LRESULT(0);
+            }
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-            with_app(|app| app.on_settings_key(VIRTUAL_KEY(wparam.0 as u16), shift));
+            with_app(|app| app.on_settings_key(key, shift));
             return LRESULT(0);
         }
         WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && wparam.0 == hwnd.0 as usize => {
@@ -4245,6 +5554,27 @@ unsafe extern "system" fn settings_proc(
                 unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
                 return LRESULT(1);
             }
+        }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                with_app(|app| {
+                    app.settings
+                        .as_ref()
+                        .map(|window| window.on_get_min_max_info(info))
+                });
+                return LRESULT(0);
+            }
+        }
+        WM_SIZE => {
+            let width = (lparam.0 & 0xFFFF) as u32;
+            let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            with_app(|app| {
+                app.settings
+                    .as_mut()
+                    .map(|window| window.on_size(width, height))
+            });
+            return LRESULT(0);
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
@@ -4259,7 +5589,45 @@ unsafe extern "system" fn settings_proc(
             with_app(|app| app.settings.as_mut().map(SettingsWindow::on_timer));
             return LRESULT(0);
         }
-        WM_DESTROY => settings_window::notify_closed(),
+        WM_GETOBJECT => {
+            if let Some(Some(result)) = with_app(|app| {
+                app.settings
+                    .as_ref()
+                    .and_then(|window| window.on_get_object(wparam, lparam))
+            }) {
+                return result;
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        MSG_UIA_INVOKE => {
+            let action = with_app(|app| {
+                app.settings
+                    .as_ref()
+                    .and_then(|window| window.action_for_uia_id(wparam.0 as i32))
+            })
+            .flatten();
+            if let Some(action) = action {
+                with_app(|app| app.on_settings_action(action));
+            }
+        }
+        WM_DESTROY => {
+            with_app(|app| {
+                app.restore_settings_preview_visuals();
+                app.confirm_action = None;
+                app.escape_warned_calendar = false;
+                app.search_query.clear();
+                app.pending_import = None;
+                app.backup_note = None;
+                if let Some(window) = &app.settings {
+                    app.last_settings_page = window.state().page;
+                    if let Some(bounds) = window.window_bounds() {
+                        app.last_settings_bounds = Some(bounds);
+                    }
+                    save_settings_window_state(app.last_settings_page, app.last_settings_bounds);
+                }
+            });
+            settings_window::notify_closed();
+        }
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -4667,5 +6035,143 @@ mod tests {
         assert_eq!(selected_wave_motion(false, true, false), WaveMotion::Hidden);
         // The load measurement can still ask for a stationary visible wave.
         assert_eq!(selected_wave_motion(true, false, true), WaveMotion::Still);
+    }
+
+    fn test_notice(id: u32, app: &str) -> Notice {
+        Notice {
+            id,
+            app_id: app.into(),
+            app: app.into(),
+            title: format!("Title {id}"),
+            body: format!("Body {id}"),
+            logo: None,
+        }
+    }
+
+    #[test]
+    fn external_notification_follows_island_hold_and_advances_after_expiry() {
+        let mut island = Island::new();
+        let mut queue = NotificationQueue::default();
+        let mut active = None;
+        queue.add_at(test_notice(1, "chat"), 0, false);
+        queue.add_at(test_notice(2, "mail"), 0, false);
+
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            0
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+        island.frame(0);
+        island.set_hovered(true, 1_000);
+
+        island.frame(10_000);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            10_000
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+
+        island.set_hovered(false, 10_000);
+        island.frame(12_999);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            12_999
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+
+        island.frame(13_000);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            13_000
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(2));
+    }
+
+    #[test]
+    fn external_notifications_wait_in_queue_while_suppressed_and_show_after() {
+        let mut island = Island::new();
+        let mut queue = NotificationQueue::default();
+        let mut active = None;
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        queue.add_at(test_notice(1, "chat"), 0, true);
+        queue.add_at(test_notice(2, "chat"), 500, true);
+
+        island.frame(1_000);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            1_000
+        ));
+        assert!(active.is_none());
+        assert!(!island.contains(Kind::ExternalNotification));
+
+        // Hidden time does not make the grouped notices stale.
+        island.set_suppressed(Suppression::Fullscreen, false, 120_000);
+        island.frame(120_000);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            120_000
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(2));
+        let shown = island.frame(120_000).activity.unwrap();
+        assert_eq!(shown.title, "chat (2) · Title 2");
+        assert_eq!(shown.expires_at, Some(120_000 + 6_000));
+    }
+
+    #[test]
+    fn clearing_external_notification_advances_when_visible_and_waits_when_suppressed() {
+        let mut island = Island::new();
+        let mut queue = NotificationQueue::default();
+        let mut active = None;
+        queue.add_at(test_notice(1, "chat"), 0, false);
+        queue.add_at(test_notice(2, "mail"), 0, false);
+        queue.add_at(test_notice(3, "calendar"), 0, false);
+
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            0
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(1));
+
+        clear_external_notification(&mut island, &mut active);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            100
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(2));
+
+        island.set_suppressed(Suppression::Fullscreen, true, 200);
+        clear_external_notification(&mut island, &mut active);
+        assert!(!sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            200
+        ));
+        assert!(active.is_none());
+
+        island.set_suppressed(Suppression::Fullscreen, false, 300);
+        assert!(sync_external_notification(
+            &mut island,
+            &mut queue,
+            &mut active,
+            300
+        ));
+        assert_eq!(active.as_ref().map(|n| n.id), Some(3));
     }
 }

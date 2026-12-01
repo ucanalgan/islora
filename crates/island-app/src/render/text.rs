@@ -1,5 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+
+use crate::platform::accessibility;
 
 use windows::Foundation::Size;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
@@ -197,6 +199,8 @@ pub struct Painter {
     wic: IWICImagingFactory,
     /// The last cover, since the expanded view repaints once a second.
     decoded: RefCell<Option<DecodedImage>>,
+    /// Active Windows text scale factor applied to `Font::Text` runs.
+    text_scale: Cell<f32>,
 }
 
 impl Painter {
@@ -224,13 +228,25 @@ impl Painter {
             let graphics = interop.CreateGraphicsDevice(&device)?;
             let dwrite = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let initial_scale =
+                accessibility::text_scale_factor().clamp(1.0, accessibility::ISLAND_MAX_TEXT_SCALE);
             Ok(Self {
                 graphics,
                 dwrite,
                 wic,
                 decoded: RefCell::new(None),
+                text_scale: Cell::new(initial_scale),
             })
         }
+    }
+
+    pub fn text_scale(&self) -> f32 {
+        self.text_scale.get()
+    }
+
+    pub fn set_text_scale(&self, scale: f32) {
+        self.text_scale
+            .set(scale.clamp(1.0, accessibility::MAX_SYSTEM_TEXT_SCALE));
     }
 
     pub fn create_surface(&self, width: f32, height: f32) -> Result<CompositionDrawingSurface> {
@@ -829,6 +845,11 @@ impl Painter {
             Font::Text => TEXT_FONT,
             Font::Icons => ICON_FONT,
         };
+        let size = match run.font {
+            Font::Text => run.size * self.text_scale.get(),
+            Font::Icons => run.size,
+        };
+        // SAFETY: `self.dwrite` is a valid DirectWrite factory and static wide strings are NUL-terminated.
         unsafe {
             let format = self.dwrite.CreateTextFormat(
                 family,
@@ -836,7 +857,7 @@ impl Painter {
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                run.size,
+                size,
                 LOCALE,
             )?;
             format.SetTextAlignment(run.align.dwrite())?;

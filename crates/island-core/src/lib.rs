@@ -2,6 +2,7 @@
 //! behaviour can be unit tested with a fake clock.
 
 pub mod activity;
+pub mod backup;
 pub mod clock_timer;
 pub mod config;
 pub mod config_state;
@@ -27,13 +28,14 @@ pub mod quick_controls;
 pub mod schedule;
 pub mod scheduler;
 pub mod settings;
+pub mod settings_search;
 pub mod shelf;
 pub mod timer;
 pub mod transfer;
 
 pub use activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
 pub use fullscreen::FullscreenWatch;
-pub use indicator::{Indicator, NetworkState, NetworkTracker, SystemTracker};
+pub use indicator::{Indicator, LoadTracker, NetworkState, NetworkTracker, SystemTracker};
 pub use layout::{
     IslandStyle, Material, MediaButton, Pill, ProgressStyle, StartMode, TaskLayout, TimerButton,
 };

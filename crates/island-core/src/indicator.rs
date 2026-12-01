@@ -116,6 +116,12 @@ pub enum Indicator {
     KeyboardLanguage {
         code: String,
     },
+    Cpu {
+        percent: u8,
+    },
+    Memory {
+        percent: u8,
+    },
 }
 
 impl Indicator {
@@ -138,6 +144,8 @@ impl Indicator {
             Indicator::Copied { .. } => Some("clipboard"),
             Indicator::BatterySaver { .. } => Some("battery_saver"),
             Indicator::KeyboardLanguage { .. } => Some("keyboard_language"),
+            Indicator::Cpu { .. } => Some("cpu"),
+            Indicator::Memory { .. } => Some("memory"),
             _ => None,
         }
     }
@@ -175,6 +183,14 @@ impl Indicator {
             Indicator::LowBattery { .. } => Some(IndicatorContext {
                 subtitle: Some("Pil seviyesi düşük".into()),
                 chips: Vec::new(),
+            }),
+            Indicator::Cpu { .. } => Some(IndicatorContext {
+                subtitle: Some("Yüksek kullanım".into()),
+                chips: vec!["İşlemci".into()],
+            }),
+            Indicator::Memory { .. } => Some(IndicatorContext {
+                subtitle: Some("Yüksek kullanım".into()),
+                chips: vec!["Bellek".into()],
             }),
             _ => None,
         };
@@ -276,6 +292,8 @@ impl Indicator {
                 }
             }
             Indicator::LowBattery { percent } => Activity {
+                kind: Kind::Critical,
+                expires_at: Some(now + 5_000),
                 indicator_percent: Some(percent.min(100)),
                 ..notice(
                     Icon::BatteryLow,
@@ -289,6 +307,20 @@ impl Indicator {
             }
             Indicator::BluetoothDisconnected { name } => {
                 notice(Icon::Bluetooth, "Bağlantı kesildi", name, now)
+            }
+            Indicator::Cpu { percent } => {
+                let percent = percent.min(100);
+                Activity {
+                    indicator_percent: Some(percent),
+                    ..notice(Icon::Cpu, "İşlemci", format!("%{percent}"), now)
+                }
+            }
+            Indicator::Memory { percent } => {
+                let percent = percent.min(100);
+                Activity {
+                    indicator_percent: Some(percent),
+                    ..notice(Icon::Memory, "Bellek", format!("%{percent}"), now)
+                }
             }
         };
         activity.indicator_context = context;
@@ -601,6 +633,83 @@ pub fn capability_app_name(key: &str) -> String {
     })
 }
 
+/// Thresholds for CPU and RAM high-usage alerts (hysteresis prevents spam).
+pub const LOAD_WARN_PERCENT: u8 = 90;
+pub const LOAD_REARM_PERCENT: u8 = 80;
+
+/// Computes CPU utilization (0..=100) from consecutive `GetSystemTimes` ticks.
+/// On Windows, `kernel` includes `idle`.
+pub fn cpu_percent(
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    idle: u64,
+    kernel: u64,
+    user: u64,
+) -> Option<u8> {
+    let d_idle = idle.saturating_sub(prev_idle) as u128;
+    let d_kernel = kernel.saturating_sub(prev_kernel) as u128;
+    let d_user = user.saturating_sub(prev_user) as u128;
+    let total = d_kernel.saturating_add(d_user);
+    if total == 0 {
+        return None;
+    }
+    let busy = total.saturating_sub(d_idle);
+    Some((((busy * 100) + (total / 2)) / total).min(100) as u8)
+}
+
+/// Computes RAM utilization (0..=100) from total and available physical bytes.
+pub fn memory_percent(total_bytes: u64, avail_bytes: u64) -> Option<u8> {
+    if total_bytes == 0 {
+        return None;
+    }
+    let total = total_bytes as u128;
+    let used = total_bytes.saturating_sub(avail_bytes) as u128;
+    Some((((used * 100) + (total / 2)) / total).min(100) as u8)
+}
+
+/// Emits a one-shot alert when CPU or RAM crosses `LOAD_WARN_PERCENT`, and
+/// re-arms once usage drops below `LOAD_REARM_PERCENT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadTracker {
+    cpu_armed: bool,
+    memory_armed: bool,
+}
+
+impl Default for LoadTracker {
+    fn default() -> Self {
+        Self {
+            cpu_armed: true,
+            memory_armed: true,
+        }
+    }
+}
+
+impl LoadTracker {
+    pub fn update(&mut self, cpu: Option<u8>, memory: Option<u8>) -> Vec<Indicator> {
+        let mut out = Vec::new();
+        if let Some(percent) = cpu {
+            let percent = percent.min(100);
+            if percent >= LOAD_WARN_PERCENT && self.cpu_armed {
+                self.cpu_armed = false;
+                out.push(Indicator::Cpu { percent });
+            } else if percent < LOAD_REARM_PERCENT {
+                self.cpu_armed = true;
+            }
+        }
+        if let Some(percent) = memory {
+            let percent = percent.min(100);
+            if percent >= LOAD_WARN_PERCENT && self.memory_armed {
+                self.memory_armed = false;
+                out.push(Indicator::Memory { percent });
+            } else if percent < LOAD_REARM_PERCENT {
+                self.memory_armed = true;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,7 +752,7 @@ mod tests {
             let activity = Indicator::LowBattery { percent: value }.into_activity(0);
             assert_eq!(activity.indicator_percent, Some(value.min(100)));
             assert_eq!(activity.level, None);
-            assert_eq!(activity.kind, Kind::Alert);
+            assert_eq!(activity.kind, Kind::Critical);
         }
     }
 
@@ -1125,10 +1234,69 @@ mod tests {
     }
 
     #[test]
+    fn low_battery_lasts_five_seconds_from_the_event() {
+        let activity = Indicator::LowBattery { percent: 20 }.into_activity(1_000);
+        assert_eq!(activity.expires_at, Some(6_000));
+    }
+
+    #[test]
     fn indicators_interrupt_as_alerts() {
         assert_eq!(
             Indicator::NumLock { on: false }.into_activity(0).kind,
             Kind::Alert
         );
+    }
+
+    #[test]
+    fn cpu_and_memory_percent_handle_boundaries_safely() {
+        assert_eq!(cpu_percent(100, 200, 100, 100, 200, 100), None);
+        assert_eq!(cpu_percent(0, 0, 0, 100, 100, 0), Some(0));
+        assert_eq!(cpu_percent(0, 0, 0, 0, 50, 50), Some(100));
+        assert_eq!(cpu_percent(10, 50, 50, 35, 100, 100), Some(75));
+
+        assert_eq!(memory_percent(0, 0), None);
+        assert_eq!(memory_percent(1000, 1000), Some(0));
+        assert_eq!(memory_percent(1000, 0), Some(100));
+        assert_eq!(memory_percent(1000, 95), Some(91));
+    }
+
+    #[test]
+    fn load_tracker_warns_at_threshold_and_rearms_below_hysteresis() {
+        let mut tracker = LoadTracker::default();
+        assert!(tracker.update(Some(89), Some(89)).is_empty());
+        assert_eq!(
+            tracker.update(Some(90), Some(91)),
+            vec![
+                Indicator::Cpu { percent: 90 },
+                Indicator::Memory { percent: 91 },
+            ]
+        );
+        // Staying high or dipping to 80% does not re-fire.
+        assert!(tracker.update(Some(95), Some(80)).is_empty());
+        // Dropping below 80% re-arms independently.
+        assert!(tracker.update(Some(79), Some(85)).is_empty());
+        assert_eq!(
+            tracker.update(Some(92), Some(93)),
+            vec![Indicator::Cpu { percent: 92 }]
+        );
+    }
+
+    #[test]
+    fn cpu_and_memory_indicators_have_settings_and_percentages() {
+        let cpu = Indicator::Cpu { percent: 94 };
+        assert_eq!(cpu.setting(), Some("cpu"));
+        let cpu_act = cpu.into_activity(1_000);
+        assert_eq!(cpu_act.title, "İşlemci");
+        assert_eq!(cpu_act.detail, "%94");
+        assert_eq!(cpu_act.indicator_percent, Some(94));
+        assert_eq!(cpu_act.icon, Some(Icon::Cpu));
+
+        let mem = Indicator::Memory { percent: 96 };
+        assert_eq!(mem.setting(), Some("memory"));
+        let mem_act = mem.into_activity(1_000);
+        assert_eq!(mem_act.title, "Bellek");
+        assert_eq!(mem_act.detail, "%96");
+        assert_eq!(mem_act.indicator_percent, Some(96));
+        assert_eq!(mem_act.icon, Some(Icon::Memory));
     }
 }

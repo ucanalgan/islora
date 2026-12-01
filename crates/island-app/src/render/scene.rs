@@ -21,8 +21,8 @@ use island_core::layout::{
 };
 use island_core::media::{RepeatMode, Sides, format_time};
 use island_core::quick_controls::{
-    BACK_BOUNDS, CALENDAR_SETUP_BOUNDS, Control as QuickControl, MUTE_BOUNDS, Page as QuickPage,
-    RadioState, SETTINGS_BOUNDS, SLIDER_BOUNDS, Target as QuickTarget,
+    BACK_BOUNDS, CALENDAR_SETUP_BOUNDS, Control as QuickControl, MUTE_BOUNDS, PRIVACY_BOUNDS,
+    Page as QuickPage, RadioState, SETTINGS_BOUNDS, SLIDER_BOUNDS, Target as QuickTarget,
 };
 use island_core::scheduler::QuickControlsView;
 use island_core::shelf::ShelfView;
@@ -116,6 +116,8 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Convert => "\u{E8AB}",
         Icon::Check => "\u{E73E}",
         Icon::Warning => "\u{E7BA}",
+        Icon::Cpu => "\u{E950}",
+        Icon::Memory => "\u{E964}",
     }
 }
 
@@ -801,6 +803,8 @@ impl Scene {
                 Some(Icon::Charging) => "Harici güç",
                 Some(Icon::Battery) => "Pil gücü",
                 Some(Icon::BatteryLow) => "Pil seviyesi düşük",
+                Some(Icon::Cpu) => "İşlemci kullanımı yüksek",
+                Some(Icon::Memory) => "Bellek kullanımı yüksek",
                 _ => "",
             };
             let context = self
@@ -2001,6 +2005,23 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
             quick_focus(&mut painting, canvas, back);
         }
     }
+    let privacy = canvas.rect(PRIVACY_BOUNDS);
+    if view.privacy {
+        painting.shapes.push(ShapeRun {
+            bounds: privacy,
+            radius: 8.0 * canvas.scale,
+            fill: [1.0, 1.0, 1.0, 0.22],
+            border: None,
+        });
+    }
+    painting.texts.push(canvas.icon(
+        if view.privacy { "\u{E72E}" } else { "\u{E785}" },
+        privacy,
+        16.0,
+    ));
+    if view.focused == Some(QuickTarget::Privacy) {
+        quick_focus(&mut painting, canvas, privacy);
+    }
     let settings = canvas.rect(SETTINGS_BOUNDS);
     painting
         .texts
@@ -2695,6 +2716,7 @@ mod tests {
             brightness: None,
             wifi: RadioState::Unknown,
             bluetooth: RadioState::Unknown,
+            privacy: false,
         };
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let canvas = Canvas {
@@ -2816,6 +2838,7 @@ mod tests {
             brightness: None,
             wifi: RadioState::Unknown,
             bluetooth: RadioState::Unknown,
+            privacy: false,
         };
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let canvas = Canvas {
@@ -2827,7 +2850,7 @@ mod tests {
             };
             let painting = quick_controls_panel(&view, &canvas);
             assert_eq!(painting.shapes.len(), 7);
-            assert_eq!(painting.texts.len(), 16);
+            assert_eq!(painting.texts.len(), 17);
             for shape in painting.shapes.iter().skip(1) {
                 assert!(
                     shape.bounds.x >= 0.0
@@ -2863,6 +2886,7 @@ mod tests {
             brightness: Some(75),
             wifi: RadioState::On,
             bluetooth: RadioState::Unknown,
+            privacy: false,
         };
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let canvas = Canvas {
@@ -3368,6 +3392,7 @@ mod tests {
             brightness: Some(50),
             wifi: RadioState::On,
             bluetooth: RadioState::Unknown,
+            privacy: false,
         }));
         let mut after = before.clone();
         let Some(PanelView::QuickControls(view)) = &mut after.panel else {

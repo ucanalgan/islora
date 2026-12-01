@@ -13,23 +13,45 @@ jobs:
   format:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4.2.2
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.1
           components: rustfmt
       - name: Formatting
         run: cargo fmt --all -- --check
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Dependency vulnerability audit
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4.2.2
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.1
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.7.8
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Release build
-        run: cargo build --release
+        shell: pwsh
+        run: |
+          $repo = (Resolve-Path .).Path
+          $env:RUSTFLAGS = "--remap-path-prefix=$repo=."
+          cargo build --release --locked
+      - name: Release SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 target/release/islora.exe).Hash.ToLowerInvariant()
+          "$hash  islora.exe" | Set-Content -Encoding ascii target/release/SHA256SUMS.txt
+          Get-Content target/release/SHA256SUMS.txt

@@ -3,16 +3,23 @@
 //! The only periodic work in the app, and the only one that uses the network.
 //! The address is a secret: it stays in the settings file and is never logged.
 
+use std::fs::File;
+use std::io::Read;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use island_core::ics::{self, Event};
 use windows::Foundation::Uri;
-use windows::Web::Http::HttpClient;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
+use windows::Web::Http::{HttpClient, HttpCompletionOption, HttpMethod, HttpRequestMessage};
+use windows::Win32::Foundation::{E_ABORT, E_FAIL, E_INVALIDARG, HWND, LPARAM, WPARAM};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-use windows::core::{HSTRING, Result};
+use windows::core::{Error, HSTRING, Result};
+use windows_future::{
+    AsyncOperationWithProgressCompletedHandler, AsyncStatus, IAsyncOperationWithProgress,
+};
 
 pub const MSG_CALENDAR: u32 = WM_APP + 7;
 
@@ -24,6 +31,11 @@ const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs
 const STALE_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOK_BEHIND_MS: i64 = 86_400_000;
 const LOOK_AHEAD_MS: i64 = 14 * 86_400_000;
+/// Total wall-clock budget for a single calendar fetch (connect + headers + body).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard upper bound on downloaded or local iCalendar payload size (2 MiB).
+const MAX_CALENDAR_BYTES: usize = 2 * 1024 * 1024;
+const READ_CHUNK_BYTES: u32 = 64 * 1024;
 
 pub fn unix_now() -> i64 {
     SystemTime::now()
@@ -86,6 +98,8 @@ fn run(
     inbox: Receiver<Request>,
     publish: Sender<CalendarUpdate>,
 ) {
+    // SAFETY: Initializing WinRT MTA on this dedicated worker thread has no
+    // preconditions; ignoring an already-initialized HRESULT is safe.
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
@@ -140,7 +154,7 @@ fn run_worker(
 
 fn load(test_file: Option<&str>, address: Option<&str>) -> CalendarUpdate {
     let text = match test_file {
-        Some(path) => std::fs::read_to_string(path).ok(),
+        Some(path) => read_bounded_file(path, MAX_CALENDAR_BYTES).ok(),
         None => {
             let Some(address) = address.filter(|address| !address.is_empty()) else {
                 return CalendarUpdate::NoAddress;
@@ -158,9 +172,126 @@ fn load(test_file: Option<&str>, address: Option<&str>) -> CalendarUpdate {
     CalendarUpdate::Events(ics::parse(&text, now - LOOK_BEHIND_MS, now + LOOK_AHEAD_MS))
 }
 
+/// Only HTTP(S) feeds (or `webcal://`, rewritten to `https://`) are permitted.
+fn validate_calendar_url(address: &str) -> Option<String> {
+    let trimmed = address.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(trimmed.to_owned())
+    } else if lower.starts_with("webcal://") {
+        Some(format!("https://{}", &trimmed["webcal://".len()..]))
+    } else {
+        None
+    }
+}
+
+fn read_bounded_file(path: &str, max_bytes: usize) -> std::io::Result<String> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "calendar file too large",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf-8"))
+}
+
 fn download(address: &str) -> Result<String> {
-    let uri = Uri::CreateUri(&HSTRING::from(address))?;
-    Ok(HttpClient::new()?.GetStringAsync(&uri)?.join()?.to_string())
+    download_with_limits(address, DOWNLOAD_TIMEOUT, MAX_CALENDAR_BYTES)
+}
+
+fn wait_with_progress<T, P>(op: &IAsyncOperationWithProgress<T, P>, deadline: Instant) -> Result<T>
+where
+    T: windows_core::RuntimeType + 'static,
+    P: windows_core::RuntimeType + 'static,
+{
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal = state.clone();
+    let handler = AsyncOperationWithProgressCompletedHandler::new(move |_, _| {
+        let (lock, cvar) = &*signal;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        Ok(())
+    });
+    op.SetCompleted(&handler)?;
+
+    let (lock, cvar) = &*state;
+    let mut done = lock
+        .lock()
+        .map_err(|_| Error::new(E_FAIL, "calendar wait lock poisoned"))?;
+    while !*done {
+        if op.Status()? != AsyncStatus::Started {
+            break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            drop(done);
+            let _ = op.Cancel();
+            return Err(Error::new(E_ABORT, "calendar download timed out"));
+        };
+        if remaining.is_zero() {
+            drop(done);
+            let _ = op.Cancel();
+            return Err(Error::new(E_ABORT, "calendar download timed out"));
+        }
+        let (guard, result) = cvar
+            .wait_timeout(done, remaining)
+            .map_err(|_| Error::new(E_FAIL, "calendar wait lock poisoned"))?;
+        done = guard;
+        if result.timed_out() && !*done && op.Status()? == AsyncStatus::Started {
+            drop(done);
+            let _ = op.Cancel();
+            return Err(Error::new(E_ABORT, "calendar download timed out"));
+        }
+    }
+    drop(done);
+    op.GetResults()
+}
+
+fn download_with_limits(address: &str, timeout: Duration, max_bytes: usize) -> Result<String> {
+    let normalized =
+        validate_calendar_url(address).ok_or_else(|| Error::new(E_INVALIDARG, "invalid scheme"))?;
+    let deadline = Instant::now() + timeout;
+    let uri = Uri::CreateUri(&HSTRING::from(&normalized))?;
+    let client = HttpClient::new()?;
+    let request = HttpRequestMessage::Create(&HttpMethod::Get()?, &uri)?;
+    let send_op =
+        client.SendRequestWithOptionAsync(&request, HttpCompletionOption::ResponseHeadersRead)?;
+    let response = wait_with_progress(&send_op, deadline)?;
+    if !response.IsSuccessStatusCode()? {
+        return Err(Error::new(E_FAIL, "calendar http status error"));
+    }
+    let content = response.Content()?;
+    let mut known_len = 0_u64;
+    if content.TryComputeLength(&mut known_len).unwrap_or(false) && known_len > max_bytes as u64 {
+        return Err(Error::new(E_FAIL, "calendar payload exceeds size limit"));
+    }
+
+    let stream_op = content.ReadAsInputStreamAsync()?;
+    let stream = wait_with_progress(&stream_op, deadline)?;
+    let mut bytes = Vec::new();
+    let buffer = Buffer::Create(READ_CHUNK_BYTES)?;
+    loop {
+        let read_op = stream.ReadAsync(&buffer, READ_CHUNK_BYTES, InputStreamOptions::Partial)?;
+        let filled = wait_with_progress(&read_op, deadline)?;
+        let len = filled.Length()? as usize;
+        if len == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(len) > max_bytes {
+            return Err(Error::new(E_FAIL, "calendar payload exceeds size limit"));
+        }
+        let reader = DataReader::FromBuffer(&filled)?;
+        let mut chunk = vec![0_u8; len];
+        reader.ReadBytes(&mut chunk)?;
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| Error::new(E_FAIL, "calendar payload is not utf-8"))
 }
 
 #[cfg(test)]
@@ -244,5 +375,109 @@ mod tests {
         drop(updates);
         sender.send(Request::IfStale).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn validate_calendar_url_restricts_schemes() {
+        assert_eq!(
+            validate_calendar_url("https://example.test/cal.ics").as_deref(),
+            Some("https://example.test/cal.ics")
+        );
+        assert_eq!(
+            validate_calendar_url("  http://127.0.0.1:8080/cal.ics ").as_deref(),
+            Some("http://127.0.0.1:8080/cal.ics")
+        );
+        assert_eq!(
+            validate_calendar_url("webcal://example.test/private.ics").as_deref(),
+            Some("https://example.test/private.ics")
+        );
+        assert_eq!(validate_calendar_url("file:///C:/Windows/win.ini"), None);
+        assert_eq!(validate_calendar_url("javascript:alert(1)"), None);
+        assert_eq!(validate_calendar_url(""), None);
+    }
+
+    #[test]
+    fn read_bounded_file_rejects_oversized_payload() {
+        let path = std::env::temp_dir().join(format!("islora-cal-cap-{}.ics", std::process::id()));
+        std::fs::write(&path, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        assert!(read_bounded_file(&path_str, 1024).is_ok());
+        assert!(read_bounded_file(&path_str, 8).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_enforces_size_cap_and_timeout() {
+        use std::io::Write;
+        use std::net::{Ipv4Addr, TcpListener};
+
+        // 1. Valid payload within cap succeeds.
+        let ok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = ok_listener.accept() {
+                let mut req = [0_u8; 512];
+                let _ = stream.read(&mut req);
+                let body = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let text = download_with_limits(
+            &format!("http://{ok_addr}/ok.ics"),
+            Duration::from_secs(5),
+            1024,
+        )
+        .unwrap();
+        assert!(text.contains("BEGIN:VCALENDAR"));
+        let _ = ok_server.join();
+
+        // 2. Oversized payload is rejected.
+        let big_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let mut req = [0_u8; 512];
+                let _ = stream.read(&mut req);
+                let body = "X".repeat(2048);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        assert!(
+            download_with_limits(
+                &format!("http://{big_addr}/big.ics"),
+                Duration::from_secs(5),
+                256
+            )
+            .is_err()
+        );
+        let _ = big_server.join();
+
+        // 3. Hanging server times out within budget.
+        let slow_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let slow_server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = slow_listener.accept() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let started = Instant::now();
+        let err = download_with_limits(
+            &format!("http://{slow_addr}/hang.ics"),
+            Duration::from_millis(250),
+            1024,
+        );
+        assert!(err.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = done_tx.send(());
+        let _ = slow_server.join();
     }
 }

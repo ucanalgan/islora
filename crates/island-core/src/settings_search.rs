@@ -1,0 +1,420 @@
+//! Deterministic local ranked search across all seven Settings sections.
+//!
+//! Ranking priority:
+//! 1. Exact setting name match
+//! 2. Partial setting name match
+//! 3. Known aliases / keywords match
+//! 4. Setting description match
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Section {
+    #[default]
+    Appearance,
+    SystemIndicators,
+    MusicPlayer,
+    Activities,
+    SystemNotifications,
+    QuickControls,
+    General,
+}
+
+impl Section {
+    pub const ALL: [Self; 7] = [
+        Self::Appearance,
+        Self::SystemIndicators,
+        Self::MusicPlayer,
+        Self::Activities,
+        Self::SystemNotifications,
+        Self::QuickControls,
+        Self::General,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::SystemIndicators => "indicators",
+            Self::MusicPlayer => "music",
+            Self::Activities => "activities",
+            Self::SystemNotifications => "notifications",
+            Self::QuickControls => "quick_controls",
+            Self::General => "general",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Görünüm",
+            Self::SystemIndicators => "Sistem Göstergeleri",
+            Self::MusicPlayer => "Müzik Çalar",
+            Self::Activities => "Etkinlikler",
+            Self::SystemNotifications => "Sistem ve Bildirimler",
+            Self::QuickControls => "Hızlı Kontroller",
+            Self::General => "Genel",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchEntry {
+    pub key: &'static str,
+    pub section: Section,
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub description: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchRank {
+    ExactName = 0,
+    PartialName = 1,
+    Alias = 2,
+    Description = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub entry: &'static SearchEntry,
+    pub rank: MatchRank,
+}
+
+pub const ENTRIES: &[SearchEntry] = &[
+    SearchEntry {
+        key: "material",
+        section: Section::Appearance,
+        name: "Tasarım",
+        aliases: &["material", "siyah", "cam", "glass", "black", "yüzey"],
+        description: "Adanın siyah veya buzlu cam yüzey malzemesi",
+    },
+    SearchEntry {
+        key: "island_style",
+        section: Section::Appearance,
+        name: "Biçim",
+        aliases: &["island", "notch", "çentik", "şekil", "style"],
+        description: "Yüzen Island veya üst kenara bitişik Notch görünümü",
+    },
+    SearchEntry {
+        key: "reduced_motion",
+        section: Section::Appearance,
+        name: "Hareketi azalt",
+        aliases: &["animasyon", "motion", "reduced", "durağan"],
+        description: "Geçişleri kısaltır ve ses dalgasını durağan tutar",
+    },
+    SearchEntry {
+        key: "visible_idle",
+        section: Section::Appearance,
+        name: "Boşta görünür",
+        aliases: &["idle", "saat", "visible", "bekleme"],
+        description: "Etkinlik yokken kompakt saat hapını ekranda tutar",
+    },
+    SearchEntry {
+        key: "settings_theme",
+        section: Section::Appearance,
+        name: "Ayarlar teması",
+        aliases: &["tema", "theme", "koyu", "açık", "sistem", "dark", "light"],
+        description: "Ayarlar penceresi için Sistem, Koyu veya Açık tema",
+    },
+    SearchEntry {
+        key: "indicator_style",
+        section: Section::SystemIndicators,
+        name: "Sistem göstergesi görünümü",
+        aliases: &[
+            "halka",
+            "kenar",
+            "bağlam",
+            "ring",
+            "edge",
+            "context",
+            "gösterge",
+        ],
+        description: "Ses, parlaklık ve pil göstergelerinin görsel stili",
+    },
+    SearchEntry {
+        key: "suppress_native_osd",
+        section: Section::SystemIndicators,
+        name: "Windows OSD gizleme",
+        aliases: &[
+            "osd",
+            "flyout",
+            "ses çubuğu",
+            "parlaklık çubuğu",
+            "suppress",
+        ],
+        description: "Doğrulanmış Windows 11 sürümlerinde korumalı yerel çubuk gizleme",
+    },
+    SearchEntry {
+        key: "media_layout",
+        section: Section::MusicPlayer,
+        name: "Müzik görünümü",
+        aliases: &["müzik", "media", "kompakt", "standart", "detaylı", "şarkı"],
+        description: "Müzik oynatıcının kompakt, standart veya bilgi odaklı düzeni",
+    },
+    SearchEntry {
+        key: "sound_wave",
+        section: Section::MusicPlayer,
+        name: "Ses dalgası",
+        aliases: &["dalga", "wave", "ekolayzer", "müzik dalgası"],
+        description: "Müzik çalarken görünen dekoratif hareket (ses analizi yapmaz)",
+    },
+    SearchEntry {
+        key: "wave_shape",
+        section: Section::MusicPlayer,
+        name: "Dalga şekli",
+        aliases: &[
+            "klasik", "akıcı", "nokta", "spektrum", "fluid", "pulse", "spectrum",
+        ],
+        description: "Klasik Çubuklar, Akıcı Dalga, Nabız Noktaları veya Mikro Spektrum",
+    },
+    SearchEntry {
+        key: "wave_pattern",
+        section: Section::MusicPlayer,
+        name: "Dalga deseni",
+        aliases: &["nefes", "akış", "dalga", "breathe", "drift", "ripple"],
+        description: "Dalga öğelerinin Nefes, Akış veya Dalgalanma faz düzeni",
+    },
+    SearchEntry {
+        key: "wave_style",
+        section: Section::MusicPlayer,
+        name: "Dalga hareketi",
+        aliases: &["sakin", "normal", "canlı", "hız", "calm", "lively"],
+        description: "Dalga hareketinin hız ve genlik yoğunluğu",
+    },
+    SearchEntry {
+        key: "task_layout",
+        section: Section::Activities,
+        name: "Görev yerleşimi",
+        aliases: &[
+            "baloncuk",
+            "ortak",
+            "ön",
+            "bubble",
+            "shared",
+            "front",
+            "müzik ile iş",
+        ],
+        description: "Müzik ile Odak, zamanlayıcı veya gönderim birlikteyken yerleşim",
+    },
+    SearchEntry {
+        key: "progress_style",
+        section: Section::Activities,
+        name: "İlerleme görünümü",
+        aliases: &[
+            "halka",
+            "kenar",
+            "dolgu",
+            "ring",
+            "edge",
+            "fill",
+            "gönderim",
+        ],
+        description: "Telefona gönderirken açık görünümde ilerleme stili",
+    },
+    SearchEntry {
+        key: "timer_presets",
+        section: Section::Activities,
+        name: "Zamanlayıcı süreleri",
+        aliases: &["süre", "dakika", "timer", "preset", "odak"],
+        description: "Ana görünümde sunulan dört hızlı zamanlayıcı süresi",
+    },
+    SearchEntry {
+        key: "start_mode",
+        section: Section::Activities,
+        name: "Başlangıç modu",
+        aliases: &["odak", "zamanlayıcı", "focus", "timer"],
+        description: "Hızlı başlatmada Odak oturumu veya Islora zamanlayıcısı",
+    },
+    SearchEntry {
+        key: "calendar_ics_url",
+        section: Section::Activities,
+        name: "Takvim adresi",
+        aliases: &["takvim", "ics", "ical", "etkinlik", "calendar"],
+        description: "Yaklaşan etkinlikleri okumak için özel iCal adresi",
+    },
+    SearchEntry {
+        key: "notices_off",
+        section: Section::SystemNotifications,
+        name: "Sistem bildirimleri",
+        aliases: &[
+            "ses",
+            "parlaklık",
+            "wifi",
+            "cpu",
+            "işlemci",
+            "ram",
+            "bellek",
+            "kamera",
+            "usb",
+        ],
+        description: "Hangi sistem göstergelerinin adada görüneceğini açıp kapatın",
+    },
+    SearchEntry {
+        key: "windows_notifications",
+        section: Section::SystemNotifications,
+        name: "Windows bildirimleri",
+        aliases: &["bildirim", "toast", "notification", "mesaj"],
+        description: "Windows uygulama bildirimlerini adada göster",
+    },
+    SearchEntry {
+        key: "focus_hides_notifications",
+        section: Section::SystemNotifications,
+        name: "Odak oturumunda gizle",
+        aliases: &["odak", "focus", "dnd", "rahatsız etmeyin"],
+        description: "Odak oturumu çalışırken dış bildirimleri gizle",
+    },
+    SearchEntry {
+        key: "muted_apps",
+        section: Section::SystemNotifications,
+        name: "Sessiz uygulamalar",
+        aliases: &["sessiz", "mute", "sustur", "uygulama"],
+        description: "Adada susturulan Windows uygulamalarını sıfırla",
+    },
+    SearchEntry {
+        key: "quick_controls_timeout",
+        section: Section::QuickControls,
+        name: "Hızlı Kontroller kapanma süresi",
+        aliases: &[
+            "hızlı kontroller",
+            "timeout",
+            "süre",
+            "otomatik kapanma",
+            "gizlilik",
+        ],
+        description: "Hızlı Kontroller panelinin etkileşimsiz kapanma süresi",
+    },
+    SearchEntry {
+        key: "autostart",
+        section: Section::General,
+        name: "Windows ile başlat",
+        aliases: &["otomatik başlat", "startup", "autostart", "açılış"],
+        description: "Oturum açıldığında Islora'yı otomatik başlat",
+    },
+    SearchEntry {
+        key: "monitor",
+        section: Section::General,
+        name: "Ekran seçimi",
+        aliases: &["monitör", "monitor", "ekran", "display"],
+        description: "Adanın görüneceği monitörü seçin",
+    },
+    SearchEntry {
+        key: "backup_restore",
+        section: Section::General,
+        name: "Yedekleme ve Kurtarma",
+        aliases: &[
+            "yedek",
+            "backup",
+            "restore",
+            "json",
+            "içe aktar",
+            "dışa aktar",
+            "sağlık",
+            "sıfırla",
+        ],
+        description: "Ayarları JSON olarak dışa/içe aktarın ve yapılandırma sağlığını görün",
+    },
+];
+
+pub fn search(query: &str) -> Vec<SearchHit> {
+    let q = fold_turkish(query.trim());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for entry in ENTRIES {
+        if let Some(rank) = match_entry(entry, &q) {
+            hits.push(SearchHit { entry, rank });
+        }
+    }
+    hits.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| a.entry.section.cmp(&b.entry.section))
+            .then_with(|| a.entry.name.cmp(b.entry.name))
+    });
+    hits
+}
+
+fn match_entry(entry: &SearchEntry, q: &str) -> Option<MatchRank> {
+    let name = fold_turkish(entry.name);
+    if name == q {
+        return Some(MatchRank::ExactName);
+    }
+    if name.contains(q) {
+        return Some(MatchRank::PartialName);
+    }
+    if entry
+        .aliases
+        .iter()
+        .any(|alias| fold_turkish(alias).contains(q))
+        || fold_turkish(entry.key).contains(q)
+    {
+        return Some(MatchRank::Alias);
+    }
+    if fold_turkish(entry.description).contains(q) {
+        return Some(MatchRank::Description);
+    }
+    None
+}
+
+fn fold_turkish(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            'İ' | 'I' | 'ı' => out.push('i'),
+            'Ö' => out.push('ö'),
+            'Ü' => out.push('ü'),
+            'Ş' => out.push('ş'),
+            'Ç' => out.push('ç'),
+            'Ğ' => out.push('ğ'),
+            other => {
+                for lower in other.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_ranks_exact_over_partial_over_alias_over_description() {
+        let hits = search("Biçim");
+        assert_eq!(hits[0].entry.key, "island_style");
+        assert_eq!(hits[0].rank, MatchRank::ExactName);
+
+        let wave_hits = search("dalga");
+        assert!(wave_hits.iter().all(|h| h.rank <= MatchRank::Description));
+        assert!(
+            wave_hits
+                .windows(2)
+                .all(|pair| pair[0].rank <= pair[1].rank)
+        );
+        assert_eq!(wave_hits[0].rank, MatchRank::PartialName);
+
+        let alias_hits = search("json");
+        assert_eq!(alias_hits[0].entry.key, "backup_restore");
+        assert_eq!(alias_hits[0].rank, MatchRank::Alias);
+    }
+
+    #[test]
+    fn search_is_turkish_case_insensitive_and_empty_query_returns_nothing() {
+        assert!(search("   ").is_empty());
+        let hits = search("İŞLEMCİ");
+        assert_eq!(hits[0].entry.key, "notices_off");
+        assert_eq!(hits[0].entry.section, Section::SystemNotifications);
+    }
+
+    #[test]
+    fn all_seven_sections_round_trip_ids() {
+        assert_eq!(Section::ALL.len(), 7);
+        for section in Section::ALL {
+            assert_eq!(Section::from_id(section.id()), Some(section));
+        }
+    }
+}
