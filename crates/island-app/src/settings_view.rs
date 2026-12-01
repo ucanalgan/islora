@@ -29,7 +29,7 @@ const PRESET_STEP: u64 = 5;
 const LONGEST_PRESET: u64 = 720;
 
 /// Every notice that can be turned off: its name in the settings file and its label.
-pub const NOTICES: [(&str, &str); 20] = [
+pub const NOTICES: [(&str, &str); 21] = [
     ("volume", "Ses düzeyi"),
     ("brightness", "Parlaklık"),
     ("audio_output", "Ses çıkışı"),
@@ -41,6 +41,7 @@ pub const NOTICES: [(&str, &str); 20] = [
     ("vpn", "VPN"),
     ("airplane", "Uçak modu"),
     ("bluetooth_battery", "Bluetooth pili"),
+    ("airpods", "AirPods"),
     ("usb", "USB"),
     ("display", "Ekranlar"),
     ("screenshot", "Ekran görüntüsü"),

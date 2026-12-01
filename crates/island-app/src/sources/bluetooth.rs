@@ -2,9 +2,9 @@
 //! "connected" reports a device as added or removed when that status changes.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use island_core::Indicator;
 use island_core::indicator::bluetooth_address;
@@ -18,18 +18,45 @@ use windows::core::{HSTRING, IInspectable, Interface, Result};
 use windows_collections::IIterable;
 
 use super::IndicatorSink;
+use super::airpods::{AirPods, airpods_model_id};
 
 /// Where Windows keeps a device's battery level, for the devices that report one.
 const BATTERY_PROPERTY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
 /// A device tells its battery level a moment after connecting.
 const BATTERY_DELAY: Duration = Duration::from_secs(3);
-/// Cap concurrent delayed battery-probe threads so rapid reconnect storms stay bounded.
+/// How long AirPods have to announce themselves before the generic notice is
+/// given instead: scanning may be impossible, or what is advertised may not be
+/// what Windows lists.
+const AIRPODS_PATIENCE: Duration = Duration::from_secs(10);
+/// Cap concurrent delayed battery/AirPods probe threads so rapid reconnect storms stay bounded.
 const MAX_BATTERY_PROBES: usize = 8;
 
 type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
 
+/// What is remembered of a connected device from when it was added. A removal
+/// only carries the id.
+struct Known {
+    name: String,
+    /// Which time it was added. The same device can be removed and added again
+    /// while a lookup for its earlier time is still running.
+    generation: u64,
+}
+
+type Names = Arc<Mutex<HashMap<String, Known>>>;
+
+/// Counts every addition of a device, of any selector.
+static ADDITIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the device is still connected as it was when this lookup started.
+fn is_current(names: &HashMap<String, Known>, id: &str, generation: u64) -> bool {
+    names
+        .get(id)
+        .is_some_and(|known| known.generation == generation)
+}
+
 pub struct BluetoothWatch {
     watchers: Vec<DeviceWatcher>,
+    airpods: AirPods,
     shutdown: ShutdownSignal,
 }
 
@@ -40,18 +67,35 @@ impl BluetoothWatch {
             BluetoothDevice::GetDeviceSelectorFromConnectionStatus(connected)?,
             BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(connected)?,
         ];
+        let airpods = AirPods::new(sink.clone());
         let shutdown: ShutdownSignal = Arc::new((Mutex::new(false), Condvar::new()));
         let in_flight = Arc::new(AtomicUsize::new(0));
-        let mut watchers = Vec::with_capacity(selectors.len());
+        let mut watchers: Vec<DeviceWatcher> = Vec::with_capacity(selectors.len());
         for selector in &selectors {
-            watchers.push(watch(
+            match watch(
                 selector,
                 sink.clone(),
+                airpods.clone(),
                 shutdown.clone(),
                 in_flight.clone(),
-            )?);
+            ) {
+                Ok(watcher) => watchers.push(watcher),
+                Err(error) => {
+                    // The watchers that did start would otherwise go on, with
+                    // nothing left to stop them.
+                    for started in &watchers {
+                        let _ = started.Stop();
+                    }
+                    airpods.shutdown();
+                    return Err(error);
+                }
+            }
         }
-        Ok(Self { watchers, shutdown })
+        Ok(Self {
+            watchers,
+            airpods,
+            shutdown,
+        })
     }
 }
 
@@ -63,23 +107,26 @@ impl Drop for BluetoothWatch {
         for watcher in &self.watchers {
             let _ = watcher.Stop();
         }
+        self.airpods.shutdown();
     }
 }
 
 fn watch(
     selector: &HSTRING,
     sink: IndicatorSink,
+    airpods: AirPods,
     shutdown: ShutdownSignal,
     in_flight: Arc<AtomicUsize>,
 ) -> Result<DeviceWatcher> {
     let watcher = DeviceInformation::CreateWatcherAqsFilter(selector)?;
     // A removal only carries the id, so names are remembered from when added.
-    let names: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    let names: Names = Arc::default();
     // Everything already connected is listed first, which is not news.
     let enumerated = Arc::new(AtomicBool::new(false));
 
     let added_names = names.clone();
     let added_sink = sink.clone();
+    let added_airpods = airpods.clone();
     let added_enumerated = enumerated.clone();
     let added_shutdown = shutdown.clone();
     watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
@@ -92,20 +139,37 @@ fn watch(
             };
             let name = device.Name()?.to_string();
             let id = device.Id()?.to_string();
+            let generation = ADDITIONS.fetch_add(1, Ordering::Relaxed) + 1;
             added_names
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(id.clone(), name.clone());
-            if added_enumerated.load(Ordering::Relaxed) {
+                .insert(
+                    id.clone(),
+                    Known {
+                        name: name.clone(),
+                        generation,
+                    },
+                );
+            // Which device this is takes a lookup that blocks, so the rest is
+            // done on a thread of its own. Devices already connected are only
+            // looked at in case they are AirPods, to warn when they run low.
+            let news = added_enumerated.load(Ordering::Relaxed);
+            if news {
                 added_sink.send(Indicator::BluetoothConnected { name: name.clone() });
-                report_battery(
+            }
+            identify(
+                Device {
                     id,
                     name,
-                    added_sink.clone(),
-                    added_shutdown.clone(),
-                    in_flight.clone(),
-                );
-            }
+                    generation,
+                },
+                news,
+                added_names.clone(),
+                added_airpods.clone(),
+                added_sink.clone(),
+                added_shutdown.clone(),
+                in_flight.clone(),
+            );
             Ok(())
         },
     ))?;
@@ -119,11 +183,16 @@ fn watch(
             let Some(device) = device.as_ref() else {
                 return Ok(());
             };
-            if let Some(name) = names
+            let id = device.Id()?.to_string();
+            let name = names
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&device.Id()?.to_string())
-            {
+                .remove(&id)
+                .map(|known| known.name);
+            // After the name is gone, so that a lookup still running for this
+            // device does not register it as connected.
+            airpods.disconnected(&id);
+            if let Some(name) = name {
                 sink.send(Indicator::BluetoothDisconnected { name });
             }
             Ok(())
@@ -171,9 +240,23 @@ impl Drop for ProbeSlot {
     }
 }
 
-fn report_battery(
+struct Device {
     id: String,
     name: String,
+    generation: u64,
+}
+
+/// Finds out whether a connected device is AirPods. If it is, they are handed
+/// to the AirPods source and the generic battery notice stays out of the way,
+/// since that one tells a single level. If nothing comes of them within a
+/// while, the generic notice is given after all: the user gets one of the two.
+/// Otherwise a new connection gets the battery notice a moment after it
+/// connects, as always.
+fn identify(
+    device: Device,
+    news: bool,
+    names: Names,
+    airpods: AirPods,
     sink: IndicatorSink,
     shutdown: ShutdownSignal,
     in_flight: Arc<AtomicUsize>,
@@ -187,18 +270,58 @@ fn report_battery(
         .name("bt-battery".into())
         .spawn(move || {
             let _slot = slot;
-            if wait_or_cancel(&shutdown, BATTERY_DELAY) {
-                return;
-            }
+            let started = Instant::now();
             // SAFETY: Initializing WinRT MTA on this dedicated worker thread has no preconditions.
             unsafe {
                 let _ = RoInitialize(RO_INIT_MULTITHREADED);
             }
-            if let Some(percent) =
-                bluetooth_address(&id).and_then(|address| battery_level(&address))
+            if is_stopped(&shutdown) {
+                return;
+            }
+            let address = bluetooth_address(&device.id);
+            if let Some(model_id) = address.as_deref().and_then(airpods_model_id) {
+                // Under the lock, so that a removal, or one followed by another
+                // addition, cannot slip in between the check and the registration.
+                {
+                    let names = names.lock().unwrap_or_else(|e| e.into_inner());
+                    if !is_current(&names, &device.id, device.generation) {
+                        return;
+                    }
+                    airpods.connected(&device.id, &device.name, model_id, !news);
+                }
+                if !news {
+                    return;
+                }
+                if wait_or_cancel(
+                    &shutdown,
+                    AIRPODS_PATIENCE.saturating_sub(started.elapsed()),
+                ) {
+                    return;
+                }
+                // Still under the lock, and only the one that is owed the notice
+                // gives it, so it is never both and never neither.
+                let owed = {
+                    let names = names.lock().unwrap_or_else(|e| e.into_inner());
+                    is_current(&names, &device.id, device.generation)
+                        && airpods.give_up_announcing(model_id)
+                };
+                if !owed {
+                    return;
+                }
+            } else if news {
+                if wait_or_cancel(&shutdown, BATTERY_DELAY.saturating_sub(started.elapsed())) {
+                    return;
+                }
+            } else {
+                return;
+            }
+            if let Some(percent) = address.and_then(|address| battery_level(&address))
                 && !is_stopped(&shutdown)
             {
-                sink.send(Indicator::BluetoothBattery { name, percent });
+                sink.send(Indicator::BluetoothBattery {
+                    name: device.name,
+                    percent,
+                });
             }
         });
 }
