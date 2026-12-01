@@ -92,7 +92,11 @@ pub fn redact_sensitive(input: &str) -> String {
             out.push(' ');
         }
         let lower = word.to_ascii_lowercase();
-        if lower.contains("http://") || lower.contains("https://") || lower.contains("file://") {
+        if lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("file://")
+            || lower.contains("webcal://")
+        {
             out.push_str("[redacted-url]");
         } else if lower.contains(":\\users\\") || lower.contains(":/users/") {
             out.push_str("[redacted-path]");
@@ -127,10 +131,11 @@ mod tests {
 
     #[test]
     fn redact_strips_urls_and_user_paths() {
-        let input = "failed reading C:\\Users\\Alice\\AppData\\Roaming\\Islora\\config.toml from https://calendar.example/secret.ics";
+        let input = "failed reading C:\\Users\\Alice\\AppData\\Roaming\\Islora\\config.toml from https://calendar.example/secret.ics and webcal://cal.example/tok";
         let clean = redact_sensitive(input);
         assert!(!clean.contains("Alice"));
         assert!(!clean.contains("secret.ics"));
+        assert!(!clean.contains("cal.example"));
         assert!(clean.contains("[redacted-path]"));
         assert!(clean.contains("[redacted-url]"));
     }

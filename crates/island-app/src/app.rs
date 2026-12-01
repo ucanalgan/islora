@@ -3372,7 +3372,7 @@ impl App {
         if (loopback || prints_address())
             && let Ok(sharing) = &started
         {
-            eprintln!("sharing at {}", sharing.url);
+            eprintln!("sharing listening on {}", sharing.endpoint());
         }
         let Some((sharing, code)) = started.ok().and_then(|sharing| {
             let code = QrMatrix::encode(&sharing.url)?;
@@ -3514,7 +3514,7 @@ impl App {
         match ready {
             Some((sharing, download, join)) => {
                 if prints_address() {
-                    eprintln!("direct network {network} sharing at {}", sharing.url);
+                    eprintln!("direct sharing listening on {}", sharing.endpoint());
                 }
                 self.island.transfer_direct_ready(join, network, download);
                 self.sharing = Some(sharing);
@@ -3540,7 +3540,7 @@ impl App {
         match ready {
             Some((download, sharing)) => {
                 if prints_address() {
-                    eprintln!("hotspot sharing at {}", sharing.url);
+                    eprintln!("hotspot sharing listening on {}", sharing.endpoint());
                 }
                 self.island
                     .transfer_hotspot(download, "Mobil etkin nokta".into());
