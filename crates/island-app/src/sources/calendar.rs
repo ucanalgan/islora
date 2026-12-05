@@ -185,6 +185,29 @@ fn validate_calendar_url(address: &str) -> Option<String> {
     }
 }
 
+fn decode_calendar(bytes: Vec<u8>) -> String {
+    let (payload, little_endian) = match bytes.as_slice() {
+        [0xFF, 0xFE, payload @ ..] => (payload, true),
+        [0xFE, 0xFF, payload @ ..] => (payload, false),
+        _ => {
+            let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            return String::from_utf8_lossy(payload).into_owned();
+        }
+    };
+
+    let units = payload.chunks_exact(2).map(|chunk| {
+        let pair = [chunk[0], chunk[1]];
+        if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    char::decode_utf16(units)
+        .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
 fn read_bounded_file(path: &str, max_bytes: usize) -> std::io::Result<String> {
     let file = File::open(path)?;
     let mut bytes = Vec::new();
@@ -196,8 +219,7 @@ fn read_bounded_file(path: &str, max_bytes: usize) -> std::io::Result<String> {
             "calendar file too large",
         ));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf-8"))
+    Ok(decode_calendar(bytes))
 }
 
 fn download(address: &str) -> Result<String> {
@@ -291,7 +313,7 @@ fn download_with_limits(address: &str, timeout: Duration, max_bytes: usize) -> R
         reader.ReadBytes(&mut chunk)?;
         bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes).map_err(|_| Error::new(E_FAIL, "calendar payload is not utf-8"))
+    Ok(decode_calendar(bytes))
 }
 
 #[cfg(test)]
@@ -394,6 +416,40 @@ mod tests {
         assert_eq!(validate_calendar_url("file:///C:/Windows/win.ini"), None);
         assert_eq!(validate_calendar_url("javascript:alert(1)"), None);
         assert_eq!(validate_calendar_url(""), None);
+    }
+
+    #[test]
+    fn decode_calendar_strips_utf8_bom() {
+        let bytes = b"\xEF\xBB\xBFBEGIN:VCALENDAR".to_vec();
+        assert_eq!(decode_calendar(bytes), "BEGIN:VCALENDAR");
+    }
+
+    #[test]
+    fn decode_calendar_reads_utf16le_bom() {
+        let text = "BEGIN:VCALENDAR\r\nSUMMARY:Toplant\u{131} \u{1F4C5}";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode_calendar(bytes.clone()), text);
+
+        bytes.push(0xFF);
+        assert_eq!(decode_calendar(bytes), text);
+    }
+
+    #[test]
+    fn decode_calendar_reads_utf16be_bom() {
+        let text = "BEGIN:VCALENDAR\r\nSUMMARY:Toplant\u{131} \u{1F4C5}";
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(decode_calendar(bytes), text);
+    }
+
+    #[test]
+    fn decode_calendar_replaces_invalid_utf8_in_title() {
+        let bytes = b"BEGIN:VCALENDAR\r\nSUMMARY:Meet\xFDing\r\nEND:VCALENDAR".to_vec();
+        assert_eq!(
+            decode_calendar(bytes),
+            "BEGIN:VCALENDAR\r\nSUMMARY:Meet\u{FFFD}ing\r\nEND:VCALENDAR"
+        );
     }
 
     #[test]
