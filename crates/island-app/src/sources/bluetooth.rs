@@ -1,8 +1,8 @@
 //! Bluetooth devices connecting and disconnecting. A device watcher filtered on
 //! "connected" reports a device as added or removed when that status changes.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ const AIRPODS_PATIENCE: Duration = Duration::from_secs(10);
 /// Cap concurrent delayed battery/AirPods probe threads so rapid reconnect storms stay bounded.
 const MAX_BATTERY_PROBES: usize = 8;
 
-type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
+type ShutdownSignal = Arc<(Mutex<ProbeQueue<ProbeJob>>, Condvar)>;
 
 /// What is remembered of a connected device from when it was added. A removal
 /// only carries the id.
@@ -68,21 +68,21 @@ impl BluetoothWatch {
             BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(connected)?,
         ];
         let airpods = AirPods::new(sink.clone());
-        let shutdown: ShutdownSignal = Arc::new((Mutex::new(false), Condvar::new()));
-        let in_flight = Arc::new(AtomicUsize::new(0));
+        let shutdown: ShutdownSignal = Arc::new((Mutex::new(ProbeQueue::new()), Condvar::new()));
         let mut watchers: Vec<DeviceWatcher> = Vec::with_capacity(selectors.len());
-        for selector in &selectors {
+        for (watcher_id, selector) in selectors.iter().enumerate() {
             match watch(
                 selector,
+                watcher_id,
                 sink.clone(),
                 airpods.clone(),
                 shutdown.clone(),
-                in_flight.clone(),
             ) {
                 Ok(watcher) => watchers.push(watcher),
                 Err(error) => {
                     // The watchers that did start would otherwise go on, with
                     // nothing left to stop them.
+                    stop_probes(&shutdown);
                     for started in &watchers {
                         let _ = started.Stop();
                     }
@@ -101,9 +101,7 @@ impl BluetoothWatch {
 
 impl Drop for BluetoothWatch {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.shutdown;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cvar.notify_all();
+        stop_probes(&self.shutdown);
         for watcher in &self.watchers {
             let _ = watcher.Stop();
         }
@@ -113,10 +111,10 @@ impl Drop for BluetoothWatch {
 
 fn watch(
     selector: &HSTRING,
+    watcher_id: usize,
     sink: IndicatorSink,
     airpods: AirPods,
     shutdown: ShutdownSignal,
-    in_flight: Arc<AtomicUsize>,
 ) -> Result<DeviceWatcher> {
     let watcher = DeviceInformation::CreateWatcherAqsFilter(selector)?;
     // A removal only carries the id, so names are remembered from when added.
@@ -137,19 +135,21 @@ fn watch(
             let Some(device) = device.as_ref() else {
                 return Ok(());
             };
+            let connected_at = Instant::now();
             let name = device.Name()?.to_string();
             let id = device.Id()?.to_string();
-            let generation = ADDITIONS.fetch_add(1, Ordering::Relaxed) + 1;
-            added_names
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
+            let generation = {
+                let mut names = added_names.lock().unwrap_or_else(|e| e.into_inner());
+                let generation = ADDITIONS.fetch_add(1, Ordering::Relaxed) + 1;
+                names.insert(
                     id.clone(),
                     Known {
                         name: name.clone(),
                         generation,
                     },
                 );
+                generation
+            };
             // Which device this is takes a lookup that blocks, so the rest is
             // done on a thread of its own. Devices already connected are only
             // looked at in case they are AirPods, to warn when they run low.
@@ -157,18 +157,23 @@ fn watch(
             if news {
                 added_sink.send(Indicator::BluetoothConnected { name: name.clone() });
             }
-            identify(
-                Device {
-                    id,
-                    name,
-                    generation,
+            submit_probe(
+                &added_shutdown,
+                Probe {
+                    watcher: watcher_id,
+                    device: Device {
+                        id,
+                        name,
+                        generation,
+                    },
+                    work: ProbeJob {
+                        connected_at,
+                        news,
+                        names: added_names.clone(),
+                        airpods: added_airpods.clone(),
+                        sink: added_sink.clone(),
+                    },
                 },
-                news,
-                added_names.clone(),
-                added_airpods.clone(),
-                added_sink.clone(),
-                added_shutdown.clone(),
-                in_flight.clone(),
             );
             Ok(())
         },
@@ -184,11 +189,16 @@ fn watch(
                 return Ok(());
             };
             let id = device.Id()?.to_string();
-            let name = names
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id)
-                .map(|known| known.name);
+            let name = {
+                let mut names = names.lock().unwrap_or_else(|e| e.into_inner());
+                let name = names.remove(&id).map(|known| known.name);
+                removed_shutdown
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(watcher_id, &id);
+                name
+            };
             // After the name is gone, so that a lookup still running for this
             // device does not register it as connected.
             airpods.disconnected(&id);
@@ -216,27 +226,143 @@ fn watch(
 }
 
 fn is_stopped(shutdown: &ShutdownSignal) -> bool {
-    *shutdown.0.lock().unwrap_or_else(|e| e.into_inner())
+    shutdown.0.lock().unwrap_or_else(|e| e.into_inner()).stopped
+}
+
+fn stop_probes(shutdown: &ShutdownSignal) {
+    let (lock, cvar) = &**shutdown;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).stop();
+    cvar.notify_all();
 }
 
 /// Sleeps for `delay` unless `shutdown` is signaled first. Returns `true` if cancelled.
 fn wait_or_cancel(shutdown: &ShutdownSignal, delay: Duration) -> bool {
     let (lock, cvar) = &**shutdown;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard {
+    if guard.stopped {
         return true;
     }
     let (guard, _) = cvar
-        .wait_timeout_while(guard, delay, |stopped| !*stopped)
+        .wait_timeout_while(guard, delay, |queue| !queue.stopped)
         .unwrap_or_else(|e| e.into_inner());
-    *guard
+    guard.stopped
 }
 
-struct ProbeSlot(Arc<AtomicUsize>);
+struct Probe<T> {
+    watcher: usize,
+    device: Device,
+    work: T,
+}
 
-impl Drop for ProbeSlot {
+struct ProbeQueue<T> {
+    running: usize,
+    pending: VecDeque<Probe<T>>,
+    stopped: bool,
+}
+
+impl<T> ProbeQueue<T> {
+    fn new() -> Self {
+        Self {
+            running: 0,
+            pending: VecDeque::new(),
+            stopped: false,
+        }
+    }
+
+    fn submit(&mut self, probe: Probe<T>) -> Option<Probe<T>> {
+        if self.stopped {
+            return None;
+        }
+        if self.running < MAX_BATTERY_PROBES {
+            self.running += 1;
+            return Some(probe);
+        }
+        if let Some(pending) = self.pending.iter_mut().find(|pending| {
+            pending.watcher == probe.watcher && pending.device.id == probe.device.id
+        }) {
+            // A replacement keeps the device's place in the queue.
+            if pending.device.generation < probe.device.generation {
+                *pending = probe;
+            }
+        } else {
+            self.pending.push_back(probe);
+        }
+        None
+    }
+
+    fn finished(&mut self) -> Option<Probe<T>> {
+        let next = self.pending.pop_front();
+        if next.is_none() {
+            self.running -= 1;
+        }
+        next
+    }
+
+    fn cancel(&mut self, watcher: usize, id: &str) {
+        self.pending
+            .retain(|probe| probe.watcher != watcher || probe.device.id != id);
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.pending.clear();
+    }
+}
+
+struct ProbeJob {
+    connected_at: Instant,
+    news: bool,
+    names: Names,
+    airpods: AirPods,
+    sink: IndicatorSink,
+}
+
+fn submit_probe(shutdown: &ShutdownSignal, probe: Probe<ProbeJob>) {
+    // Keep the generation check and enqueue ordered with the removal handler.
+    let names = probe.work.names.clone();
+    let names = names.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_current(&names, &probe.device.id, probe.device.generation) {
+        return;
+    }
+    let mut queue = shutdown.0.lock().unwrap_or_else(|e| e.into_inner());
+    let next = queue.submit(probe);
+    start_probe(shutdown, &mut queue, next);
+}
+
+struct ProbeSlot<'a> {
+    shutdown: &'a ShutdownSignal,
+}
+
+impl Drop for ProbeSlot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut queue = self.shutdown.0.lock().unwrap_or_else(|e| e.into_inner());
+        let next = queue.finished();
+        start_probe(self.shutdown, &mut queue, next);
+    }
+}
+
+/// Starts the reserved job under the queue lock, so shutdown cannot overtake it.
+fn start_probe(
+    shutdown: &ShutdownSignal,
+    queue: &mut ProbeQueue<ProbeJob>,
+    mut next: Option<Probe<ProbeJob>>,
+) {
+    while let Some(Probe { device, work, .. }) = next {
+        let shutdown = shutdown.clone();
+        if std::thread::Builder::new()
+            .name("bt-battery".into())
+            .spawn(move || {
+                let _slot = ProbeSlot {
+                    shutdown: &shutdown,
+                };
+                identify(device, work, &shutdown);
+            })
+            .is_ok()
+        {
+            return;
+        }
+        // A failed spawn still has to release or hand off the reserved slot.
+        next = queue.finished();
     }
 }
 
@@ -246,85 +372,90 @@ struct Device {
     generation: u64,
 }
 
+impl Device {
+    fn battery_indicator(self, names: &HashMap<String, Known>, percent: u8) -> Option<Indicator> {
+        is_current(names, &self.id, self.generation).then(|| Indicator::BluetoothBattery {
+            name: self.name,
+            percent,
+        })
+    }
+}
+
 /// Finds out whether a connected device is AirPods. If it is, they are handed
 /// to the AirPods source and the generic battery notice stays out of the way,
 /// since that one tells a single level. If nothing comes of them within a
 /// while, the generic notice is given after all: the user gets one of the two.
 /// Otherwise a new connection gets the battery notice a moment after it
 /// connects, as always.
-fn identify(
-    device: Device,
-    news: bool,
-    names: Names,
-    airpods: AirPods,
-    sink: IndicatorSink,
-    shutdown: ShutdownSignal,
-    in_flight: Arc<AtomicUsize>,
-) {
-    if in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_BATTERY_PROBES {
-        in_flight.fetch_sub(1, Ordering::AcqRel);
+fn identify(device: Device, work: ProbeJob, shutdown: &ShutdownSignal) {
+    let ProbeJob {
+        connected_at,
+        news,
+        names,
+        airpods,
+        sink,
+    } = work;
+    if !is_current(
+        &names.lock().unwrap_or_else(|e| e.into_inner()),
+        &device.id,
+        device.generation,
+    ) || is_stopped(shutdown)
+    {
         return;
     }
-    let slot = ProbeSlot(in_flight);
-    let _ = std::thread::Builder::new()
-        .name("bt-battery".into())
-        .spawn(move || {
-            let _slot = slot;
-            let started = Instant::now();
-            // SAFETY: Initializing WinRT MTA on this dedicated worker thread has no preconditions.
-            unsafe {
-                let _ = RoInitialize(RO_INIT_MULTITHREADED);
-            }
-            if is_stopped(&shutdown) {
+    // SAFETY: Initializing WinRT MTA on this dedicated worker thread has no preconditions.
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let address = bluetooth_address(&device.id);
+    if let Some(found) = address.as_deref().and_then(find_airpods) {
+        let model_id = found.model_id;
+        // Under the lock, so that a removal, or one followed by another
+        // addition, cannot slip in between the check and the registration.
+        {
+            let names = names.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_current(&names, &device.id, device.generation) {
                 return;
             }
-            let address = bluetooth_address(&device.id);
-            if let Some(found) = address.as_deref().and_then(find_airpods) {
-                let model_id = found.model_id;
-                // Under the lock, so that a removal, or one followed by another
-                // addition, cannot slip in between the check and the registration.
-                {
-                    let names = names.lock().unwrap_or_else(|e| e.into_inner());
-                    if !is_current(&names, &device.id, device.generation) {
-                        return;
-                    }
-                    airpods.connected(&device.id, &device.name, found, !news);
-                }
-                if !news {
-                    return;
-                }
-                if wait_or_cancel(
-                    &shutdown,
-                    AIRPODS_PATIENCE.saturating_sub(started.elapsed()),
-                ) {
-                    return;
-                }
-                // Still under the lock, and only the one that is owed the notice
-                // gives it, so it is never both and never neither.
-                let owed = {
-                    let names = names.lock().unwrap_or_else(|e| e.into_inner());
-                    is_current(&names, &device.id, device.generation)
-                        && airpods.give_up_announcing(model_id)
-                };
-                if !owed {
-                    return;
-                }
-            } else if news {
-                if wait_or_cancel(&shutdown, BATTERY_DELAY.saturating_sub(started.elapsed())) {
-                    return;
-                }
-            } else {
-                return;
-            }
-            if let Some(percent) = address.and_then(|address| battery_level(&address))
-                && !is_stopped(&shutdown)
-            {
-                sink.send(Indicator::BluetoothBattery {
-                    name: device.name,
-                    percent,
-                });
-            }
-        });
+            airpods.connected(&device.id, &device.name, found, !news);
+        }
+        if !news {
+            return;
+        }
+        if wait_or_cancel(
+            shutdown,
+            AIRPODS_PATIENCE.saturating_sub(connected_at.elapsed()),
+        ) {
+            return;
+        }
+        // Still under the lock, and only the one that is owed the notice
+        // gives it, so it is never both and never neither.
+        let owed = {
+            let names = names.lock().unwrap_or_else(|e| e.into_inner());
+            is_current(&names, &device.id, device.generation)
+                && airpods.give_up_announcing(model_id)
+        };
+        if !owed {
+            return;
+        }
+    } else if news {
+        if wait_or_cancel(
+            shutdown,
+            BATTERY_DELAY.saturating_sub(connected_at.elapsed()),
+        ) {
+            return;
+        }
+    } else {
+        return;
+    }
+    if let Some(percent) = address.and_then(|address| battery_level(&address)) {
+        let names = names.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_stopped(shutdown)
+            && let Some(indicator) = device.battery_indicator(&names, percent)
+        {
+            sink.send(indicator);
+        }
+    }
 }
 
 fn battery_level(address: &str) -> Option<u8> {
@@ -359,18 +490,116 @@ mod tests {
 
     use super::*;
 
+    fn probe(watcher: usize, id: &str, generation: u64) -> Probe<()> {
+        Probe {
+            watcher,
+            device: Device {
+                id: id.into(),
+                name: id.into(),
+                generation,
+            },
+            work: (),
+        }
+    }
+
+    fn full_probe_queue() -> ProbeQueue<()> {
+        let mut queue = ProbeQueue::new();
+        for generation in 1..=8 {
+            assert!(queue.submit(probe(0, "running", generation)).is_some());
+        }
+        queue
+    }
+
+    #[test]
+    fn battery_probe_starts_ninth_job_when_a_slot_frees() {
+        let mut queue = full_probe_queue();
+        assert!(queue.submit(probe(1, "ninth", 9)).is_none());
+        assert!(queue.submit(probe(0, "tenth", 10)).is_none());
+
+        assert_eq!(queue.finished().unwrap().device.id, "ninth");
+        assert!(queue.submit(probe(1, "eleventh", 11)).is_none());
+        assert_eq!(queue.finished().unwrap().device.id, "tenth");
+        assert_eq!(queue.finished().unwrap().device.id, "eleventh");
+        assert!(queue.finished().is_none());
+        assert!(queue.submit(probe(0, "twelfth", 12)).is_some());
+    }
+
+    #[test]
+    fn battery_probe_keeps_newest_pending_generation() {
+        let mut queue = full_probe_queue();
+        assert!(queue.submit(probe(0, "shared", 9)).is_none());
+        assert!(queue.submit(probe(1, "shared", 10)).is_none());
+        assert!(queue.submit(probe(0, "shared", 12)).is_none());
+        assert!(queue.submit(probe(0, "shared", 11)).is_none());
+
+        let updated = queue.finished().unwrap();
+        assert_eq!((updated.watcher, updated.device.generation), (0, 12));
+        let other = queue.finished().unwrap();
+        assert_eq!((other.watcher, other.device.generation), (1, 10));
+        assert!(queue.finished().is_none());
+    }
+
+    #[test]
+    fn battery_probe_cancels_only_the_removed_watchers_pending_job() {
+        let mut queue = full_probe_queue();
+        assert!(queue.submit(probe(0, "shared", 9)).is_none());
+        assert!(queue.submit(probe(1, "shared", 10)).is_none());
+
+        queue.cancel(0, "shared");
+
+        assert_eq!(queue.finished().unwrap().watcher, 1);
+        assert!(queue.finished().is_none());
+    }
+
+    #[test]
+    fn battery_probe_shutdown_discards_pending_work() {
+        let mut queue = full_probe_queue();
+        assert!(queue.submit(probe(0, "pending", 9)).is_none());
+
+        queue.stop();
+
+        assert!(queue.pending.is_empty());
+        assert!(queue.finished().is_none());
+        assert!(queue.submit(probe(1, "after shutdown", 10)).is_none());
+        assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn battery_probe_does_not_publish_a_stale_generation() {
+        let mut names = HashMap::new();
+        let id = "reconnected";
+        let old = probe(0, id, 1).device;
+        let current = probe(0, id, 2).device;
+
+        assert!(
+            probe(0, id, 1)
+                .device
+                .battery_indicator(&names, 42)
+                .is_none()
+        );
+        names.insert(
+            id.into(),
+            Known {
+                name: id.into(),
+                generation: 2,
+            },
+        );
+
+        assert!(old.battery_indicator(&names, 42).is_none());
+        assert!(matches!(
+            current.battery_indicator(&names, 75),
+            Some(Indicator::BluetoothBattery { name, percent: 75 }) if name == id
+        ));
+    }
+
     #[test]
     fn battery_wait_cancels_immediately_on_shutdown() {
-        let shutdown: ShutdownSignal = Arc::new((Mutex::new(false), Condvar::new()));
+        let shutdown: ShutdownSignal = Arc::new((Mutex::new(ProbeQueue::new()), Condvar::new()));
         let signal = shutdown.clone();
         let worker = std::thread::spawn(move || wait_or_cancel(&signal, Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
         let started = Instant::now();
-        {
-            let (lock, cvar) = &*shutdown;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
+        stop_probes(&shutdown);
         let cancelled = worker.join().unwrap();
         assert!(cancelled);
         assert!(started.elapsed() < Duration::from_secs(1));
