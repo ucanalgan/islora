@@ -2,9 +2,10 @@
 //! nothing here wakes the process unless the state actually changes.
 
 use std::mem::size_of;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use island_core::fullscreen::{ScreenRect, fills_screen, is_desktop_class};
+use island_core::fullscreen::{ScreenRect, is_desktop_class, scan_step};
 use windows::Win32::Foundation::{FALSE, HANDLE, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -216,7 +217,8 @@ struct Search {
     covered: bool,
 }
 
-/// Visits windows front to back and stops at the first one over the island.
+/// Visits windows front to back until one over the island fills the monitor
+/// or is maximized with a caption.
 unsafe extern "system" fn front_of_island(hwnd: HWND, data: LPARAM) -> BOOL {
     let search = unsafe { &mut *(data.0 as *mut Search) };
     if !could_be_in_front(hwnd, search.own) {
@@ -233,8 +235,13 @@ unsafe extern "system" fn front_of_island(hwnd: HWND, data: LPARAM) -> BOOL {
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
     let maximized_with_caption =
         unsafe { IsZoomed(hwnd) }.as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0;
-    search.covered = fills_screen(rect, search.screen, maximized_with_caption);
-    FALSE
+    match scan_step(rect, search.screen, maximized_with_caption) {
+        ControlFlow::Continue(()) => TRUE,
+        ControlFlow::Break(covered) => {
+            search.covered = covered;
+            FALSE
+        }
+    }
 }
 
 /// Whether a window can be what is seen in front of the island. The island's
