@@ -4,6 +4,8 @@
 //! Its word is needed before the island hides, but the island hides only when
 //! a window fills the island's own screen in front of it.
 
+use std::ops::ControlFlow;
+
 #[derive(Clone, Copy, Default)]
 pub struct FullscreenWatch {
     reported: bool,
@@ -60,6 +62,22 @@ impl ScreenRect {
 /// itself, and is no full screen app.
 pub fn fills_screen(window: ScreenRect, screen: ScreenRect, maximized_with_caption: bool) -> bool {
     !maximized_with_caption && window.contains(screen)
+}
+
+/// Decides whether to continue past an intersecting window or stop with
+/// its fullscreen coverage.
+pub fn scan_step(
+    window: ScreenRect,
+    screen: ScreenRect,
+    maximized_with_caption: bool,
+) -> ControlFlow<bool> {
+    if fills_screen(window, screen, maximized_with_caption) {
+        ControlFlow::Break(true)
+    } else if maximized_with_caption {
+        ControlFlow::Break(false)
+    } else {
+        ControlFlow::Continue(())
+    }
 }
 
 /// The windows of the desktop and the taskbar, which Windows wrongly counts as
@@ -159,6 +177,37 @@ mod tests {
             bottom: 1088,
         };
         assert!(!fills_screen(maximized, PRIMARY, true));
+    }
+
+    #[test]
+    fn scan_step_follows_window_order() {
+        let partial = (
+            ScreenRect {
+                left: 800,
+                top: 0,
+                right: 1100,
+                bottom: 400,
+            },
+            false,
+        );
+        let fullscreen = (PRIMARY, false);
+        let maximized = (
+            ScreenRect {
+                bottom: PRIMARY.bottom - 40,
+                ..PRIMARY
+            },
+            true,
+        );
+        let scan = |windows: &[(ScreenRect, bool)]| {
+            windows
+                .iter()
+                .try_for_each(|&(rect, maximized)| scan_step(rect, PRIMARY, maximized))
+        };
+
+        assert_eq!(scan(&[partial, fullscreen]), ControlFlow::Break(true));
+        assert_eq!(scan(&[partial, partial]), ControlFlow::Continue(()));
+        assert_eq!(scan(&[maximized, fullscreen]), ControlFlow::Break(false));
+        assert_eq!(scan(&[]), ControlFlow::Continue(()));
     }
 
     #[test]
