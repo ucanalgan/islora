@@ -1559,6 +1559,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clicking_the_idle_compact_island_opens_home_without_quick_controls() {
+        let mut island = Island::new();
+        island.peek(0);
+        let frame = island.frame(0);
+        assert_eq!(frame.presentation, Presentation::Compact);
+        assert!(frame.activity.is_none());
+        assert!(frame.home.is_none());
+
+        island.click(100);
+
+        assert!(island.frame(100).home.is_some());
+        assert!(island.quick_controls().is_none());
+    }
+
+    #[test]
+    fn opening_quick_controls_from_home_closes_home() {
+        let mut island = Island::new();
+        island.open_home();
+        assert!(island.frame(0).home.is_some());
+
+        island.open_quick_controls(100, None);
+
+        assert!(island.frame(100).home.is_none());
+        assert!(island.quick_controls().is_some());
+    }
+
+    #[test]
     fn quick_controls_hover_restarts_timeout_after_each_leave() {
         let mut island = Island::new();
         island.open_quick_controls(0, Some(1_000));
