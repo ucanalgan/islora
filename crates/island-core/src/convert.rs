@@ -2,6 +2,7 @@
 //! file is called. The new file goes beside the original, which stays as it was.
 
 use crate::files::{extension, file_name};
+use crate::settings::Language;
 
 /// The longest side of a picture made smaller, in pixels.
 pub const SMALLER_SIDE: u32 = 1600;
@@ -19,20 +20,24 @@ pub enum Target {
 impl Target {
     pub const ALL: [Target; 3] = [Target::Jpg, Target::Png, Target::Smaller];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Target::Jpg => "JPG",
-            Target::Png => "PNG",
-            Target::Smaller => "Küçült",
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Target::Jpg, _) => "JPG",
+            (Target::Png, _) => "PNG",
+            (Target::Smaller, Language::English) => "Resize",
+            (Target::Smaller, Language::Turkish) => "K\u{fc}\u{e7}\u{fc}lt",
         }
     }
 
     /// A word on what the choice is good for.
-    pub fn hint(self) -> &'static str {
-        match self {
-            Target::Jpg => "Her yerde açılır",
-            Target::Png => "Kayıpsız, saydam",
-            Target::Smaller => "Paylaşmak için",
+    pub fn hint(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Target::Jpg, Language::English) => "Opens anywhere",
+            (Target::Jpg, Language::Turkish) => "Her yerde a\u{e7}\u{131}l\u{131}r",
+            (Target::Png, Language::English) => "Lossless, transparent",
+            (Target::Png, Language::Turkish) => "Kay\u{131}ps\u{131}z, saydam",
+            (Target::Smaller, Language::English) => "For sharing",
+            (Target::Smaller, Language::Turkish) => "Payla\u{15f}mak i\u{e7}in",
         }
     }
 
@@ -43,9 +48,10 @@ impl Target {
         }
     }
 
-    fn suffix(self) -> &'static str {
-        match self {
-            Target::Smaller => " (küçük)",
+    fn suffix(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Target::Smaller, Language::English) => " (small)",
+            (Target::Smaller, Language::Turkish) => " (k\u{fc}\u{e7}\u{fc}k)",
             _ => "",
         }
     }
@@ -53,7 +59,12 @@ impl Target {
 
 /// Where the converted copy of `source` goes. A number is added rather than
 /// replacing anything, the original included.
-pub fn output_path(source: &str, target: Target, exists: impl Fn(&str) -> bool) -> String {
+pub fn output_path(
+    source: &str,
+    target: Target,
+    lang: Language,
+    exists: impl Fn(&str) -> bool,
+) -> String {
     let name = file_name(source);
     let folder = &source[..source.len() - name.len()];
     let old_extension = extension(source);
@@ -62,7 +73,7 @@ pub fn output_path(source: &str, target: Target, exists: impl Fn(&str) -> bool) 
     } else {
         &name[..name.len() - old_extension.len() - 1]
     };
-    let base = format!("{folder}{stem}{}", target.suffix());
+    let base = format!("{folder}{stem}{}", target.suffix(lang));
     let taken = |candidate: &str| candidate.eq_ignore_ascii_case(source) || exists(candidate);
 
     let first = format!("{base}.{}", target.extension());
@@ -91,6 +102,35 @@ pub fn smaller_size(width: u32, height: u32) -> (u32, u32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn messages_follow_language() {
+        for (lang, labels, hints, resized) in [
+            (
+                Language::English,
+                ["JPG", "PNG", "Resize"],
+                ["Opens anywhere", "Lossless, transparent", "For sharing"],
+                "tatil (small).jpg",
+            ),
+            (
+                Language::Turkish,
+                ["JPG", "PNG", "K\u{fc}\u{e7}\u{fc}lt"],
+                [
+                    "Her yerde a\u{e7}\u{131}l\u{131}r",
+                    "Kay\u{131}ps\u{131}z, saydam",
+                    "Payla\u{15f}mak i\u{e7}in",
+                ],
+                "tatil (k\u{fc}\u{e7}\u{fc}k).jpg",
+            ),
+        ] {
+            assert_eq!(Target::ALL.map(|target| target.label(lang)), labels);
+            assert_eq!(Target::ALL.map(|target| target.hint(lang)), hints);
+            assert_eq!(
+                output_path("tatil.png", Target::Smaller, lang, nothing_there),
+                resized
+            );
+        }
+    }
+
     fn nothing_there(_: &str) -> bool {
         false
     }
@@ -98,16 +138,31 @@ mod tests {
     #[test]
     fn the_copy_goes_beside_the_original() {
         assert_eq!(
-            output_path(r"C:\Foto\tatil.heic", Target::Jpg, nothing_there),
+            output_path(
+                r"C:\Foto\tatil.heic",
+                Target::Jpg,
+                Language::Turkish,
+                nothing_there
+            ),
             r"C:\Foto\tatil.jpg"
         );
         assert_eq!(
-            output_path(r"C:\Foto\tatil.heic", Target::Png, nothing_there),
+            output_path(
+                r"C:\Foto\tatil.heic",
+                Target::Png,
+                Language::Turkish,
+                nothing_there
+            ),
             r"C:\Foto\tatil.png"
         );
         assert_eq!(
-            output_path(r"C:\Foto\tatil.heic", Target::Smaller, nothing_there),
-            r"C:\Foto\tatil (küçük).jpg"
+            output_path(
+                r"C:\Foto\tatil.heic",
+                Target::Smaller,
+                Language::Turkish,
+                nothing_there
+            ),
+            "C:\\Foto\\tatil (k\u{fc}\u{e7}\u{fc}k).jpg"
         );
     }
 
@@ -115,12 +170,17 @@ mod tests {
     fn nothing_is_ever_replaced() {
         // The original itself, whatever the case of its name.
         assert_eq!(
-            output_path(r"C:\Foto\ekran.JPG", Target::Jpg, nothing_there),
+            output_path(
+                r"C:\Foto\ekran.JPG",
+                Target::Jpg,
+                Language::Turkish,
+                nothing_there
+            ),
             r"C:\Foto\ekran (2).jpg"
         );
         let taken = |path: &str| path == r"C:\Foto\a.png" || path == r"C:\Foto\a (2).png";
         assert_eq!(
-            output_path(r"C:\Foto\a.bmp", Target::Png, taken),
+            output_path(r"C:\Foto\a.bmp", Target::Png, Language::Turkish, taken),
             r"C:\Foto\a (3).png"
         );
     }
@@ -128,11 +188,21 @@ mod tests {
     #[test]
     fn dots_inside_a_name_stay() {
         assert_eq!(
-            output_path(r"C:\a\v1.2 son.webp", Target::Png, nothing_there),
+            output_path(
+                r"C:\a\v1.2 son.webp",
+                Target::Png,
+                Language::Turkish,
+                nothing_there
+            ),
             r"C:\a\v1.2 son.png"
         );
         assert_eq!(
-            output_path(r"C:\a\adsız", Target::Jpg, nothing_there),
+            output_path(
+                "C:\\a\\ads\u{131}z",
+                Target::Jpg,
+                Language::Turkish,
+                nothing_there
+            ),
             r"C:\a\adsız.jpg"
         );
     }

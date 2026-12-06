@@ -8,6 +8,7 @@
 use std::fmt::Write;
 
 use crate::files::{extension, format_size};
+use crate::settings::Language;
 
 /// The longest request head accepted. Phones send well under 2 KB.
 pub const MAX_HEAD: usize = 8 * 1024;
@@ -190,24 +191,40 @@ fn escape_html(text: &str) -> String {
 }
 
 /// The page the phone opens: each file with a button that downloads it.
-pub fn page(token: &str, files: &[(String, u64)]) -> String {
+pub fn page(token: &str, files: &[(String, u64)], lang: Language) -> String {
+    let (download, detail) = match lang {
+        Language::English => (
+            "Download",
+            "Islora is sending from this computer. The link is only available on this network for a short time.",
+        ),
+        Language::Turkish => (
+            "\u{130}ndir",
+            "Islora bu bilgisayardan g\u{f6}nderiyor. Ba\u{11f}lant\u{131} yaln\u{131}zca bu a\u{11f}da ve k\u{131}sa bir s\u{fc}re a\u{e7}\u{131}k.",
+        ),
+    };
     let mut rows = String::new();
     for (index, (name, size)) in files.iter().enumerate() {
+        let size = match lang {
+            Language::English if *size < 1024 => format!("{size} B"),
+            Language::English => format_size(*size).replace(',', "."),
+            Language::Turkish => format_size(*size),
+        };
         let _ = write!(
             rows,
-            "<li><div><b>{}</b><span>{}</span></div><a href=\"/{token}/{index}/{}\" download>İndir</a></li>",
+            "<li><div><b>{}</b><span>{size}</span></div><a href=\"/{token}/{index}/{}\" download>{download}</a></li>",
             escape_html(name),
-            format_size(*size),
             percent_encode(name),
         );
     }
-    let title = if files.len() == 1 {
-        "Dosya hazır"
-    } else {
-        "Dosyalar hazır"
+    let title = match (lang, files.len() == 1) {
+        (Language::English, true) => "File ready",
+        (Language::English, false) => "Files ready",
+        (Language::Turkish, true) => "Dosya haz\u{131}r",
+        (Language::Turkish, false) => "Dosyalar haz\u{131}r",
     };
+    let language = lang.setting();
     format!(
-        "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
+        "<!doctype html><html lang=\"{language}\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <title>Islora</title><style>\
 body{{margin:0;font:16px/1.4 system-ui,sans-serif;background:#0b0b0d;color:#f2f2f4}}\
@@ -219,7 +236,7 @@ li div{{flex:1;min-width:0}}b{{display:block;overflow:hidden;text-overflow:ellip
 span{{color:#9a9aa2;font-size:14px}}\
 a{{background:#2fbf71;color:#04170c;font-weight:600;text-decoration:none;padding:10px 18px;border-radius:999px}}\
 </style></head><body><main><h1>{title}</h1>\
-<p>Islora bu bilgisayardan gönderiyor. Bağlantı yalnızca bu ağda ve kısa bir süre açık.</p>\
+<p>{detail}</p>\
 <ul>{rows}</ul></main></body></html>"
     )
 }
@@ -263,6 +280,46 @@ pub fn token(random: &[u8; 13]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_follow_language() {
+        let files = [("a.txt".to_owned(), 1), ("b.txt".to_owned(), 2048)];
+        for (lang, single, multiple, button, detail, small_size, large_size) in [
+            (
+                Language::English,
+                "File ready",
+                "Files ready",
+                "Download",
+                "Islora is sending from this computer. The link is only available on this network for a short time.",
+                "1 B",
+                "2.0 KB",
+            ),
+            (
+                Language::Turkish,
+                "Dosya haz\u{131}r",
+                "Dosyalar haz\u{131}r",
+                "\u{130}ndir",
+                "Islora bu bilgisayardan g\u{f6}nderiyor. Ba\u{11f}lant\u{131} yaln\u{131}zca bu a\u{11f}da ve k\u{131}sa bir s\u{fc}re a\u{e7}\u{131}k.",
+                "1 bayt",
+                "2,0 KB",
+            ),
+        ] {
+            let single_page = page("tok", &files[..1], lang);
+            let multiple_page = page("tok", &files, lang);
+            assert!(single_page.contains(&format!("<html lang=\"{}\">", lang.setting())));
+            assert!(single_page.contains(&format!("<h1>{single}</h1>")));
+            assert!(multiple_page.contains(&format!("<h1>{multiple}</h1>")));
+            assert!(multiple_page.contains(&format!("<p>{detail}</p>")));
+            assert_eq!(
+                multiple_page
+                    .matches(&format!(" download>{button}</a>"))
+                    .count(),
+                2
+            );
+            assert!(multiple_page.contains(&format!("<span>{small_size}</span>")));
+            assert!(multiple_page.contains(&format!("<span>{large_size}</span>")));
+        }
+    }
 
     #[test]
     fn a_request_head_is_read() {
@@ -352,12 +409,12 @@ mod tests {
 
     #[test]
     fn the_page_escapes_names_and_links_each_file() {
-        let page = page("tok", &[("<b>.txt".to_owned(), 2048)]);
+        let page = page("tok", &[("<b>.txt".to_owned(), 2048)], Language::Turkish);
         assert!(page.contains("&lt;b&gt;.txt"));
         assert!(!page.contains("<b>.txt"));
         assert!(page.contains("href=\"/tok/0/%3Cb%3E.txt\""));
         assert!(page.contains("2,0 KB"));
-        assert!(page.contains("Dosya hazır"));
+        assert!(page.contains("Dosya haz\u{131}r"));
     }
 
     #[test]

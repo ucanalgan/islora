@@ -2,6 +2,8 @@
 //! worked out from the firewall's own settings and its rules for this app.
 //! Reading them is the app's job; this only decides.
 
+use crate::settings::Language;
+
 /// The firewall's profiles, as Windows numbers them.
 pub const DOMAIN: u32 = 1;
 pub const PRIVATE: u32 = 2;
@@ -49,11 +51,17 @@ pub enum Reach {
 
 impl Reach {
     /// What the open code says about it, if anything.
-    pub fn warning(self) -> Option<&'static str> {
-        match self {
-            Reach::Open => None,
-            Reach::Asks => Some("Windows izin sorarsa izin ver"),
-            Reach::Blocked => Some("Güvenlik duvarı bu ağda engelliyor"),
+    pub fn warning(self, lang: Language) -> Option<&'static str> {
+        match (self, lang) {
+            (Reach::Open, _) => None,
+            (Reach::Asks, Language::English) => Some("Allow access if Windows asks"),
+            (Reach::Asks, Language::Turkish) => Some("Windows izin sorarsa izin ver"),
+            (Reach::Blocked, Language::English) => {
+                Some("The firewall blocks access on this network")
+            }
+            (Reach::Blocked, Language::Turkish) => {
+                Some("G\u{fc}venlik duvar\u{131} bu a\u{11f}da engelliyor")
+            }
         }
     }
 }
@@ -91,6 +99,26 @@ pub fn reach(settings: Profile, rules: &[Rule], profile: u32) -> Reach {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_follow_language() {
+        for (lang, asks, blocked) in [
+            (
+                Language::English,
+                "Allow access if Windows asks",
+                "The firewall blocks access on this network",
+            ),
+            (
+                Language::Turkish,
+                "Windows izin sorarsa izin ver",
+                "G\u{fc}venlik duvar\u{131} bu a\u{11f}da engelliyor",
+            ),
+        ] {
+            assert_eq!(Reach::Open.warning(lang), None);
+            assert_eq!(Reach::Asks.warning(lang), Some(asks));
+            assert_eq!(Reach::Blocked.warning(lang), Some(blocked));
+        }
+    }
 
     const ON: Profile = Profile {
         enabled: true,
@@ -180,12 +208,5 @@ mod tests {
             ..ON
         };
         assert_eq!(reach(open_door, &[], PUBLIC), Reach::Open);
-    }
-
-    #[test]
-    fn only_trouble_is_worth_a_word() {
-        assert_eq!(Reach::Open.warning(), None);
-        assert!(Reach::Asks.warning().is_some());
-        assert!(Reach::Blocked.warning().is_some());
     }
 }

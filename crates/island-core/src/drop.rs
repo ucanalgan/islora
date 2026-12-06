@@ -5,6 +5,7 @@ use crate::convert::Target;
 use crate::files::{DroppedFile, summary};
 pub use crate::geometry::Rect;
 use crate::layout::Pill;
+use crate::settings::Language;
 
 const MARGIN: f32 = 18.0;
 const GAP: f32 = 10.0;
@@ -35,11 +36,14 @@ pub enum Zone {
 impl Zone {
     pub const ALL: [Zone; 3] = [Zone::Shelf, Zone::Phone, Zone::Convert];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Zone::Shelf => "Raf",
-            Zone::Phone => "Telefona gönder",
-            Zone::Convert => "Dönüştür",
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Zone::Shelf, Language::English) => "Shelf",
+            (Zone::Shelf, Language::Turkish) => "Raf",
+            (Zone::Phone, Language::English) => "Send to phone",
+            (Zone::Phone, Language::Turkish) => "Telefona g\u{f6}nder",
+            (Zone::Convert, Language::English) => "Convert",
+            (Zone::Convert, Language::Turkish) => "D\u{f6}n\u{fc}\u{15f}t\u{fc}r",
         }
     }
 
@@ -68,6 +72,23 @@ impl Zone {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropRefusal {
+    FoldersCannotBeSent,
+    ImagesOnly,
+}
+
+impl DropRefusal {
+    pub fn text(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::FoldersCannotBeSent, Language::English) => "Folders cannot be sent",
+            (Self::FoldersCannotBeSent, Language::Turkish) => "Klas\u{f6}rler g\u{f6}nderilemez",
+            (Self::ImagesOnly, Language::English) => "Images only",
+            (Self::ImagesOnly, Language::Turkish) => "Yaln\u{131}zca g\u{f6}rseller",
+        }
+    }
+}
+
 /// What the panel shows while files are dragged over it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DropView {
@@ -75,8 +96,8 @@ pub struct DropView {
     /// The zone under the pointer, which lights up.
     pub hovered: Option<Zone>,
     /// Why a zone cannot take these files, if it cannot.
-    pub phone_refusal: Option<&'static str>,
-    pub convert_refusal: Option<&'static str>,
+    pub phone_refusal: Option<DropRefusal>,
+    pub convert_refusal: Option<DropRefusal>,
 }
 
 impl DropView {
@@ -87,12 +108,12 @@ impl DropView {
         DropView {
             header: summary(files),
             hovered: None,
-            phone_refusal: only_folders.then_some("Klasörler gönderilemez"),
-            convert_refusal: (!any_image).then_some("Yalnızca görseller"),
+            phone_refusal: only_folders.then_some(DropRefusal::FoldersCannotBeSent),
+            convert_refusal: (!any_image).then_some(DropRefusal::ImagesOnly),
         }
     }
 
-    pub fn refusal(&self, zone: Zone) -> Option<&'static str> {
+    pub fn refusal(&self, zone: Zone) -> Option<DropRefusal> {
         match zone {
             Zone::Shelf => None,
             Zone::Phone => self.phone_refusal,
@@ -280,6 +301,44 @@ pub fn on_transfer_direct(x: f32, y: f32) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn messages_follow_language() {
+        let folder = DroppedFile {
+            path: "folder".into(),
+            size: 0,
+            is_folder: true,
+        };
+        let view = DropView::for_files(&[folder]);
+        for (lang, labels, phone, convert) in [
+            (
+                Language::English,
+                ["Shelf", "Send to phone", "Convert"],
+                "Folders cannot be sent",
+                "Images only",
+            ),
+            (
+                Language::Turkish,
+                [
+                    "Raf",
+                    "Telefona g\u{f6}nder",
+                    "D\u{f6}n\u{fc}\u{15f}t\u{fc}r",
+                ],
+                "Klas\u{f6}rler g\u{f6}nderilemez",
+                "Yaln\u{131}zca g\u{f6}rseller",
+            ),
+        ] {
+            assert_eq!(Zone::ALL.map(|zone| zone.label(lang)), labels);
+            assert_eq!(
+                view.refusal(Zone::Phone).map(|reason| reason.text(lang)),
+                Some(phone)
+            );
+            assert_eq!(
+                view.refusal(Zone::Convert).map(|reason| reason.text(lang)),
+                Some(convert)
+            );
+        }
+    }
+
     fn inside_pill(rect: Rect) -> bool {
         rect.x >= 0.0
             && rect.y >= 0.0
@@ -311,7 +370,7 @@ mod tests {
             header: "not.pdf · 1 KB".into(),
             hovered: None,
             phone_refusal: None,
-            convert_refusal: Some("Yalnızca görseller"),
+            convert_refusal: Some(DropRefusal::ImagesOnly),
         };
         let convert = Zone::Convert.bounds();
         assert_eq!(view.accepting(convert.x + 10.0, convert.y + 10.0), None);
@@ -335,9 +394,12 @@ mod tests {
             (None, None)
         );
         let papers = DropView::for_files(&[file("b.pdf", false)]);
-        assert_eq!(papers.convert_refusal, Some("Yalnızca görseller"));
+        assert_eq!(papers.convert_refusal, Some(DropRefusal::ImagesOnly));
         let folders = DropView::for_files(&[file(r"C:\a\Klasör", true)]);
-        assert_eq!(folders.phone_refusal, Some("Klasörler gönderilemez"));
+        assert_eq!(
+            folders.phone_refusal,
+            Some(DropRefusal::FoldersCannotBeSent)
+        );
         assert_eq!(folders.refusal(Zone::Shelf), None);
     }
 

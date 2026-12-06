@@ -4046,7 +4046,7 @@ impl App {
             && !self.island.transfer_is_direct()
         {
             self.island
-                .transfer_warning(reach.warning().map(str::to_owned));
+                .transfer_warning(reach.warning(crate::i18n::current()).map(str::to_owned));
             self.refresh();
         }
     }
