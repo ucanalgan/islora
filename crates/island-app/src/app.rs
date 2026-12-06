@@ -4444,6 +4444,10 @@ impl App {
         }
     }
 
+    // Slider IDs are distinct across pages and from positional button IDs.
+    const UIA_VOLUME_SLIDER_ID: i32 = 1001;
+    const UIA_BRIGHTNESS_SLIDER_ID: i32 = 1002;
+
     fn sync_island_uia(&self, frame: &Frame, _now: Millis) {
         if let Some(PanelView::QuickControls(view)) = &frame.panel {
             let targets = self.quick_controls_targets(view.page, view.modes_offered);
@@ -4604,8 +4608,17 @@ impl App {
                         (format!("{mins} {unit}"), A11yRole::Button, None, None)
                     }
                 };
-                nodes.push(A11yNode {
-                    runtime_id: idx as i32 + 1,
+                let slider = match (target, view.page) {
+                    (QuickTarget::Slider, QuickPage::Volume) => view
+                        .volume
+                        .map(|(percent, _)| (Self::UIA_VOLUME_SLIDER_ID, percent)),
+                    (QuickTarget::Slider, QuickPage::Brightness) => view
+                        .brightness
+                        .map(|percent| (Self::UIA_BRIGHTNESS_SLIDER_ID, percent)),
+                    _ => None,
+                };
+                let node = A11yNode {
+                    runtime_id: slider.map_or(idx as i32 + 1, |(id, _)| id),
                     automation_id: format!("qc_{}", idx + 1),
                     name,
                     role,
@@ -4617,9 +4630,13 @@ impl App {
                     focused: focused == Some(target),
                     toggled,
                     value_text,
+                };
+                nodes.push(uia::A11yNodeSnapshot {
+                    node,
+                    range_value: slider.map(|(_, percent)| uia::A11yRangeValue::percent(percent)),
                 });
             }
-            self.island_uia.update_nodes(nodes);
+            self.island_uia.update_node_snapshots(nodes);
         } else if uia::clients_listening() {
             let mut nodes = Vec::new();
             if let Some(activity) = frame.activity.as_ref().filter(|a| !a.title.is_empty()) {
@@ -4650,6 +4667,43 @@ impl App {
         } else {
             self.island_uia.update_nodes(Vec::new());
         }
+    }
+
+    fn on_island_uia_set_value(&mut self, runtime_id: i32, percent: isize) {
+        if !(0..=100).contains(&percent) {
+            return;
+        }
+        let now = self.now();
+        let Some(PanelView::QuickControls(view)) = self.island.frame(now).panel else {
+            return;
+        };
+        let brightness_scrub = match (runtime_id, view.page) {
+            (Self::UIA_VOLUME_SLIDER_ID, QuickPage::Volume)
+                if view.volume.is_some() && self.audio.is_some() =>
+            {
+                false
+            }
+            (Self::UIA_BRIGHTNESS_SLIDER_ID, QuickPage::Brightness)
+                if view.brightness.is_some() =>
+            {
+                if self.sync_quick_brightness() && self.island.quick_brightness().is_none() {
+                    self.refresh();
+                    return;
+                }
+                if self.quick_scrub != Some(QuickPage::Brightness)
+                    && !self.quick_brightness.begin_scrub()
+                {
+                    return;
+                }
+                true
+            }
+            _ => return,
+        };
+        // Enter the same slider path as the initial press of a pointer drag.
+        let bounds = quick_controls::SLIDER_BOUNDS;
+        let x =
+            (bounds.x + bounds.width * percent as f32 / 100.0).min(bounds.x + bounds.width - 0.01);
+        self.on_quick_controls_press(x, bounds.y + bounds.height / 2.0, now, brightness_scrub);
     }
 
     fn on_island_uia_invoke(&mut self, runtime_id: i32) {
@@ -6421,6 +6475,9 @@ unsafe extern "system" fn island_proc(
         }
         MSG_UIA_INVOKE => {
             with_app(|app| app.on_island_uia_invoke(wparam.0 as i32));
+        }
+        uia::MSG_UIA_SET_VALUE => {
+            with_app(|app| app.on_island_uia_set_value(wparam.0 as i32, lparam.0));
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
