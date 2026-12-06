@@ -40,8 +40,7 @@ use island_core::{
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::HDC;
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, HDC, ScreenToClient};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -393,9 +392,13 @@ struct App {
     _bluetooth: Option<BluetoothWatch>,
     started: Instant,
     shown: Presentation,
+    island_target_bottom: i32,
+    /// Upper bound in client pixels until the compositor spring settles.
+    island_transition_bottom: Option<i32>,
     /// Whether the compact pill currently displays the clock.
     shown_clock: bool,
     window_visible: bool,
+    raise_pending: bool,
     pointer_inside: bool,
     open_view: OpenView,
     shown_bubble: bool,
@@ -667,8 +670,11 @@ pub fn run() -> Result<()> {
         _bluetooth: bluetooth,
         started,
         shown: Presentation::Hidden,
+        island_target_bottom: 0,
+        island_transition_bottom: None,
         shown_clock: false,
         window_visible: false,
+        raise_pending: false,
         pointer_inside: false,
         open_view: OpenView::Other,
         companion: None,
@@ -979,9 +985,37 @@ impl App {
             return Ok(());
         }
 
+        let next_bottom = self.frame_island_bottom(frame);
+        let growth = (next_bottom - self.island_target_bottom).max(0);
+        // Allow 2% of travel for the growing spring's overshoot.
+        let overshoot = if self.reduced_motion {
+            0
+        } else {
+            (growth + 49) / 50
+        };
+        let next_visible_bottom = next_bottom + overshoot;
+        if growth > 0 {
+            tray::close_overlapped_island_menu(self.placement.edge.top + next_visible_bottom);
+        }
+
         if appearing {
             self.renderer.snap_to_hidden()?;
-            window::show(self.island_window);
+            if tray::menu_is_open() {
+                self.raise_pending = true;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.island_window,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            } else {
+                window::show(self.island_window);
+            }
             self.window_visible = true;
         }
         let resized = self
@@ -989,6 +1023,11 @@ impl App {
             .present(frame, &clock_text(), now, self.scrub)?;
         let with_bubble = frame.secondary.is_some();
         if resized || presentation != self.shown || with_bubble != self.shown_bubble {
+            let previous_bottom = self
+                .island_transition_bottom
+                .unwrap_or(self.island_target_bottom);
+            self.island_transition_bottom =
+                (!self.reduced_motion).then_some(previous_bottom.max(next_visible_bottom));
             self.shown_bubble = with_bubble;
             window::open_region(self.island_window);
             self.cancel_timer(TIMER_HIDE);
@@ -998,6 +1037,7 @@ impl App {
             };
             self.set_timer(timer, delay);
         }
+        self.island_target_bottom = next_bottom;
         self.shown = presentation;
         Ok(())
     }
@@ -1032,6 +1072,7 @@ impl App {
                 self.cancel_timer(TIMER_SETTLE);
                 if self.shown != Presentation::Hidden {
                     self.settle_region();
+                    self.island_transition_bottom = None;
                 }
             }
             TIMER_HIDE => {
@@ -1098,10 +1139,86 @@ impl App {
         );
     }
 
+    fn frame_island_bottom(&self, frame: &Frame) -> i32 {
+        // Match the renderer's pill selection before it starts the animation.
+        let pill = match frame.presentation {
+            Presentation::Level => self.preferences.indicator_style.level_layout().pill,
+            Presentation::Alert
+                if frame
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.indicator_percent.is_some()) =>
+            {
+                self.preferences.indicator_style.level_layout().pill
+            }
+            Presentation::Expanded
+                if frame.activity.is_some()
+                    && frame
+                        .companion
+                        .as_ref()
+                        .is_some_and(|activity| activity.media.is_some()) =>
+            {
+                Pill::EXPANDED_WITH_STRIP
+            }
+            presentation => Pill::for_presentation(presentation),
+        };
+        let scale = self.placement.scale;
+        let style = self.placement.style;
+        let pill = pill.scaled(scale);
+        let mut bottom = style.margin() * scale + pill.height;
+        if frame.secondary.is_some() {
+            let bubble = Pill::BUBBLE.scaled(scale);
+            bottom = bottom.max(style.bubble_top(scale, pill, bubble) + bubble.height);
+        }
+        bottom.ceil() as i32
+    }
+
+    fn visible_island_bounds(&self) -> Option<tray::IslandMenuBounds> {
+        let mut origin = POINT::default();
+        if !unsafe { ClientToScreen(self.island_window, &mut origin) }.as_bool() {
+            return None;
+        }
+
+        let scale = self.placement.scale;
+        let style = self.placement.style;
+        let pill = self.renderer.pill_for(self.shown);
+        let mut left = self.renderer.pill_left(pill);
+        let mut top = style.margin() * scale;
+        let mut right = left + pill.width;
+        if style == IslandStyle::Notch {
+            let shoulder = island_core::layout::NOTCH_SHOULDER * scale;
+            left -= shoulder;
+            right += shoulder;
+        }
+        if self.renderer.has_bubble() {
+            let bubble = Pill::BUBBLE.scaled(scale);
+            let bubble_left = self.renderer.bubble_left(pill);
+            let bubble_top = style.bubble_top(scale, pill, bubble);
+            left = left.min(bubble_left);
+            top = top.min(bubble_top);
+            right = right.max(bubble_left + bubble.width);
+        }
+        Some(tray::IslandMenuBounds {
+            target: RECT {
+                left: origin.x + left.floor() as i32,
+                top: origin.y + top.floor() as i32,
+                right: origin.x + right.ceil() as i32,
+                bottom: origin.y + self.island_target_bottom,
+            },
+            // WinRT drives the spring on the compositor thread. Keep both
+            // endpoints covered until the window region clips the settled pill.
+            animated_bottom: self
+                .island_transition_bottom
+                .map(|bottom| origin.y + bottom),
+        })
+    }
+
     fn finish_hiding(&mut self) {
         self.clear_pointer_hover();
         window::hide(self.island_window);
         self.window_visible = false;
+        self.island_target_bottom = 0;
+        self.island_transition_bottom = None;
         if let Err(error) = self.renderer.release_content() {
             eprintln!("release failed: {error}");
         }
@@ -3564,6 +3681,8 @@ impl App {
         self.clear_pointer_hover();
         self.shown = Presentation::Hidden;
         self.window_visible = false;
+        self.island_target_bottom = 0;
+        self.island_transition_bottom = None;
         window::hide(self.island_window);
         self.refresh();
     }
@@ -4279,6 +4398,12 @@ impl App {
                 SharingEvent::Done => {
                     self.island.transfer_done(now);
                     self.sharing = None;
+                    if let Some(bottom) = self.island_transition_bottom {
+                        // While the region is open, the bounce can show its 4% scale-up.
+                        let bounce_bottom = bottom + (bottom + 24) / 25;
+                        tray::close_overlapped_island_menu(self.placement.edge.top + bounce_bottom);
+                        self.island_transition_bottom = Some(bounce_bottom);
+                    }
                     if let Err(error) = self.renderer.bounce() {
                         eprintln!("bounce failed: {error}");
                     }
@@ -5067,16 +5192,26 @@ impl App {
     /// A window that fills the screen can cover the edge strip and the island as
     /// it comes to the front, after which the pointer reaches it and not the
     /// strip. Seen with maximized windows over a taskbar that hides itself.
-    fn stay_on_top(&self) {
+    fn stay_on_top(&mut self) {
         self.keep_on_top();
         self.set_timer(TIMER_RAISE, RAISE_AGAIN_MS);
     }
 
+    fn restore_pending_raise(&mut self) {
+        if take_pending_raise(&mut self.raise_pending, tray::menu_is_open()) {
+            self.stay_on_top();
+        }
+    }
+
     /// The island stays above the strip, as when it is shown.
-    fn keep_on_top(&self) {
+    fn keep_on_top(&mut self) {
         // A foreground switch can precede the delayed fullscreen suppression.
-        // Do not put either window above the game during that interval.
         if self.fullscreen.active() || self.out_for_fullscreen {
+            return;
+        }
+        // The menu loop can dispatch a foreground change or raise timer.
+        if tray::menu_is_open() {
+            self.raise_pending = true;
             return;
         }
         window::raise(self.edge_window);
@@ -6135,7 +6270,11 @@ fn quick_context_menu_labels(lang: Language, target: Option<QuickControl>) -> Ve
 }
 
 /// The native popup runs its own message loop, so it must not borrow App.
-fn quick_context_menu(hwnd: HWND, target: Option<QuickControl>) -> usize {
+fn quick_context_menu(
+    hwnd: HWND,
+    target: Option<QuickControl>,
+    island_bounds: Option<tray::IslandMenuBounds>,
+) -> usize {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             eprintln!("could not create the Quick Controls menu");
@@ -6148,26 +6287,14 @@ fn quick_context_menu(hwnd: HWND, target: Option<QuickControl>) -> usize {
         {
             ok &= AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(label)).is_ok();
         }
-        let mut point = POINT::default();
-        ok &= GetCursorPos(&mut point).is_ok();
-        let chosen = if ok {
-            let _ = SetForegroundWindow(hwnd);
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                None,
-                hwnd,
-                None,
-            )
-            .0 as usize
-        } else {
+        let chosen = ok
+            .then(|| tray::track_menu(hwnd, menu, tray::MenuPlacement::Island(island_bounds)))
+            .flatten();
+        let _ = DestroyMenu(menu);
+        chosen.unwrap_or_else(|| {
             eprintln!("could not open the Quick Controls menu");
             0
-        };
-        let _ = DestroyMenu(menu);
-        chosen
+        })
     }
 }
 
@@ -6224,6 +6351,7 @@ unsafe extern "system" fn island_proc(
             with_app(|app| app.on_button_up(x));
         }
         WM_RBUTTONDOWN => {
+            let island_bounds = with_app(|app| app.visible_island_bounds()).flatten();
             let (x, y) = pointer_position(lparam);
             let quick = with_app(|app| {
                 let (x, y) = app.to_expanded_pill(x, y);
@@ -6256,8 +6384,9 @@ unsafe extern "system" fn island_proc(
                     }
                     return LRESULT(0);
                 }
-                let selected = quick_context_menu(hwnd, target);
+                let selected = quick_context_menu(hwnd, target, island_bounds);
                 with_app(|app| {
+                    app.restore_pending_raise();
                     let now = app.now();
                     if let Some(controls) = app.island.quick_controls_mut() {
                         controls.set_interacting(false, now);
@@ -6294,7 +6423,7 @@ unsafe extern "system" fn island_proc(
                         .map(|notice| notice.app_id.clone())
                 })
                 .flatten();
-                open_tray_menu(hwnd, mute_offer);
+                open_tray_menu(hwnd, mute_offer, tray::MenuPlacement::Island(island_bounds));
             }
         }
         WM_CAPTURECHANGED => {
@@ -6434,7 +6563,7 @@ unsafe extern "system" fn island_proc(
             with_app(|app| app.set_suppressed(Suppression::WindowDrag, wparam.0 != 0));
         }
         MSG_TRAY if matches!(lparam.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
-            open_tray_menu(hwnd, None);
+            open_tray_menu(hwnd, None, tray::MenuPlacement::Tray);
         }
         WM_SETTINGCHANGE => {
             if tray::is_theme_change(lparam)
@@ -6692,12 +6821,18 @@ unsafe extern "system" fn settings_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn take_pending_raise(raise_pending: &mut bool, menu_open: bool) -> bool {
+    !menu_open && std::mem::take(raise_pending)
+}
+
 fn pointer_position(lparam: LPARAM) -> (i32, i32) {
     (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
 }
 
-fn open_tray_menu(hwnd: HWND, mute_offer: Option<String>) {
-    match tray::show_menu(hwnd, mute_offer) {
+fn open_tray_menu(hwnd: HWND, mute_offer: Option<String>, placement: tray::MenuPlacement) {
+    let command = tray::show_menu(hwnd, mute_offer, placement);
+    with_app(App::restore_pending_raise);
+    match command {
         Some(Command::MuteApp(app_id)) => {
             with_app(|app| app.mute_app(&app_id));
         }
@@ -6736,6 +6871,16 @@ fn calendar_address() -> Option<String> {
 mod tests {
     use super::*;
     use crate::platform::config_migrate::FallbackReason;
+
+    #[test]
+    fn menu_raise_pending_is_consumed_only_after_the_menu_closes() {
+        let mut raise_pending = true;
+        assert!(!take_pending_raise(&mut raise_pending, true));
+        assert!(raise_pending);
+        assert!(take_pending_raise(&mut raise_pending, false));
+        assert!(!raise_pending);
+        assert!(!take_pending_raise(&mut raise_pending, false));
+    }
 
     #[test]
     fn quick_context_menu_labels_are_english_when_english_is_active() {
