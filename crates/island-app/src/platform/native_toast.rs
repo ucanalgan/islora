@@ -3,8 +3,11 @@
 //!
 //! Design and safety invariants:
 //! - Never installs any hook or spawns a worker thread when disabled.
-//! - Uses an out-of-context `SetWinEventHook(EVENT_OBJECT_SHOW)` and
-//!   a worker running `ShowWindow(SW_HIDE)` to verify the visibility transition.
+//! - Uses out-of-context WinEvent hooks and a worker running `ShowWindow(SW_HIDE)`
+//!   to verify the visibility transition. Older builds emit `EVENT_OBJECT_SHOW`.
+//!   On build 26300, Windows uncloaks a persistent window, resizes it to banner
+//!   size, then cloaks it when the toast ends. Restore the hidden window on cloak
+//!   so Windows can reuse it for the next toast.
 //! - Matches only `ShellExperienceHost.exe` `Windows.UI.Core.CoreWindow` toast
 //!   banners positioned in the bottom-right notification corner (never full-height
 //!   Action Center / Quick Settings panels).
@@ -14,8 +17,10 @@
 //!   disables itself (fail-open) after repeated hide failures.
 //! - Only hides banners while the notification reader is healthy, and restores
 //!   hidden banners when suppression stops.
-//! - On exit or crash, Windows destroys the out-of-context hook automatically so
-//!   native Windows toasts immediately resume.
+//! - Drop and suppression close restore the window on normal shutdown. If Islora
+//!   dies (panic=abort or kill) while a toast is hidden on build 26300, only that
+//!   toast is lost. ShellExperienceHost calls `ShowWindow` on the shared window
+//!   just before uncloaking the next toast, so later toasts show normally.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -23,6 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -33,10 +39,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_SHOW, GetClassNameW, GetMessageW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, ShowWindow, ShowWindowAsync,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, GetClassNameW, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, ShowWindow, ShowWindowAsync, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER,
 };
 use windows::core::{Error, PWSTR, Result};
 
@@ -125,8 +132,30 @@ impl HiddenToasts {
         hidden
     }
 
-    fn forget_shown(&mut self, hwnd: isize) {
-        self.hidden_by_us.retain(|window| window.hwnd != hwnd);
+    fn restore_cloaked(
+        &mut self,
+        window: ToastWindow,
+        cloaked: bool,
+        show: impl FnOnce(ToastWindow) -> bool,
+    ) -> bool {
+        if !cloaked {
+            return false;
+        }
+        let Some(index) = self.hidden_by_us.iter().position(|&entry| entry == window) else {
+            return false;
+        };
+        if !show(window) {
+            return false;
+        }
+        self.hidden_by_us.swap_remove(index);
+        true
+    }
+
+    fn forget_shown(&mut self, hwnd: isize, visible_now: bool) {
+        // An asynchronous restore can deliver SHOW after the next hide.
+        if visible_now {
+            self.hidden_by_us.retain(|window| window.hwnd != hwnd);
+        }
     }
 
     fn close(
@@ -153,6 +182,12 @@ impl RestoreExemptions {
         self.0.push((window, now + RESTORE_EXEMPTION));
     }
 
+    fn is_exempt(&self, window: ToastWindow, now: Instant) -> bool {
+        self.0
+            .iter()
+            .any(|&(entry, deadline)| entry == window && deadline > now)
+    }
+
     fn consume_show(&mut self, window: ToastWindow, now: Instant) -> bool {
         self.0.retain(|&(_, deadline)| deadline > now);
         if let Some(index) = self.0.iter().position(|&(entry, _)| entry == window) {
@@ -163,7 +198,15 @@ impl RestoreExemptions {
     }
 }
 
+fn restore_after_cloak(window: ToastWindow) -> bool {
+    window.is_hidden() && unsafe { ShowWindowAsync(window.hwnd(), SW_SHOWNOACTIVATE).as_bool() }
+}
+
 fn restore_window(window: ToastWindow) {
+    if is_cloaked(window.hwnd()) {
+        restore_after_cloak(window);
+        return;
+    }
     if let Ok(mut restored) = RESTORED_TOASTS.lock() {
         restored.remember(window, Instant::now());
     }
@@ -251,26 +294,16 @@ impl NativeToast {
                     let _ = ready.send(Err(Error::from_thread()));
                     return;
                 }
-                // SAFETY: The callback runs on this worker's message loop.
-                let hook = unsafe {
-                    SetWinEventHook(
-                        EVENT_OBJECT_SHOW,
-                        EVENT_OBJECT_SHOW,
-                        None,
-                        Some(on_event),
-                        0,
-                        0,
-                        WINEVENT_OUTOFCONTEXT,
-                    )
-                };
-                if hook.is_invalid() {
-                    let error = Error::from_thread();
-                    unsafe {
-                        let _ = KillTimer(None, timer);
+                let hooks = match install_hooks() {
+                    Ok(hooks) => hooks,
+                    Err(error) => {
+                        unsafe {
+                            let _ = KillTimer(None, timer);
+                        }
+                        let _ = ready.send(Err(error));
+                        return;
                     }
-                    let _ = ready.send(Err(error));
-                    return;
-                }
+                };
                 let (requests, inbox) = mpsc::sync_channel(MAX_HIDDEN_TOASTS);
                 let hide_worker = Arc::clone(&worker);
                 // A synchronous hide can wait on ShellExperienceHost. Keep it
@@ -312,8 +345,8 @@ impl NativeToast {
                 });
                 unsafe {
                     let _ = KillTimer(None, timer);
-                    let _ = UnhookWinEvent(hook);
                 }
+                unhook_all(hooks);
                 // The hide worker retains the shared state if ShowWindow outlasts this wait.
                 worker.wait_for_pending();
             })
@@ -349,6 +382,44 @@ impl Drop for NativeToast {
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+fn install_hooks() -> Result<Vec<HWINEVENTHOOK>> {
+    let ranges = [
+        (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+    ];
+    let mut hooks = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        // SAFETY: The callback runs on the installing worker's message loop.
+        let hook = unsafe {
+            SetWinEventHook(
+                first,
+                last,
+                None,
+                Some(on_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_invalid() {
+            let error = Error::from_thread();
+            unhook_all(hooks);
+            return Err(error);
+        }
+        hooks.push(hook);
+    }
+    Ok(hooks)
+}
+
+fn unhook_all(hooks: Vec<HWINEVENTHOOK>) {
+    for hook in hooks {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
         }
     }
 }
@@ -402,6 +473,10 @@ fn run_hides(
         };
         suppression.check_gate(&mut tracked, false);
         let is_hidden = tracked.complete(was_visible, ToastWindow::is_hidden, restore_window);
+        // CLOAKED can arrive before the worker has recorded its hide.
+        if was_visible && is_hidden {
+            tracked.restore_cloaked(window, is_cloaked(hwnd), restore_after_cloak);
+        }
         suppression.pending_drained.notify_all();
         drop(tracked);
 
@@ -420,7 +495,7 @@ fn run_hides(
 
 unsafe extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     object_id: i32,
     child_id: i32,
@@ -428,6 +503,9 @@ unsafe extern "system" fn on_event(
     _time: u32,
 ) {
     if object_id != 0 || child_id != 0 {
+        return;
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE && !is_core_window(hwnd) {
         return;
     }
     TOAST_HOOK.with(|slot| {
@@ -440,25 +518,56 @@ unsafe extern "system" fn on_event(
         let Ok(mut hidden) = hook.suppression.hidden.lock() else {
             return;
         };
-        hidden.forget_shown(hwnd.0 as isize);
+        if event == EVENT_OBJECT_SHOW {
+            hidden.forget_shown(hwnd.0 as isize, unsafe { IsWindowVisible(hwnd).as_bool() });
+        }
         let Some(window) = ToastWindow::from_hwnd(hwnd) else {
             return;
         };
-        let exempt = RESTORED_TOASTS
-            .lock()
-            .is_ok_and(|mut restored| restored.consume_show(window, Instant::now()));
+        if event == EVENT_OBJECT_CLOAKED {
+            hidden.restore_cloaked(window, true, restore_after_cloak);
+            return;
+        }
+        let exempt = RESTORED_TOASTS.lock().is_ok_and(|mut restored| {
+            let now = Instant::now();
+            if event == EVENT_OBJECT_SHOW {
+                restored.consume_show(window, now)
+            } else {
+                restored.is_exempt(window, now)
+            }
+        });
         let can_hide = hook.suppression.check_gate(&mut hidden, exempt);
         drop(hidden);
-        if can_hide && unsafe { is_toast_banner(hwnd) } {
+        if can_hide && unsafe { IsWindowVisible(hwnd).as_bool() && is_toast_banner(hwnd) } {
             let _ = hook.requests.try_send(window);
         }
     });
 }
 
-unsafe fn is_toast_banner(hwnd: HWND) -> bool {
+fn is_core_window(hwnd: HWND) -> bool {
     let mut class = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
-    if len == 0 || String::from_utf16_lossy(&class[..len]) != "Windows.UI.Core.CoreWindow" {
+    class[..len]
+        .iter()
+        .copied()
+        .eq("Windows.UI.Core.CoreWindow".bytes().map(u16::from))
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    result.is_err() || cloaked != 0
+}
+
+unsafe fn is_toast_banner(hwnd: HWND) -> bool {
+    if !is_core_window(hwnd) || is_cloaked(hwnd) {
         return false;
     }
     let mut pid = 0u32;
@@ -565,10 +674,27 @@ mod tests {
             hidden.complete(true, |_| true, |_| panic!("gate is open"));
         }
 
-        hidden.forget_shown(shown_again.hwnd);
+        hidden.forget_shown(shown_again.hwnd, true);
         let mut restored = Vec::new();
         hidden.close(|_| true, |window| restored.push(window));
         assert_eq!(restored, [still_hidden]);
+    }
+
+    #[test]
+    fn toast_fail_open_stale_show_keeps_newer_hide_record() {
+        let mut hidden = HiddenToasts::default();
+        let toast = window(1);
+        assert!(hidden.begin(toast));
+        hidden.complete(true, |_| true, |_| panic!("gate is open"));
+        assert!(hidden.restore_cloaked(toast, true, |_| true));
+
+        assert!(hidden.begin(toast));
+        hidden.complete(true, |_| true, |_| panic!("gate is open"));
+        hidden.forget_shown(toast.hwnd, false);
+
+        let mut restored = Vec::new();
+        hidden.close(|_| true, |window| restored.push(window));
+        assert_eq!(restored, [toast]);
     }
 
     #[test]
@@ -631,6 +757,46 @@ mod tests {
     }
 
     #[test]
+    fn toast_fail_open_cloak_restores_window_hidden_by_us() {
+        let mut hidden = HiddenToasts::default();
+        let toast = window(1);
+        assert!(hidden.begin(toast));
+        hidden.complete(true, |_| true, |_| panic!("gate is open"));
+
+        assert!(!hidden.restore_cloaked(window(2), true, |_| panic!("window is untracked")));
+        assert!(hidden.restore_cloaked(toast, true, |_| true));
+        assert!(!hidden.restore_cloaked(toast, true, |_| panic!("window was restored")));
+        assert!(hidden.hidden_by_us.is_empty());
+    }
+
+    #[test]
+    fn toast_fail_open_hide_completing_after_cloak_is_restored() {
+        let mut hidden = HiddenToasts::default();
+        let toast = window(1);
+        assert!(hidden.begin(toast));
+        assert!(!hidden.restore_cloaked(toast, true, |_| panic!("hide is pending")));
+
+        assert!(hidden.complete(true, |_| true, |_| panic!("gate is open")));
+        assert!(!hidden.restore_cloaked(toast, false, |_| panic!("window is uncloaked")));
+        assert!(hidden.restore_cloaked(toast, true, |_| true));
+        assert!(hidden.hidden_by_us.is_empty());
+    }
+
+    #[test]
+    fn toast_fail_open_failed_cloak_restore_keeps_record() {
+        let mut hidden = HiddenToasts::default();
+        let toast = window(1);
+        assert!(hidden.begin(toast));
+        hidden.complete(true, |_| true, |_| panic!("gate is open"));
+
+        hidden.restore_cloaked(toast, true, |_| false);
+
+        let mut restored = Vec::new();
+        hidden.close(|_| true, |window| restored.push(window));
+        assert_eq!(restored, [toast]);
+    }
+
+    #[test]
     fn toast_fail_open_restored_window_skips_its_next_show() {
         let mut restored = RestoreExemptions::default();
         let now = Instant::now();
@@ -644,6 +810,21 @@ mod tests {
 
         restored.remember(window, now);
         assert!(!restored.consume_show(window, now + RESTORE_EXEMPTION));
+    }
+
+    #[test]
+    fn toast_restore_exemption_peek_does_not_consume() {
+        let mut restored = RestoreExemptions::default();
+        let now = Instant::now();
+        let toast = window(1);
+        restored.remember(toast, now);
+
+        assert!(!restored.is_exempt(window(2), now));
+        assert!(!restored.is_exempt(toast, now + RESTORE_EXEMPTION));
+        assert!(restored.is_exempt(toast, now));
+        assert!(restored.is_exempt(toast, now));
+        assert!(restored.consume_show(toast, now));
+        assert!(!restored.is_exempt(toast, now));
     }
 
     #[test]
