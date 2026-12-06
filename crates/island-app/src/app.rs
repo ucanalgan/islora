@@ -709,6 +709,7 @@ pub fn run() -> Result<()> {
     app.sync_load_timer();
     app.update_native_osd();
     app.update_native_toast();
+    app.sync_focus_notification_setting();
     app.notification_queue.set_muted(app.muted_apps.clone());
     app.notification_queue
         .set_high_priority(stored_high_priority_apps());
@@ -1989,6 +1990,22 @@ impl App {
         self.refresh();
     }
 
+    fn sync_focus_notification_setting(&mut self) {
+        self.notification_queue.set_focus(
+            self.focus_hides_notifications
+                && matches!(
+                    self.focus_state.status(),
+                    FocusStatus::Running { .. } | FocusStatus::Open
+                ),
+        );
+        if self
+            .notification_queue
+            .set_hide_during_dnd(self.focus_hides_notifications)
+        {
+            clear_external_notification(&mut self.island, &mut self.active_notification);
+        }
+    }
+
     fn on_notifications(&mut self) {
         let Some(source) = &self.notification_source else {
             return;
@@ -2040,8 +2057,7 @@ impl App {
                     }
                 }
                 NotificationUpdate::Dnd(dnd) => {
-                    self.notification_queue.set_dnd(dnd);
-                    if dnd {
+                    if self.notification_queue.set_dnd(dnd) {
                         clear_external_notification(
                             &mut self.island,
                             &mut self.active_notification,
@@ -2193,13 +2209,7 @@ impl App {
         self.task_layout = stored_task_layout();
         self.notices_off = stored_notices_off();
         self.focus_hides_notifications = stored_focus_hides_notifications();
-        self.notification_queue.set_focus(
-            self.focus_hides_notifications
-                && matches!(
-                    self.focus_state.status(),
-                    FocusStatus::Running { .. } | FocusStatus::Open
-                ),
-        );
+        self.sync_focus_notification_setting();
         self.muted_apps = stored_muted_apps();
         self.notification_queue.set_muted(self.muted_apps.clone());
         self.notification_queue
@@ -3119,16 +3129,8 @@ impl App {
                 }
             }
             Action::FocusHidesNotifications => {
-                let previous_queue = self.notification_queue.clone();
                 self.focus_hides_notifications = !self.focus_hides_notifications;
-                self.notification_queue.set_focus(
-                    self.focus_hides_notifications
-                        && matches!(
-                            self.focus_state.status(),
-                            FocusStatus::Running { .. } | FocusStatus::Open
-                        ),
-                );
-                settings::persist_or_rollback(
+                if settings::persist_or_rollback(
                     "focus_hides_notifications",
                     if self.focus_hides_notifications {
                         "on"
@@ -3137,10 +3139,12 @@ impl App {
                     },
                     || {
                         self.focus_hides_notifications = !self.focus_hides_notifications;
-                        self.notification_queue = previous_queue;
                         true
                     },
-                );
+                ) {
+                    self.sync_focus_notification_setting();
+                    self.refresh();
+                }
             }
             Action::ClearMutedApps => {
                 if self.confirm_action != Some(Action::ClearMutedApps) {

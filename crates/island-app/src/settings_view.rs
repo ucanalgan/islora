@@ -1369,7 +1369,11 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
             width: m.width,
             height: 40.0,
         },
-        tf(lang, "Hide during Focus session", "Odak oturumunda gizle"),
+        tf(
+            lang,
+            "Hide during Focus / Do not disturb",
+            "Odak / Rahats\u{131}z etmeyin a\u{e7}\u{131}kken gizle",
+        ),
     );
     let mut note_y = y1 + 48.0;
     if state.muted_app_count > 0 {
@@ -1403,8 +1407,8 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
         state.notification_note.unwrap_or_else(|| {
             tf(
                 lang,
-                "Right-click a notice to mute its app · Banner hiding works without DND and restores on exit",
-                "Bildirimde sağ tık: uygulamayı sessize al · Kart gizleme DND açmadan çalışır, çıkınca geri döner",
+                "Right-click a notice to mute its app from the menu \u{b7} Banner hiding works without DND and restores on exit",
+                "Bildirimde sa\u{11f} t\u{131}k: men\u{fc}den uygulamay\u{131} sustur \u{b7} Kart gizleme DND a\u{e7}madan \u{e7}al\u{131}\u{15f}\u{131}r, \u{e7}\u{131}k\u{131}nca geri d\u{f6}ner",
             )
         }),
         m.left,

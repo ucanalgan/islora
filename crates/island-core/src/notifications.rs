@@ -141,6 +141,7 @@ pub struct NotificationQueue {
     private_apps: HashSet<String>,
     focus: bool,
     dnd: bool,
+    hide_during_dnd: bool,
     manual_privacy: bool,
     session_locked: bool,
     last_tick: Option<Millis>,
@@ -176,11 +177,24 @@ impl NotificationQueue {
         }
     }
 
-    pub fn set_dnd(&mut self, active: bool) {
+    /// Returns whether Windows Do Not Disturb now suppresses notifications.
+    pub fn set_dnd(&mut self, active: bool) -> bool {
         self.dnd = active;
-        if active {
+        let suppressed = self.dnd_suppresses();
+        if suppressed {
             self.pending.clear();
         }
+        suppressed
+    }
+
+    /// Returns whether the new preference makes Windows Do Not Disturb suppress notifications.
+    pub fn set_hide_during_dnd(&mut self, hide: bool) -> bool {
+        self.hide_during_dnd = hide;
+        self.set_dnd(self.dnd)
+    }
+
+    fn dnd_suppresses(&self) -> bool {
+        self.dnd && self.hide_during_dnd
     }
 
     pub fn set_private_apps(&mut self, apps: impl IntoIterator<Item = String>) {
@@ -250,7 +264,7 @@ impl NotificationQueue {
         self.advance(now, suppressed);
         if !self.remember_id(notice.id)
             || self.focus
-            || self.dnd
+            || self.dnd_suppresses()
             || self.muted.contains(&notice.app_id)
         {
             return;
@@ -548,12 +562,49 @@ mod tests {
     }
 
     #[test]
-    fn dnd_suppresses_and_clears_pending_without_replaying() {
+    fn dnd_with_hiding_disabled_keeps_pending_and_accepts_new_notices() {
         let mut queue = NotificationQueue::default();
         queue.add_at(notice(1, "chat"), 0, false);
-        queue.set_dnd(true);
+        assert!(!queue.set_dnd(true));
         queue.add_at(notice(2, "mail"), 100, false);
-        queue.set_dnd(false);
+        assert_eq!(queue.pop_at(100, false).unwrap().notice.id, 1);
+        assert_eq!(queue.pop_at(100, false).unwrap().notice.id, 2);
+    }
+
+    #[test]
+    fn dnd_starts_suppressing_immediately_when_hiding_is_enabled() {
+        let mut queue = NotificationQueue::default();
+        queue.set_dnd(true);
+        queue.add_at(notice(1, "chat"), 0, false);
+
+        assert!(queue.set_hide_during_dnd(true));
+        assert!(queue.pop_at(0, false).is_none());
+        queue.add_at(notice(2, "mail"), 100, false);
+        assert!(queue.pop_at(100, false).is_none());
+    }
+
+    #[test]
+    fn dnd_stops_suppressing_immediately_when_hiding_is_disabled() {
+        let mut queue = NotificationQueue::default();
+        queue.set_hide_during_dnd(true);
+        queue.set_dnd(true);
+        queue.add_at(notice(1, "chat"), 0, false);
+
+        assert!(!queue.set_hide_during_dnd(false));
+        queue.add_at(notice(1, "chat"), 100, false);
+        queue.add_at(notice(2, "mail"), 100, false);
+        assert_eq!(queue.pop_at(100, false).unwrap().notice.id, 2);
+        assert!(queue.pop_at(100, false).is_none());
+    }
+
+    #[test]
+    fn dnd_suppresses_and_clears_pending_without_replaying() {
+        let mut queue = NotificationQueue::default();
+        queue.set_hide_during_dnd(true);
+        queue.add_at(notice(1, "chat"), 0, false);
+        assert!(queue.set_dnd(true));
+        queue.add_at(notice(2, "mail"), 100, false);
+        assert!(!queue.set_dnd(false));
         queue.add_at(notice(2, "mail"), 200, false);
         queue.add_at(notice(3, "mail"), 300, false);
         assert_eq!(queue.pop_at(300, false).unwrap().notice.id, 3);
