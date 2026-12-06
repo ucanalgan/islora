@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
+use crate::i18n::{t, tf};
 use crate::settings_view::{
     Action, NOTICES, Page, SettingsState, is_calendar_address, stepped_preset, toggled_notice,
 };
@@ -28,6 +29,7 @@ use island_core::qr::QrMatrix;
 use island_core::quick_controls::{
     self, Control as QuickControl, Page as QuickPage, Target as QuickTarget,
 };
+use island_core::settings::Language;
 use island_core::transfer::{NUDGE_MS, Stage, Transfer, WAIT_MS};
 use island_core::{
     Activity, CalendarState, FocusView, Frame, FullscreenWatch, Icon, Indicator, Island,
@@ -55,7 +57,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{HSTRING, Result, w};
 
 use crate::config_notice;
 use crate::platform::config_migrate::MigrationReport;
@@ -139,6 +141,10 @@ const LOAD_SAMPLE_MS: u32 = 5_000;
 const USER_TIMER_MINIMUM_MS: Millis = 10;
 /// A waking laptop reconnects by itself, which needs no announcing.
 const NETWORK_QUIET_AFTER_WAKE_MS: Millis = 20_000;
+// Clipboard content values from clipboard::copied().
+const CLIPBOARD_IMAGE: &str = "G\u{f6}rsel";
+const CLIPBOARD_TEXT: &str = "Metin";
+
 /// Apps often write the clipboard several times for one copy.
 const CLIPBOARD_QUIET_MS: Millis = 800;
 /// A screenshot lands on the clipboard too, around when its file appears.
@@ -714,8 +720,8 @@ pub fn run() -> Result<()> {
             id: u32::MAX,
             app_id: "Islora.Demo".into(),
             app: "Islora Demo".into(),
-            title: "Yeni mesaj".into(),
-            body: "Bildirim önizlemesi".into(),
+            title: tf(language, "New message", "Yeni mesaj").into(),
+            body: tf(language, "Notification preview", "Bildirim \u{f6}nizlemesi").into(),
             logo: None,
         };
         let mut activity = notice.activity(now);
@@ -2010,8 +2016,12 @@ impl App {
         }
         if let Some(indicator) = clipboard::copied() {
             self.clipboard_quiet_until = now + CLIPBOARD_QUIET_MS;
-            if matches!(indicator, Indicator::Copied { what: "Görsel" })
-                && now < self.clip_expected_until
+            if matches!(
+                indicator,
+                Indicator::Copied {
+                    what: CLIPBOARD_IMAGE
+                }
+            ) && now < self.clip_expected_until
             {
                 self.clip_expected_until = 0;
                 self.set_timer(TIMER_SCREEN_CLIP, SCREEN_CLIP_SETTLE_MS);
@@ -2296,10 +2306,19 @@ impl App {
     }
 
     fn finish_backup_export(&mut self, outcome: std::io::Result<()>) {
-        self.backup_note = Some(match outcome {
-            Ok(()) => "Yedek başarıyla dışa aktarıldı (takvim adresi dahil edilmedi).".to_owned(),
-            Err(_) => "Yedek dosyası yazılamadı.".to_owned(),
-        });
+        let note = match outcome {
+            Ok(()) => tf(
+                self.language,
+                "Backup exported successfully (calendar address excluded).",
+                "Yedek ba\u{15f}ar\u{131}yla d\u{131}\u{15f}a aktar\u{131}ld\u{131} (takvim adresi dahil edilmedi).",
+            ),
+            Err(_) => tf(
+                self.language,
+                "The backup file couldn't be written.",
+                "Yedek dosyas\u{131} yaz\u{131}lamad\u{131}.",
+            ),
+        };
+        self.backup_note = Some(note.to_owned());
         if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
             let state = self.settings_state(page);
             if let Some(window) = &mut self.settings {
@@ -2312,17 +2331,34 @@ impl App {
         self.pending_import = None;
         match outcome {
             Err(_) => {
-                self.backup_note = Some("Yedek dosyası okunamadı.".to_owned());
+                self.backup_note = Some(
+                    tf(
+                        self.language,
+                        "The backup file couldn't be read.",
+                        "Yedek dosyas\u{131} okunamad\u{131}.",
+                    )
+                    .to_owned(),
+                );
             }
             Ok(bytes) => match island_core::backup::parse_and_verify(&bytes) {
                 Ok(backup) => {
                     let current = config_store::text().unwrap_or_default();
                     let preview = island_core::backup::preview_merge(&current, &backup);
+                    let lang = self.language;
                     let summary = format!(
-                        "Önizleme: {} eklenecek, {} değişecek, {} aynı (takvim adresi korunur)",
+                        "{}: {} {}, {} {}, {} {} ({})",
+                        tf(lang, "Preview", "\u{d6}nizleme"),
                         preview.added_count(),
+                        tf(lang, "to add", "eklenecek"),
                         preview.changed_count(),
+                        tf(lang, "to change", "de\u{11f}i\u{15f}ecek"),
                         preview.unchanged_count(),
+                        tf(lang, "unchanged", "ayn\u{131}"),
+                        tf(
+                            lang,
+                            "calendar address stays the same",
+                            "takvim adresi korunur"
+                        ),
                     );
                     self.backup_note = None;
                     self.pending_import = Some((backup, summary));
@@ -2330,22 +2366,36 @@ impl App {
                 Err(err) => {
                     use island_core::backup::BackupError;
                     let msg = match err {
-                        BackupError::Oversized(_) => "Yedek dosyası çok büyük (en fazla 64 KB).",
-                        BackupError::InvalidJson(_) | BackupError::MissingField(_) => {
-                            "Geçersiz JSON yedek dosyası."
-                        }
-                        BackupError::UnsupportedFutureVersion(_) => {
-                            "Bu yedek sürümü desteklenmiyor."
-                        }
-                        BackupError::IntegrityMismatch => {
-                            "Yedek bütünlük doğrulaması (SHA-256) başarısız."
-                        }
-                        BackupError::UnsupportedKey(_) => {
-                            "Yedek desteklenmeyen veya taşınamaz bir anahtar içeriyor."
-                        }
-                        BackupError::InvalidValue(_) => {
-                            "Yedek geçersiz veya yasaklı karakter içeren bir değer barındırıyor."
-                        }
+                        BackupError::Oversized(_) => tf(
+                            self.language,
+                            "The backup file is too large (64 KB maximum).",
+                            "Yedek dosyas\u{131} \u{e7}ok b\u{fc}y\u{fc}k (en fazla 64 KB).",
+                        ),
+                        BackupError::InvalidJson(_) | BackupError::MissingField(_) => tf(
+                            self.language,
+                            "Invalid JSON backup file.",
+                            "Ge\u{e7}ersiz JSON yedek dosyas\u{131}.",
+                        ),
+                        BackupError::UnsupportedFutureVersion(_) => tf(
+                            self.language,
+                            "This backup version isn't supported.",
+                            "Bu yedek s\u{fc}r\u{fc}m\u{fc} desteklenmiyor.",
+                        ),
+                        BackupError::IntegrityMismatch => tf(
+                            self.language,
+                            "The backup failed its integrity check (SHA-256).",
+                            "Yedek b\u{fc}t\u{fc}nl\u{fc}k do\u{11f}rulamas\u{131} (SHA-256) ba\u{15f}ar\u{131}s\u{131}z.",
+                        ),
+                        BackupError::UnsupportedKey(_) => tf(
+                            self.language,
+                            "The backup contains a setting that isn't supported or can't be transferred.",
+                            "Yedek desteklenmeyen veya ta\u{15f}\u{131}namaz bir anahtar i\u{e7}eriyor.",
+                        ),
+                        BackupError::InvalidValue(_) => tf(
+                            self.language,
+                            "The backup contains an invalid value or a value with prohibited characters.",
+                            "Yedek ge\u{e7}ersiz veya yasakl\u{131} karakter i\u{e7}eren bir de\u{11f}er bar\u{131}nd\u{131}r\u{131}yor.",
+                        ),
                     };
                     self.backup_note = Some(msg.to_owned());
                 }
@@ -2386,9 +2436,11 @@ impl App {
             if typed != saved && !self.escape_warned_calendar {
                 self.escape_warned_calendar = true;
                 let state = SettingsState {
-                    calendar_note: Some(
-                        "Kaydedilmemiş takvim adresi var; kapatmak için tekrar Esc'ye basın",
-                    ),
+                    calendar_note: Some(tf(
+                        self.language,
+                        "The calendar address hasn't been saved. Press Esc again to close.",
+                        "Kaydedilmemi\u{15f} takvim adresi var; kapatmak i\u{e7}in tekrar Esc'ye bas\u{131}n",
+                    )),
                     ..self.settings_state(page)
                 };
                 if let Some(window) = &mut self.settings {
@@ -2691,9 +2743,17 @@ impl App {
                     self.sound_wave = !self.sound_wave;
                     let restored = self.apply_wave();
                     settings::report_error(if restored {
-                        "Ses dalgası uygulanamadı; önceki durum geri yüklendi."
+                        tf(
+                            self.language,
+                            "The sound wave setting couldn't be applied. The previous state was restored.",
+                            "Ses dalgas\u{131} uygulanamad\u{131}; \u{f6}nceki durum geri y\u{fc}klendi.",
+                        )
                     } else {
-                        "Ses dalgası uygulanamadı ve önceki görünüm geri yüklenemedi. Ayarı kontrol edin."
+                        tf(
+                            self.language,
+                            "The sound wave setting couldn't be applied, and the previous appearance couldn't be restored. Check the setting.",
+                            "Ses dalgas\u{131} uygulanamad\u{131} ve \u{f6}nceki g\u{f6}r\u{fc}n\u{fc}m geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
+                        )
                     });
                 }
             }
@@ -2734,9 +2794,17 @@ impl App {
                     render::set_reduced_motion(self.reduced_motion);
                     let restored = self.apply_wave();
                     settings::report_error(if restored {
-                        "Hareket ayarı uygulanamadı; önceki durum geri yüklendi."
+                        tf(
+                            self.language,
+                            "The motion setting couldn't be applied. The previous state was restored.",
+                            "Hareket ayar\u{131} uygulanamad\u{131}; \u{f6}nceki durum geri y\u{fc}klendi.",
+                        )
                     } else {
-                        "Hareket ayarı uygulanamadı ve önceki görünüm geri yüklenemedi. Ayarı kontrol edin."
+                        tf(
+                            self.language,
+                            "The motion setting couldn't be applied, and the previous appearance couldn't be restored. Check the setting.",
+                            "Hareket ayar\u{131} uygulanamad\u{131} ve \u{f6}nceki g\u{f6}r\u{fc}n\u{fc}m geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
+                        )
                     });
                 }
             }
@@ -2794,9 +2862,17 @@ impl App {
                     eprintln!("wave style failed: {error}");
                     let restored = self.renderer.set_wave_style(self.wave_style).is_ok();
                     settings::report_error(if restored {
-                        "Dalga stili uygulanamadı; önceki stil geri yüklendi."
+                        tf(
+                            self.language,
+                            "The wave style couldn't be applied. The previous style was restored.",
+                            "Dalga stili uygulanamad\u{131}; \u{f6}nceki stil geri y\u{fc}klendi.",
+                        )
                     } else {
-                        "Dalga stili uygulanamadı ve önceki stil geri yüklenemedi. Ayarı kontrol edin."
+                        tf(
+                            self.language,
+                            "The wave style couldn't be applied, and the previous style couldn't be restored. Check the setting.",
+                            "Dalga stili uygulanamad\u{131} ve \u{f6}nceki stil geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
+                        )
                     });
                 }
             },
@@ -2817,9 +2893,17 @@ impl App {
                     eprintln!("wave shape failed: {error}");
                     let restored = self.renderer.set_wave_shape(self.wave_shape).is_ok();
                     settings::report_error(if restored {
-                        "Dalga şekli uygulanamadı; önceki şekil geri yüklendi."
+                        tf(
+                            self.language,
+                            "The wave shape couldn't be applied. The previous shape was restored.",
+                            "Dalga \u{15f}ekli uygulanamad\u{131}; \u{f6}nceki \u{15f}ekil geri y\u{fc}klendi.",
+                        )
                     } else {
-                        "Dalga şekli uygulanamadı ve önceki şekil geri yüklenemedi. Ayarı kontrol edin."
+                        tf(
+                            self.language,
+                            "The wave shape couldn't be applied, and the previous shape couldn't be restored. Check the setting.",
+                            "Dalga \u{15f}ekli uygulanamad\u{131} ve \u{f6}nceki \u{15f}ekil geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
+                        )
                     });
                 }
             },
@@ -2840,9 +2924,17 @@ impl App {
                     eprintln!("wave pattern failed: {error}");
                     let restored = self.renderer.set_wave_pattern(self.wave_pattern).is_ok();
                     settings::report_error(if restored {
-                        "Dalga deseni uygulanamadı; önceki desen geri yüklendi."
+                        tf(
+                            self.language,
+                            "The wave pattern couldn't be applied. The previous pattern was restored.",
+                            "Dalga deseni uygulanamad\u{131}; \u{f6}nceki desen geri y\u{fc}klendi.",
+                        )
                     } else {
-                        "Dalga deseni uygulanamadı ve önceki desen geri yüklenemedi. Ayarı kontrol edin."
+                        tf(
+                            self.language,
+                            "The wave pattern couldn't be applied, and the previous pattern couldn't be restored. Check the setting.",
+                            "Dalga deseni uygulanamad\u{131} ve \u{f6}nceki desen geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
+                        )
                     });
                 }
             },
@@ -2853,9 +2945,11 @@ impl App {
                         Ok(source) => source,
                         Err(error) => {
                             eprintln!("notification thread failed: {error}");
-                            settings::report_error(
-                                "Bildirim kaynağı başlatılamadı. Yeniden deneyin.",
-                            );
+                            settings::report_error(tf(
+                                self.language,
+                                "The notification source couldn't be started. Try again.",
+                                "Bildirim kayna\u{11f}\u{131} ba\u{15f}lat\u{131}lamad\u{131}. Yeniden deneyin.",
+                            ));
                             return;
                         }
                     };
@@ -2998,16 +3092,36 @@ impl App {
                         island_core::backup::apply_merge(text, &backup)
                     }) {
                         self.reload();
-                        self.backup_note = Some("Yedek içe aktarıldı.".to_owned());
+                        self.backup_note = Some(
+                            tf(
+                                self.language,
+                                "Backup imported.",
+                                "Yedek i\u{e7}e aktar\u{131}ld\u{131}.",
+                            )
+                            .to_owned(),
+                        );
                     } else {
-                        self.backup_note =
-                            Some("Yedek uygulanamadı; mevcut ayarlar korundu.".to_owned());
+                        self.backup_note = Some(
+                            tf(
+                                self.language,
+                                "The backup couldn't be applied. Your current settings were kept.",
+                                "Yedek uygulanamad\u{131}; mevcut ayarlar korundu.",
+                            )
+                            .to_owned(),
+                        );
                     }
                 }
             }
             Action::CancelImport => {
                 self.pending_import = None;
-                self.backup_note = Some("İçe aktarma iptal edildi.".to_owned());
+                self.backup_note = Some(
+                    tf(
+                        self.language,
+                        "Import canceled.",
+                        "\u{130}\u{e7}e aktarma iptal edildi.",
+                    )
+                    .to_owned(),
+                );
             }
             Action::ResetFeature(feature) => {
                 if self.confirm_action != Some(action) {
@@ -3090,9 +3204,17 @@ impl App {
                 .in_effect(tray::transparency_is_on(), self.battery_saver);
             let restored = self.renderer.set_material(old).is_ok();
             settings::report_error(if restored {
-                "Malzeme uygulanamadı; önceki görünüm geri yüklendi."
+                tf(
+                    self.language,
+                    "The material couldn't be applied. The previous appearance was restored.",
+                    "Malzeme uygulanamad\u{131}; \u{f6}nceki g\u{f6}r\u{fc}n\u{fc}m geri y\u{fc}klendi.",
+                )
             } else {
-                "Malzeme uygulanamadı ve önceki görünüm geri yüklenemedi. Ayarı kontrol edin."
+                tf(
+                    self.language,
+                    "The material couldn't be applied, and the previous appearance couldn't be restored. Check the setting.",
+                    "Malzeme uygulanamad\u{131} ve \u{f6}nceki g\u{f6}r\u{fc}n\u{fc}m geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
+                )
             });
             return;
         }
@@ -3123,9 +3245,17 @@ impl App {
         if !self.set_style(style) {
             let restored = self.renderer.set_style(previous).is_ok();
             settings::report_error(if restored {
-                "Ada biçimi uygulanamadı; önceki biçim geri yüklendi."
+                tf(
+                    self.language,
+                    "The island shape couldn't be applied. The previous shape was restored.",
+                    "Ada bi\u{e7}imi uygulanamad\u{131}; \u{f6}nceki bi\u{e7}im geri y\u{fc}klendi.",
+                )
             } else {
-                "Ada biçimi uygulanamadı ve önceki biçim geri yüklenemedi. Ayarı kontrol edin."
+                tf(
+                    self.language,
+                    "The island shape couldn't be applied, and the previous shape couldn't be restored. Check the setting.",
+                    "Ada bi\u{e7}imi uygulanamad\u{131} ve \u{f6}nceki bi\u{e7}im geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
+                )
             });
             return;
         }
@@ -3311,17 +3441,29 @@ impl App {
     fn save_calendar(&mut self) -> Option<&'static str> {
         let address = self.settings.as_ref()?.address();
         if !is_calendar_address(&address) {
-            return Some("Bu bir takvim adresi değil, https:// ile başlamalı");
+            return Some(tf(
+                self.language,
+                "Enter a calendar address that starts with https://",
+                "Bu bir takvim adresi de\u{11f}il, https:// ile ba\u{15f}lamal\u{131}",
+            ));
         }
         if let Err(error) = settings::try_remember("calendar_ics_url", &address) {
             eprintln!("calendar settings could not be saved: {error}");
-            return Some(calendar_save_note(&error));
+            return Some(calendar_save_note(self.language, &error));
         }
         self.calendar.set_address(Some(address.clone()));
         Some(if address.is_empty() {
-            "Takvim adresi kaldırıldı"
+            tf(
+                self.language,
+                "Calendar address removed",
+                "Takvim adresi kald\u{131}r\u{131}ld\u{131}",
+            )
         } else {
-            "Kaydedildi, takvim yenileniyor"
+            tf(
+                self.language,
+                "Saved. Refreshing the calendar",
+                "Kaydedildi, takvim yenileniyor",
+            )
         })
     }
 
@@ -3343,11 +3485,16 @@ impl App {
         if let Some(selected) = &self.selected_monitor
             && !monitors.iter().any(|monitor| &monitor.device == selected)
         {
-            return "Seçilen ekran bağlı değil · Birincil kullanılıyor".into();
+            return tf(
+                self.language,
+                "Selected display disconnected \u{b7} Using the primary display",
+                "Se\u{e7}ilen ekran ba\u{11f}l\u{131} de\u{11f}il \u{b7} Birincil kullan\u{131}l\u{131}yor",
+            )
+            .into();
         }
         let Some(monitor) = window::selected_monitor(&monitors, self.selected_monitor.as_deref())
         else {
-            return "Ekran bulunamadı".into();
+            return tf(self.language, "No display found", "Ekran bulunamad\u{131}").into();
         };
         let name = monitor
             .device
@@ -3359,7 +3506,11 @@ impl App {
             name,
             monitor.rect.right - monitor.rect.left,
             monitor.rect.bottom - monitor.rect.top,
-            if monitor.primary { " · Birincil" } else { "" }
+            if monitor.primary {
+                tf(self.language, " \u{b7} Primary", " \u{b7} Birincil")
+            } else {
+                ""
+            }
         )
     }
 
@@ -3375,9 +3526,17 @@ impl App {
             self.selected_monitor = previous;
             let restored = self.on_display_changed();
             settings::report_error(if restored {
-                "Ekran değiştirilemedi; önceki ekran geri yüklendi."
+                tf(
+                    self.language,
+                    "The display couldn't be changed. The previous display was restored.",
+                    "Ekran de\u{11f}i\u{15f}tirilemedi; \u{f6}nceki ekran geri y\u{fc}klendi.",
+                )
             } else {
-                "Ekran değiştirilemedi ve önceki yerleşim geri yüklenemedi. Ekranları kontrol edin."
+                tf(
+                    self.language,
+                    "The display couldn't be changed, and the previous placement couldn't be restored. Check your displays.",
+                    "Ekran de\u{11f}i\u{15f}tirilemedi ve \u{f6}nceki yerle\u{15f}im geri y\u{fc}klenemedi. Ekranlar\u{131} kontrol edin.",
+                )
             });
             return;
         }
@@ -3853,8 +4012,16 @@ impl App {
             Some((sharing, code))
         }) else {
             self.notify(
-                "Telefona gönderilemedi",
-                "Bağlantı açılamadı",
+                tf(
+                    self.language,
+                    "Couldn't send to phone",
+                    "Telefona g\u{f6}nderilemedi",
+                ),
+                tf(
+                    self.language,
+                    "Couldn't open the connection",
+                    "Ba\u{11f}lant\u{131} a\u{e7}\u{131}lamad\u{131}",
+                ),
                 Icon::Warning,
             );
             return;
@@ -3902,7 +4069,7 @@ impl App {
     ) {
         let name = match files {
             [only] => only.name().to_owned(),
-            several => format!("{} dosya", several.len()),
+            several => format!("{} {}", several.len(), tf(self.language, "files", "dosya")),
         };
         self.island.start_transfer(Transfer {
             name,
@@ -3933,8 +4100,16 @@ impl App {
         }
         let Some(random) = sharing::random(direct::RANDOM_BYTES) else {
             self.notify(
-                "Doğrudan bağlantı kurulamadı",
-                "Şifre üretilemedi",
+                tf(
+                    self.language,
+                    "Couldn't connect directly",
+                    "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
+                ),
+                tf(
+                    self.language,
+                    "Couldn't generate a password",
+                    "\u{15e}ifre \u{fc}retilemedi",
+                ),
                 Icon::Warning,
             );
             return;
@@ -3993,7 +4168,11 @@ impl App {
                 self.island.transfer_direct_ready(join, network, download);
                 self.sharing = Some(sharing);
             }
-            None => self.direct_failed("Bağlantı açılamadı"),
+            None => self.direct_failed(tf(
+                self.language,
+                "Couldn't open the connection",
+                "Ba\u{11f}lant\u{131} a\u{e7}\u{131}lamad\u{131}",
+            )),
         }
     }
 
@@ -4016,14 +4195,24 @@ impl App {
                 if prints_address() {
                     eprintln!("hotspot sharing listening on {}", sharing.endpoint());
                 }
-                self.island
-                    .transfer_hotspot(download, "Mobil etkin nokta".into());
+                self.island.transfer_hotspot(
+                    download,
+                    tf(self.language, "Mobile hotspot", "Mobil etkin nokta").into(),
+                );
                 self.sharing = Some(sharing);
                 self.refresh();
             }
             None => self.notify(
-                "Etkin noktadan gönderilemedi",
-                "Bağlantı açılamadı",
+                tf(
+                    self.language,
+                    "Couldn't send via the hotspot",
+                    "Etkin noktadan g\u{f6}nderilemedi",
+                ),
+                tf(
+                    self.language,
+                    "Couldn't open the connection",
+                    "Ba\u{11f}lant\u{131} a\u{e7}\u{131}lamad\u{131}",
+                ),
                 Icon::Warning,
             ),
         }
@@ -4036,8 +4225,12 @@ impl App {
         self.island.transfer_direct_failed();
         if self.sharing.is_some() {
             self.notify(
-                "Doğrudan bağlantı kurulamadı",
-                "Wi-Fi kapalı",
+                tf(
+                    self.language,
+                    "Couldn't connect directly",
+                    "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
+                ),
+                tf(self.language, "Wi-Fi is off", "Wi-Fi kapal\u{131}"),
                 Icon::Warning,
             );
         } else {
@@ -4053,7 +4246,15 @@ impl App {
         if self.sharing.is_none() {
             self.island.cancel_transfer();
         }
-        self.notify("Doğrudan bağlantı kurulamadı", reason, Icon::Warning);
+        self.notify(
+            tf(
+                self.language,
+                "Couldn't connect directly",
+                "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
+            ),
+            reason,
+            Icon::Warning,
+        );
     }
 
     fn on_sharing(&mut self) {
@@ -4103,8 +4304,20 @@ impl App {
                     match done.outputs.first() {
                         Some(first) => {
                             let title = match done.outputs.len() {
-                                1 => "Dönüştürüldü".to_owned(),
-                                count => format!("{count} görsel dönüştürüldü"),
+                                1 => tf(
+                                    self.language,
+                                    "Converted",
+                                    "D\u{f6}n\u{fc}\u{15f}t\u{fc}r\u{fc}ld\u{fc}",
+                                )
+                                .to_owned(),
+                                count => format!(
+                                    "{count} {}",
+                                    tf(
+                                        self.language,
+                                        "images converted",
+                                        "g\u{f6}rsel d\u{f6}n\u{fc}\u{15f}t\u{fc}r\u{fc}ld\u{fc}"
+                                    ),
+                                ),
                             };
                             let detail = match &done.failure {
                                 Some(reason) => format!("{} · {reason}", file_name(first)),
@@ -4126,9 +4339,16 @@ impl App {
                             self.converted = done.outputs;
                         }
                         None => {
-                            let reason =
-                                done.failure.unwrap_or_else(|| "Dönüştürülemedi".to_owned());
-                            self.notify("Dönüştürülemedi", &reason, Icon::Warning);
+                            let title = tf(
+                                self.language,
+                                "Couldn't convert",
+                                "D\u{f6}n\u{fc}\u{15f}t\u{fc}r\u{fc}lemedi",
+                            );
+                            self.notify(
+                                title,
+                                done.failure.as_deref().unwrap_or(title),
+                                Icon::Warning,
+                            );
                         }
                     }
                 }
@@ -4249,41 +4469,67 @@ impl App {
                         None,
                     ),
                     QuickTarget::Control(QuickControl::Volume) => (
-                        "Ses düzeyi".to_owned(),
+                        tf(self.language, "Volume", "Ses d\u{fc}zeyi").to_owned(),
                         A11yRole::Button,
                         None,
                         view.volume.map(|(pct, _)| format!("%{pct}")),
                     ),
                     QuickTarget::Control(QuickControl::Brightness) => (
-                        "Parlaklık".to_owned(),
+                        tf(self.language, "Brightness", "Parlakl\u{131}k").to_owned(),
                         A11yRole::Button,
                         None,
                         view.brightness.map(|pct| format!("%{pct}")),
                     ),
-                    QuickTarget::Control(QuickControl::Timer) => {
-                        ("Zamanlayıcı".to_owned(), A11yRole::Button, None, None)
-                    }
-                    QuickTarget::Control(QuickControl::Calendar) => {
-                        ("Takvim".to_owned(), A11yRole::Button, None, None)
-                    }
+                    QuickTarget::Control(QuickControl::Timer) => (
+                        tf(self.language, "Timer", "Zamanlay\u{131}c\u{131}").to_owned(),
+                        A11yRole::Button,
+                        None,
+                        None,
+                    ),
+                    QuickTarget::Control(QuickControl::Calendar) => (
+                        tf(self.language, "Calendar", "Takvim").to_owned(),
+                        A11yRole::Button,
+                        None,
+                        None,
+                    ),
                     QuickTarget::Privacy => (
-                        "Gizlilik modu".to_owned(),
+                        tf(self.language, "Privacy mode", "Gizlilik modu").to_owned(),
                         A11yRole::Switch,
                         Some(view.privacy),
                         None,
                     ),
-                    QuickTarget::Settings => ("Ayarlar".to_owned(), A11yRole::Button, None, None),
-                    QuickTarget::Back => ("Geri".to_owned(), A11yRole::Button, None, None),
+                    QuickTarget::Settings => (
+                        tf(self.language, "Settings", "Ayarlar").to_owned(),
+                        A11yRole::Button,
+                        None,
+                        None,
+                    ),
+                    QuickTarget::Back => (
+                        tf(self.language, "Back", "Geri").to_owned(),
+                        A11yRole::Button,
+                        None,
+                        None,
+                    ),
                     QuickTarget::Slider => match view.page {
                         QuickPage::Volume => match view.volume {
                             Some((pct, _)) => (
-                                "Ses kaydırıcısı".to_owned(),
+                                tf(
+                                    self.language,
+                                    "Volume slider",
+                                    "Ses kayd\u{131}r\u{131}c\u{131}s\u{131}",
+                                )
+                                .to_owned(),
                                 A11yRole::Slider,
                                 None,
                                 Some(format!("%{pct}")),
                             ),
                             None => (
-                                "Windows ses ayarlarını aç".to_owned(),
+                                tf(
+                                    self.language,
+                                    "Open Windows sound settings",
+                                    "Windows ses ayarlar\u{131}n\u{131} a\u{e7}",
+                                )
+                                .to_owned(),
                                 A11yRole::Button,
                                 None,
                                 None,
@@ -4291,33 +4537,51 @@ impl App {
                         },
                         QuickPage::Brightness => match view.brightness {
                             Some(pct) => (
-                                "Parlaklık kaydırıcısı".to_owned(),
+                                tf(
+                                    self.language,
+                                    "Brightness slider",
+                                    "Parlakl\u{131}k kayd\u{131}r\u{131}c\u{131}s\u{131}",
+                                )
+                                .to_owned(),
                                 A11yRole::Slider,
                                 None,
                                 Some(format!("%{pct}")),
                             ),
                             None => (
-                                "Windows ekran ayarlarını aç".to_owned(),
+                                tf(
+                                    self.language,
+                                    "Open Windows display settings",
+                                    "Windows ekran ayarlar\u{131}n\u{131} a\u{e7}",
+                                )
+                                .to_owned(),
                                 A11yRole::Button,
                                 None,
                                 None,
                             ),
                         },
-                        _ => ("Kaydırıcı".to_owned(), A11yRole::Slider, None, None),
+                        _ => (
+                            tf(self.language, "Slider", "Kayd\u{131}r\u{131}c\u{131}").to_owned(),
+                            A11yRole::Slider,
+                            None,
+                            None,
+                        ),
                     },
                     QuickTarget::Mute => (
-                        "Sessize al".to_owned(),
+                        tf(self.language, "Mute", "Sessize al").to_owned(),
                         A11yRole::Switch,
                         view.volume.map(|(_, muted)| muted),
                         None,
                     ),
-                    QuickTarget::CalendarSetup => {
-                        ("Takvim ayarla".to_owned(), A11yRole::Button, None, None)
-                    }
+                    QuickTarget::CalendarSetup => (
+                        tf(self.language, "Set up calendar", "Takvim ayarla").to_owned(),
+                        A11yRole::Button,
+                        None,
+                        None,
+                    ),
                     QuickTarget::TimerMode(mode) => (
                         match mode {
-                            StartMode::Timer => "Sayaç".to_owned(),
-                            StartMode::Focus => "Odak".to_owned(),
+                            StartMode::Timer => tf(self.language, "Timer", "Saya\u{e7}").to_owned(),
+                            StartMode::Focus => tf(self.language, "Focus", "Odak").to_owned(),
                         },
                         A11yRole::TabItem,
                         Some(view.mode == mode),
@@ -4325,7 +4589,12 @@ impl App {
                     ),
                     QuickTarget::TimerPreset(index) => {
                         let mins = view.presets.get(index as usize).copied().unwrap_or(0);
-                        (format!("{mins} dakika"), A11yRole::Button, None, None)
+                        let unit = tf(
+                            self.language,
+                            if mins == 1 { "minute" } else { "minutes" },
+                            "dakika",
+                        );
+                        (format!("{mins} {unit}"), A11yRole::Button, None, None)
                     }
                 };
                 nodes.push(A11yNode {
@@ -4547,7 +4816,20 @@ impl App {
         let is_volume = matches!(&indicator, Indicator::Volume { .. });
         let is_low_battery = matches!(&indicator, Indicator::LowBattery { .. });
         let now = self.now();
+        let copied_content = match &indicator {
+            Indicator::Copied { what } => Some(match *what {
+                CLIPBOARD_IMAGE => tf(self.language, "Image", CLIPBOARD_IMAGE),
+                "Dosya" => tf(self.language, "File", "Dosya"),
+                CLIPBOARD_TEXT => tf(self.language, "Text", CLIPBOARD_TEXT),
+                other => other,
+            }),
+            _ => None,
+        };
         let mut activity = indicator.into_activity(now);
+        if let Some(content) = copied_content {
+            activity.leading = tf(self.language, "Copied", "Kopyaland\u{131}").to_owned();
+            activity.trailing = content.to_owned();
+        }
         if is_volume
             && let Some(name) = self.tracker.audio_output()
             && let Some(context) = &mut activity.indicator_context
@@ -4590,7 +4872,7 @@ impl App {
         let Some(step) = self.indicator_demo_step else {
             return;
         };
-        let name = String::from("Kulaklık");
+        let name = String::from(tf(self.language, "Headphones", "Kulakl\u{131}k"));
         let all = [
             Indicator::Volume {
                 percent: 40,
@@ -4634,14 +4916,14 @@ impl App {
             },
             Indicator::Internet {
                 online: true,
-                network: Some("Ev Wi-Fi".into()),
+                network: Some(tf(self.language, "Home Wi-Fi", "Ev Wi-Fi").into()),
             },
             Indicator::Wifi {
-                name: "Okul Wi-Fi".into(),
+                name: tf(self.language, "School Wi-Fi", "Okul Wi-Fi").into(),
             },
             Indicator::Vpn {
                 connected: true,
-                name: "Okul VPN".into(),
+                name: tf(self.language, "School VPN", "Okul VPN").into(),
             },
             Indicator::AirplaneMode { on: true },
             Indicator::Usb {
@@ -4664,7 +4946,9 @@ impl App {
                 path: String::new(),
                 image: None,
             },
-            Indicator::Copied { what: "Metin" },
+            Indicator::Copied {
+                what: CLIPBOARD_TEXT,
+            },
             Indicator::BatterySaver { on: true },
             Indicator::KeyboardLanguage { code: "EN".into() },
         ];
@@ -4848,8 +5132,15 @@ impl App {
                     summary: summary(std::slice::from_ref(&photo)),
                     total: photo.size,
                     code: Arc::new(code),
-                    network: "Wi-Fi · Ev".into(),
-                    warning: (step == 6).then(|| "Güvenlik duvarı bu ağda engelliyor".to_owned()),
+                    network: tf(self.language, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
+                    warning: (step == 6).then(|| {
+                        tf(
+                            self.language,
+                            "The firewall is blocking access on this network",
+                            "G\u{fc}venlik duvar\u{131} bu a\u{11f}da engelliyor",
+                        )
+                        .to_owned()
+                    }),
                     stage: Stage::Waiting {
                         until: now + WAIT_MS,
                     },
@@ -4879,8 +5170,10 @@ impl App {
                     && let Some(download) =
                         QrMatrix::encode("http://192.168.137.1:52731/q7m2k4vx9pd3hz6tbw5n")
                 {
-                    self.island
-                        .transfer_hotspot(download, "Mobil etkin nokta".into());
+                    self.island.transfer_hotspot(
+                        download,
+                        tf(self.language, "Mobile hotspot", "Mobil etkin nokta").into(),
+                    );
                 }
             }
             // The island's own network: starting, its code, and the phone on it.
@@ -4906,7 +5199,12 @@ impl App {
             12 => {
                 self.island.upsert_at(
                     Activity {
-                        title: "Dönüştürüldü".into(),
+                        title: tf(
+                            self.language,
+                            "Converted",
+                            "D\u{f6}n\u{fc}\u{15f}t\u{fc}r\u{fc}ld\u{fc}",
+                        )
+                        .into(),
                         detail: "Kapadokya.png".into(),
                         icon: Some(Icon::Convert),
                         file: Some(r"C:\Demo\Kapadokya.png".into()),
@@ -4927,7 +5225,11 @@ impl App {
                     shuffle: None,
                     repeat: None,
                     duration_ms: 500_000,
-                    ..demo_track("Uzun bir video", true, now)
+                    ..demo_track(
+                        tf(self.language, "A Long Video", "Uzun bir video"),
+                        true,
+                        now,
+                    )
                 };
                 // Real updates would wipe out the made-up video, as in the demo.
                 self.demo_step = Some(0);
@@ -4938,15 +5240,27 @@ impl App {
             17 => {
                 // Music playing in the small pill, with its wave, and nothing else.
                 self.demo_step = Some(0);
-                self.island
-                    .upsert_media(demo_track("Kısa Şarkı", true, now), now);
+                self.island.upsert_media(
+                    demo_track(
+                        tf(self.language, "Short Track", "K\u{131}sa \u{15e}ark\u{131}"),
+                        true,
+                        now,
+                    ),
+                    now,
+                );
             }
             // Music playing while a send waits, closes, goes, and is done, and
             // the volume changing while its code is open.
             21..=25 => {
                 self.demo_step = Some(0);
-                self.island
-                    .upsert_media(demo_track("Kısa Şarkı", true, now), now);
+                self.island.upsert_media(
+                    demo_track(
+                        tf(self.language, "Short Track", "K\u{131}sa \u{15e}ark\u{131}"),
+                        true,
+                        now,
+                    ),
+                    now,
+                );
                 let Some(code) = QrMatrix::encode("http://192.168.1.20:52731/q7m2k4vx9pd3hz6tbw5n")
                 else {
                     return;
@@ -4954,7 +5268,7 @@ impl App {
                 self.begin_transfer(
                     std::slice::from_ref(&photo),
                     code,
-                    "Wi-Fi · Ev".into(),
+                    tf(self.language, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
                     None,
                 );
                 if step == 25 {
@@ -5002,15 +5316,34 @@ impl App {
         self.demo_step = Some((step + 1) % DEMO_STEPS);
         let now = self.now();
         match step {
-            0 => self
-                .island
-                .upsert_media(demo_track("Kısa Şarkı", true, now), now),
-            1 => self
-                .island
-                .upsert_media(demo_track("Örnek Şarkı Adı Burada Görünür", true, now), now),
-            2 => self
-                .island
-                .upsert_media(demo_track("Kısa Şarkı", false, now), now),
+            0 => self.island.upsert_media(
+                demo_track(
+                    tf(self.language, "Short Track", "K\u{131}sa \u{15e}ark\u{131}"),
+                    true,
+                    now,
+                ),
+                now,
+            ),
+            1 => self.island.upsert_media(
+                demo_track(
+                    tf(
+                        self.language,
+                        "A Sample Song Title Appears Here",
+                        "\u{d6}rnek \u{15e}ark\u{131} Ad\u{131} Burada G\u{f6}r\u{fc}n\u{fc}r",
+                    ),
+                    true,
+                    now,
+                ),
+                now,
+            ),
+            2 => self.island.upsert_media(
+                demo_track(
+                    tf(self.language, "Short Track", "K\u{131}sa \u{15e}ark\u{131}"),
+                    false,
+                    now,
+                ),
+                now,
+            ),
             3 => self.island.click(now),
             4 => {
                 self.island.click(now);
@@ -5024,8 +5357,15 @@ impl App {
             }
             5 => self.island.upsert(demo_activity(
                 Kind::Notification,
-                ("Yeni ileti", ""),
-                ("Yeni bildirim", "Pill bildirimi kısa süre gösterip kapanır"),
+                (tf(self.language, "New message", "Yeni ileti"), ""),
+                (
+                    tf(self.language, "New notification", "Yeni bildirim"),
+                    tf(
+                        self.language,
+                        "The pill briefly shows the notification, then closes",
+                        "Pill bildirimi k\u{131}sa s\u{fc}re g\u{f6}sterip kapan\u{131}r",
+                    ),
+                ),
                 Some(now + NOTIFICATION_MS),
             )),
             6 => {
@@ -5080,7 +5420,7 @@ fn demo_track(title: &str, playing: bool, now: Millis) -> MediaSnapshot {
         shuffle: Some(true),
         repeat: Some(RepeatMode::Off),
         title: title.to_owned(),
-        artist: "Sanatçı".to_owned(),
+        artist: t("Artist", "Sanat\u{e7}\u{131}").to_owned(),
         playing,
         position_ms: 42_000,
         duration_ms: 201_000,
@@ -5447,23 +5787,37 @@ fn stored_progress_style() -> ProgressStyle {
         .unwrap_or_default()
 }
 
-fn calendar_save_note(error: &std::io::Error) -> &'static str {
+fn calendar_save_note(lang: Language, error: &std::io::Error) -> &'static str {
     if let Some(mode) = config_store::refused_mode(error) {
         match mode {
-            config_store::RefusedMode::ReadOnly => {
-                "Takvim adresi kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait."
-            }
-            config_store::RefusedMode::Recovery => {
-                "Takvim adresi kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor."
-            }
-            config_store::RefusedMode::NotReady => {
-                "Takvim adresi kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin."
-            }
+            config_store::RefusedMode::ReadOnly => tf(
+                lang,
+                "The calendar address wasn't saved because the settings file belongs to a newer version of Islora.",
+                "Takvim adresi kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait.",
+            ),
+            config_store::RefusedMode::Recovery => tf(
+                lang,
+                "The calendar address wasn't saved because the settings file needs repair.",
+                "Takvim adresi kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor.",
+            ),
+            config_store::RefusedMode::NotReady => tf(
+                lang,
+                "The calendar address wasn't saved because the settings file isn't ready. Try again using 'Reload calendar & settings'.",
+                "Takvim adresi kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
+            ),
         }
     } else if crate::platform::config_commit::is_primary_changed(error) {
-        "Takvim adresi kaydedilemedi; config.toml baska bir program tarafindan degistirildi"
+        tf(
+            lang,
+            "The calendar address couldn't be saved because another program changed config.toml.",
+            "Takvim adresi kaydedilemedi; config.toml baska bir program tarafindan degistirildi",
+        )
     } else {
-        "Takvim adresi kaydedilemedi; dosya erisimini kontrol edin"
+        tf(
+            lang,
+            "The calendar address couldn't be saved. Check your file permissions.",
+            "Takvim adresi kaydedilemedi; dosya erisimini kontrol edin",
+        )
     }
 }
 
@@ -5560,13 +5914,20 @@ fn autostart_transaction(
 fn report_autostart_result(result: std::io::Result<AutostartOutcome>) {
     match result {
         Ok(AutostartOutcome::NoChange) => {}
-        Ok(AutostartOutcome::SnapshotFailed) => {
-            settings::report_error("Windows başlangıç ayarı okunamadı; değişiklik yapılmadı.")
-        }
+        Ok(AutostartOutcome::SnapshotFailed) => settings::report_error(t(
+            "The Windows startup setting couldn't be read. No changes were made.",
+            "Windows ba\u{15f}lang\u{131}\u{e7} ayar\u{131} okunamad\u{131}; de\u{11f}i\u{15f}iklik yap\u{131}lmad\u{131}.",
+        )),
         Ok(AutostartOutcome::ApplyFailed(restored)) => settings::report_error(if restored {
-            "Windows başlangıç ayarı uygulanamadı; önceki kayıt geri yüklendi."
+            t(
+                "The Windows startup setting couldn't be applied. The previous entry was restored.",
+                "Windows ba\u{15f}lang\u{131}\u{e7} ayar\u{131} uygulanamad\u{131}; \u{f6}nceki kay\u{131}t geri y\u{fc}klendi.",
+            )
         } else {
-            "Windows başlangıç ayarı uygulanamadı ve önceki kayıt doğrulanamadı. Windows başlangıç ayarlarını kontrol edin."
+            t(
+                "The Windows startup setting couldn't be applied, and the previous entry couldn't be verified. Check your Windows startup settings.",
+                "Windows ba\u{15f}lang\u{131}\u{e7} ayar\u{131} uygulanamad\u{131} ve \u{f6}nceki kay\u{131}t do\u{11f}rulanamad\u{131}. Windows ba\u{15f}lang\u{131}\u{e7} ayarlar\u{131}n\u{131} kontrol edin.",
+            )
         }),
         Ok(AutostartOutcome::SaveFailed(restored)) => {
             settings::report_persistence_failure(restored)
@@ -5631,6 +5992,24 @@ fn clock_text() -> ClockText {
     }
 }
 
+fn quick_context_menu_labels(lang: Language, target: Option<QuickControl>) -> Vec<String> {
+    let mut labels = vec![tf(lang, "Islora settings", "Islora ayarlar\u{131}").to_owned()];
+    if let Some(control) = target {
+        let label = match control {
+            QuickControl::Wifi => tf(lang, "Wi-Fi settings", "Wi-Fi ayarlar\u{131}"),
+            QuickControl::Bluetooth => tf(lang, "Bluetooth settings", "Bluetooth ayarlar\u{131}"),
+            QuickControl::Volume => tf(lang, "Volume control", "Ses kontrol\u{fc}"),
+            QuickControl::Brightness => {
+                tf(lang, "Brightness control", "Parlakl\u{131}k kontrol\u{fc}")
+            }
+            QuickControl::Timer => tf(lang, "Timer", "Zamanlay\u{131}c\u{131}"),
+            QuickControl::Calendar => tf(lang, "Calendar", "Takvim"),
+        };
+        labels.push(label.to_owned());
+    }
+    labels
+}
+
 /// The native popup runs its own message loop, so it must not borrow App.
 fn quick_context_menu(hwnd: HWND, target: Option<QuickControl>) -> usize {
     unsafe {
@@ -5638,18 +6017,12 @@ fn quick_context_menu(hwnd: HWND, target: Option<QuickControl>) -> usize {
             eprintln!("could not create the Quick Controls menu");
             return 0;
         };
-        let label = match target {
-            Some(QuickControl::Wifi) => Some(w!("Wi-Fi ayarları")),
-            Some(QuickControl::Bluetooth) => Some(w!("Bluetooth ayarları")),
-            Some(QuickControl::Volume) => Some(w!("Ses kontrolü")),
-            Some(QuickControl::Brightness) => Some(w!("Parlaklık kontrolü")),
-            Some(QuickControl::Timer) => Some(w!("Zamanlayıcı")),
-            Some(QuickControl::Calendar) => Some(w!("Takvim")),
-            None => None,
-        };
-        let mut ok = AppendMenuW(menu, MF_STRING, 1, w!("Islora ayarları")).is_ok();
-        if let Some(label) = label {
-            ok &= AppendMenuW(menu, MF_STRING, 2, label).is_ok();
+        let mut ok = true;
+        for (index, label) in quick_context_menu_labels(crate::i18n::current(), target)
+            .into_iter()
+            .enumerate()
+        {
+            ok &= AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(label)).is_ok();
         }
         let mut point = POINT::default();
         ok &= GetCursorPos(&mut point).is_ok();
@@ -6238,6 +6611,25 @@ mod tests {
     use crate::platform::config_migrate::FallbackReason;
 
     #[test]
+    fn quick_context_menu_labels_are_english_when_english_is_active() {
+        let active = Language::English;
+        assert_eq!(quick_context_menu_labels(active, None), ["Islora settings"]);
+        for (control, expected) in [
+            (QuickControl::Wifi, "Wi-Fi settings"),
+            (QuickControl::Bluetooth, "Bluetooth settings"),
+            (QuickControl::Volume, "Volume control"),
+            (QuickControl::Brightness, "Brightness control"),
+            (QuickControl::Timer, "Timer"),
+            (QuickControl::Calendar, "Calendar"),
+        ] {
+            assert_eq!(
+                quick_context_menu_labels(active, Some(control)),
+                ["Islora settings", expected],
+            );
+        }
+    }
+
+    #[test]
     fn stored_native_osd_suppression_defaults_on_without_settings_text() {
         assert!(config_store::text().is_none());
         assert!(stored_suppress_native_osd());
@@ -6338,19 +6730,19 @@ mod tests {
                 "Takvim adresi kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
             ),
         ] {
-            let text = calendar_save_note(&config_store::mode_refused(mode));
+            let text = calendar_save_note(Language::Turkish, &config_store::mode_refused(mode));
             assert_eq!(text, expected);
             assert!(!text.contains("config.toml"));
             assert!(!text.bytes().any(|b| b.is_ascii_digit()));
         }
         let conflict = std::io::Error::other(crate::platform::config_fs::PrimaryChanged);
         assert_eq!(
-            calendar_save_note(&conflict),
+            calendar_save_note(Language::Turkish, &conflict),
             "Takvim adresi kaydedilemedi; config.toml baska bir program tarafindan degistirildi"
         );
         let ordinary = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert_eq!(
-            calendar_save_note(&ordinary),
+            calendar_save_note(Language::Turkish, &ordinary),
             "Takvim adresi kaydedilemedi; dosya erisimini kontrol edin"
         );
     }
