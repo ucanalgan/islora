@@ -8,7 +8,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use island_core::media::{MEDIA_RETRY_MS, MediaAction, MediaReadPolicy, ReadOutcome, RepeatMode};
+use island_core::media::{
+    MEDIA_RETRY_MS, MediaAction, MediaCommand as Command, MediaReadPolicy, PendingMediaCommands,
+    ReadOutcome, RepeatMode,
+};
 use island_core::media_kind::{self, ArtShape, Reported, Signals, art_shape, display_artist};
 use island_core::{MediaButton, MediaSnapshot, Millis};
 use windows::Foundation::TypedEventHandler;
@@ -87,13 +90,6 @@ pub enum MediaEvent {
     /// A read can still be late: the event does not carry the state, so a
     /// play and a pause that are both over before the read show as one pause.
     State { session: u64, playing: bool },
-}
-
-/// What is asked of the followed player, kept in the order it was asked.
-enum Command {
-    Press(MediaButton),
-    Pause(u64),
-    Play(u64),
 }
 
 pub struct MediaSource {
@@ -302,6 +298,7 @@ impl Worker {
         // Signals set aside while a snapshot was read, for the next burst.
         // They go before anything newer, in the order they came.
         let mut held: VecDeque<Signal> = VecDeque::new();
+        let mut deferred = PendingMediaCommands::default();
         let mut retry_at: Option<Instant> = None;
         let mut pending_session_retry = false;
         let mut pending_metadata_retry = false;
@@ -333,6 +330,9 @@ impl Worker {
             };
             // Players send bursts of events; handle each burst once.
             let now_instant = Instant::now();
+            let now_ms = now_instant
+                .saturating_duration_since(self.clock)
+                .as_millis() as Millis;
             let mut session_changed = false;
             let mut metadata_changed = pending_metadata_retry;
             if first.is_none() {
@@ -423,6 +423,13 @@ impl Worker {
             if transient_error {
                 match policy.apply(ReadOutcome::<MediaSnapshot>::TransientError) {
                     MediaAction::KeepAndRetry => {
+                        for command in commands {
+                            if let Some(Command::Pause(for_session)) =
+                                deferred.push(command, now_ms)
+                            {
+                                self.refused(for_session);
+                            }
+                        }
                         retry_at = Some(Instant::now() + Duration::from_millis(MEDIA_RETRY_MS));
                     }
                     MediaAction::Clear => {
@@ -432,7 +439,7 @@ impl Worker {
                         pending_metadata_retry = false;
                         tracked = None;
                         metadata = Metadata::default();
-                        for command in commands {
+                        for command in deferred.drain().chain(commands) {
                             if let Command::Pause(for_session) = command {
                                 self.refused(for_session);
                             }
@@ -452,7 +459,7 @@ impl Worker {
                 policy.apply(ReadOutcome::<MediaSnapshot>::Ended);
                 // Nothing to do these to, and a pause that did not happen is
                 // said so.
-                for command in commands {
+                for command in deferred.drain().chain(commands) {
                     if let Command::Pause(for_session) = command {
                         self.refused(for_session);
                     }
@@ -476,7 +483,13 @@ impl Worker {
                     states_sent = true;
                 }
             }
-            for command in commands {
+            let (fresh, expired) = deferred.drain_fresh(now_ms);
+            for command in expired {
+                if let Command::Pause(for_session) = command {
+                    self.refused(for_session);
+                }
+            }
+            for command in fresh.chain(commands) {
                 match command {
                     Command::Press(button) => press(session, button),
                     Command::Pause(for_session) if for_session == id => {
