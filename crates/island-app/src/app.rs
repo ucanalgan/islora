@@ -1925,21 +1925,11 @@ impl App {
         }
     }
 
-    fn mute_shown_app(&mut self) {
-        if !self.shown_notification {
-            return;
-        }
-        let Some(app_id) = self
-            .active_notification
-            .as_ref()
-            .map(|notice| notice.app_id.clone())
-        else {
-            return;
-        };
-        if !self.muted_apps.contains(&app_id) {
+    fn mute_app(&mut self, app_id: &str) {
+        if !self.muted_apps.iter().any(|muted| muted == app_id) {
             let previous = self.muted_apps.clone();
             let previous_queue = self.notification_queue.clone();
-            self.muted_apps.push(app_id);
+            self.muted_apps.push(app_id.to_owned());
             self.notification_queue.set_muted(self.muted_apps.clone());
             if !settings::persist_or_rollback("muted_apps", &self.muted_apps.join(","), || {
                 self.muted_apps = previous;
@@ -1957,7 +1947,13 @@ impl App {
                 self.reload();
             }
         }
-        clear_external_notification(&mut self.island, &mut self.active_notification);
+        if self
+            .active_notification
+            .as_ref()
+            .is_some_and(|notice| notice.app_id == app_id)
+        {
+            clear_external_notification(&mut self.island, &mut self.active_notification);
+        }
         self.refresh();
         self.sync_settings_window();
     }
@@ -5794,11 +5790,14 @@ unsafe extern "system" fn island_proc(
                     }
                 });
             } else {
-                if with_app(|app| app.shown_notification) == Some(true) {
-                    with_app(App::mute_shown_app);
-                } else {
-                    open_tray_menu(hwnd);
-                }
+                let mute_offer = with_app(|app| {
+                    app.active_notification
+                        .as_ref()
+                        .filter(|_| app.shown_notification)
+                        .map(|notice| notice.app_id.clone())
+                })
+                .flatten();
+                open_tray_menu(hwnd, mute_offer);
             }
         }
         WM_CAPTURECHANGED => {
@@ -5938,7 +5937,7 @@ unsafe extern "system" fn island_proc(
             with_app(|app| app.set_suppressed(Suppression::WindowDrag, wparam.0 != 0));
         }
         MSG_TRAY if matches!(lparam.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
-            open_tray_menu(hwnd);
+            open_tray_menu(hwnd, None);
         }
         WM_SETTINGCHANGE => {
             if tray::is_theme_change(lparam)
@@ -6197,8 +6196,11 @@ fn pointer_position(lparam: LPARAM) -> (i32, i32) {
     (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
 }
 
-fn open_tray_menu(hwnd: HWND) {
-    match tray::show_menu(hwnd) {
+fn open_tray_menu(hwnd: HWND, mute_offer: Option<String>) {
+    match tray::show_menu(hwnd, mute_offer) {
+        Some(Command::MuteApp(app_id)) => {
+            with_app(|app| app.mute_app(&app_id));
+        }
         Some(Command::OpenSettings) => {
             with_app(App::open_settings);
         }
