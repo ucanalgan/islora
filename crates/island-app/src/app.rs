@@ -5884,6 +5884,33 @@ enum AutostartOutcome {
     SnapshotFailed,
     ApplyFailed(bool),
     SaveFailed(settings::SaveFailure),
+    StateUncertain,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutostartDecision {
+    Keep,
+    Rollback,
+    MatchDisk(bool),
+    Uncertain,
+}
+
+fn autostart_after_commit(
+    error: &std::io::Error,
+    on_disk: Option<&str>,
+    target: &str,
+    previous: &str,
+) -> AutostartDecision {
+    if !crate::platform::config_commit::is_commit_unverified(error) {
+        return AutostartDecision::Rollback;
+    }
+    match on_disk {
+        Some(actual) if actual == target => AutostartDecision::Keep,
+        Some(actual) if actual == previous => AutostartDecision::Rollback,
+        other => other
+            .and_then(config::read_autostart)
+            .map_or(AutostartDecision::Uncertain, AutostartDecision::MatchDisk),
+    }
 }
 
 fn autostart_transaction(
@@ -5892,7 +5919,7 @@ fn autostart_transaction(
     default_only: bool,
     snapshot: impl FnOnce() -> std::io::Result<Option<String>>,
     is_on: impl FnOnce() -> bool,
-    set: impl FnOnce(bool) -> bool,
+    mut set: impl FnMut(bool) -> bool,
     restore: impl FnOnce(Option<&str>) -> bool,
 ) -> std::io::Result<AutostartOutcome> {
     if default_only && !applies_default_autostart(text) {
@@ -5909,13 +5936,35 @@ fn autostart_transaction(
     if !set(on) {
         return Ok(AutostartOutcome::ApplyFailed(restore(previous.as_deref())));
     }
-    if let Err(error) = save("autostart", if on { "on" } else { "off" }) {
-        eprintln!("settings could not be saved: {error}");
-        return Ok(AutostartOutcome::SaveFailed(
-            settings::SaveFailure::from_error(&error, restore(previous.as_deref())),
-        ));
-    }
-    Ok(AutostartOutcome::NoChange)
+    let value = if on { "on" } else { "off" };
+    let Err(error) = save("autostart", value) else {
+        return Ok(AutostartOutcome::NoChange);
+    };
+    let decision = if crate::platform::config_commit::is_commit_unverified(&error) {
+        // The locked update still holds the writer lock through readback and reconciliation.
+        let on_disk = config_store::read_primary().ok();
+        let target = config::write_value(text, "autostart", value);
+        autostart_after_commit(&error, on_disk.as_deref(), &target, text)
+    } else {
+        AutostartDecision::Rollback
+    };
+    Ok(match decision {
+        AutostartDecision::Keep => AutostartOutcome::NoChange,
+        AutostartDecision::Rollback => {
+            eprintln!("settings could not be saved: {error}");
+            AutostartOutcome::SaveFailed(settings::SaveFailure::from_error(
+                &error,
+                restore(previous.as_deref()),
+            ))
+        }
+        AutostartDecision::MatchDisk(disk_on) if disk_on == on || set(disk_on) => {
+            AutostartOutcome::NoChange
+        }
+        AutostartDecision::MatchDisk(_) | AutostartDecision::Uncertain => {
+            eprintln!("could not confirm Windows startup setting: {error}");
+            AutostartOutcome::StateUncertain
+        }
+    })
 }
 
 fn report_autostart_result(result: std::io::Result<AutostartOutcome>) {
@@ -5939,6 +5988,10 @@ fn report_autostart_result(result: std::io::Result<AutostartOutcome>) {
         Ok(AutostartOutcome::SaveFailed(restored)) => {
             settings::report_persistence_failure(restored)
         }
+        Ok(AutostartOutcome::StateUncertain) => settings::report_error(t(
+            "Islora couldn't confirm that its saved preference matches the Windows startup entry. Check your Windows startup settings.",
+            "Islora, kay\u{131}tl\u{131} tercihin Windows ba\u{15f}lang\u{131}\u{e7} kayd\u{131}yla e\u{15f}le\u{15f}ti\u{11f}ini do\u{11f}rulayamad\u{131}. Windows ba\u{15f}lang\u{131}\u{e7} ayarlar\u{131}n\u{131} kontrol edin.",
+        )),
         Err(error) => {
             eprintln!("could not lock Windows startup setting: {error}");
             settings::report_persistence_failure(settings::SaveFailure::from_error(&error, true));
@@ -6667,6 +6720,70 @@ mod tests {
         assert_eq!(report_after_reload(current.clone(), &repaired), current);
     }
 
+    const AUTOSTART_PREVIOUS: &str = "autostart = \"off\"\n";
+    const AUTOSTART_TARGET: &str = "autostart = \"on\"\n";
+
+    fn unverified_autostart_decision(on_disk: Option<&str>) -> AutostartDecision {
+        autostart_after_commit(
+            &std::io::Error::other(crate::platform::config_commit::CommitUnverified),
+            on_disk,
+            AUTOSTART_TARGET,
+            AUTOSTART_PREVIOUS,
+        )
+    }
+
+    #[test]
+    fn autostart_after_commit_keeps_exact_target() {
+        assert_eq!(
+            unverified_autostart_decision(Some(AUTOSTART_TARGET)),
+            AutostartDecision::Keep
+        );
+    }
+
+    #[test]
+    fn autostart_after_commit_rolls_back_exact_previous_text() {
+        assert_eq!(
+            unverified_autostart_decision(Some(AUTOSTART_PREVIOUS)),
+            AutostartDecision::Rollback
+        );
+    }
+
+    #[test]
+    fn autostart_after_commit_matches_a_known_setting_in_different_text() {
+        for (text, on) in [
+            ("autostart = \"on\" # edited\n", true),
+            ("autostart = \"off\" # edited\n", false),
+        ] {
+            assert_eq!(
+                unverified_autostart_decision(Some(text)),
+                AutostartDecision::MatchDisk(on)
+            );
+        }
+    }
+
+    #[test]
+    fn autostart_after_commit_is_uncertain_without_a_readable_choice() {
+        for on_disk in [None, Some("autostart = \"unknown\"\n")] {
+            assert_eq!(
+                unverified_autostart_decision(on_disk),
+                AutostartDecision::Uncertain
+            );
+        }
+    }
+
+    #[test]
+    fn autostart_after_commit_rolls_back_a_definite_failure() {
+        assert_eq!(
+            autostart_after_commit(
+                &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                Some(AUTOSTART_TARGET),
+                AUTOSTART_TARGET,
+                AUTOSTART_PREVIOUS,
+            ),
+            AutostartDecision::Rollback
+        );
+    }
+
     #[test]
     fn autostart_rollback_holds_writer_lock() {
         let _serial = crate::platform::config_fs::TEST_WRITER_SERIAL
@@ -6774,12 +6891,9 @@ mod tests {
     }
 
     #[test]
-    fn autostart_unverified_save_reports_failed_restore() {
-        let mut save = |_: &str, _: &str| {
-            Err(std::io::Error::other(
-                crate::platform::config_commit::CommitUnverified,
-            ))
-        };
+    fn autostart_failed_save_reports_failed_restore() {
+        let mut save =
+            |_: &str, _: &str| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         let outcome = autostart_transaction(
             "",
             &mut save,
