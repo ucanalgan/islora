@@ -6,14 +6,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    IInvokeProvider, IInvokeProvider_Impl, IRawElementProviderFragment,
-    IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
+    IInvokeProvider, IInvokeProvider_Impl, IRangeValueProvider, IRangeValueProvider_Impl,
+    IRawElementProviderFragment, IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
     IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
     IRawElementProviderSimple_Impl, IToggleProvider, IToggleProvider_Impl, NavigateDirection,
     NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
@@ -22,21 +24,25 @@ use windows::Win32::UI::Accessibility::{
     NotificationProcessing_MostRecent, ProviderOptions, ProviderOptions_ServerSideProvider,
     ProviderOptions_UseComThreading, ToggleState, ToggleState_Off, ToggleState_On,
     UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
-    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_LiveSettingPropertyId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
+    UIA_E_ELEMENTNOTENABLED, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_LiveSettingPropertyId, UIA_NamePropertyId,
+    UIA_PROPERTY_ID, UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
     UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
     UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UiaAppendRuntimeId, UiaClientsAreListening,
     UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRaiseNotificationEvent, UiaRect,
     UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_APP};
-use windows::core::{BSTR, IUnknown, IUnknownImpl, Interface, Result, implement};
+use windows::core::{BOOL, BSTR, HRESULT, IUnknown, IUnknownImpl, Interface, Result, implement};
 
 /// Posted to the owning window when an assistive technology invokes or toggles
 /// a custom-drawn child node. `wParam` carries the node's `runtime_id`.
 pub const MSG_UIA_INVOKE: u32 = WM_APP + 24;
+
+/// Posts a slider's runtime ID in wParam and its whole percentage in lParam.
+pub const MSG_UIA_SET_VALUE: u32 = WM_APP + 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum A11yRole {
@@ -89,6 +95,43 @@ impl A11yNode {
             height: self.height,
         }
     }
+}
+
+#[derive(Clone)]
+pub struct A11yNodeSnapshot {
+    pub node: A11yNode,
+    pub range_value: Option<A11yRangeValue>,
+}
+
+#[derive(Clone, Copy)]
+pub struct A11yRangeValue {
+    minimum: f64,
+    maximum: f64,
+    value: f64,
+    small_change: f64,
+    large_change: f64,
+}
+
+impl A11yRangeValue {
+    const MIN_PERCENT: f64 = 0.0;
+    const MAX_PERCENT: f64 = 100.0;
+
+    pub fn percent(value: u8) -> Self {
+        Self {
+            minimum: Self::MIN_PERCENT,
+            maximum: Self::MAX_PERCENT,
+            value: f64::from(value),
+            small_change: 1.0,
+            large_change: 10.0,
+        }
+    }
+}
+
+fn validate_range_value(value: f64) -> Result<u8> {
+    if !(A11yRangeValue::MIN_PERCENT..=A11yRangeValue::MAX_PERCENT).contains(&value) {
+        return Err(E_INVALIDARG.into());
+    }
+    Ok(value.round() as u8)
 }
 
 /// Returns `true` if any UI Automation client (screen reader, narrator, etc.) is active.
@@ -150,7 +193,7 @@ pub fn dip_rect_to_screen(
 pub struct UiaHost {
     hwnd: HWND,
     name: Arc<Mutex<String>>,
-    nodes: Arc<Mutex<Vec<A11yNode>>>,
+    nodes: Arc<Mutex<Vec<A11yNodeSnapshot>>>,
     provider: IRawElementProviderSimple,
 }
 
@@ -179,6 +222,17 @@ impl UiaHost {
     }
 
     pub fn update_nodes(&self, next: Vec<A11yNode>) {
+        self.update_node_snapshots(
+            next.into_iter()
+                .map(|node| A11yNodeSnapshot {
+                    node,
+                    range_value: None,
+                })
+                .collect(),
+        );
+    }
+
+    pub fn update_node_snapshots(&self, next: Vec<A11yNodeSnapshot>) {
         let mut guard = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
         *guard = next;
     }
@@ -234,7 +288,10 @@ impl UiaHost {
         }
         let focused = {
             let guard = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().find(|n| n.focused).map(|n| n.runtime_id)
+            guard
+                .iter()
+                .find(|entry| entry.node.focused)
+                .map(|entry| entry.node.runtime_id)
         };
         if let Some(runtime_id) = focused {
             let child: IRawElementProviderSimple = ChildNodeProvider {
@@ -259,7 +316,7 @@ struct WindowRootProvider {
     hwnd: HWND,
     name: Arc<Mutex<String>>,
     automation_id: String,
-    nodes: Arc<Mutex<Vec<A11yNode>>>,
+    nodes: Arc<Mutex<Vec<A11yNodeSnapshot>>>,
 }
 
 impl WindowRootProvider_Impl {
@@ -321,8 +378,8 @@ impl IRawElementProviderFragmentRoot_Impl for WindowRootProvider_Impl {
             let guard = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
-                .find(|node| node.contains(x, y))
-                .map(|node| node.runtime_id)
+                .find(|entry| entry.node.contains(x, y))
+                .map(|entry| entry.node.runtime_id)
         };
         match found {
             Some(id) => self.child_fragment(id),
@@ -335,8 +392,8 @@ impl IRawElementProviderFragmentRoot_Impl for WindowRootProvider_Impl {
             let guard = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
-                .find(|node| node.focused)
-                .map(|node| node.runtime_id)
+                .find(|entry| entry.node.focused)
+                .map(|entry| entry.node.runtime_id)
         };
         match focused {
             Some(id) => self.child_fragment(id),
@@ -349,8 +406,8 @@ impl IRawElementProviderFragment_Impl for WindowRootProvider_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
         let guard = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
         let id = match direction {
-            NavigateDirection_FirstChild => guard.first().map(|n| n.runtime_id),
-            NavigateDirection_LastChild => guard.last().map(|n| n.runtime_id),
+            NavigateDirection_FirstChild => guard.first().map(|entry| entry.node.runtime_id),
+            NavigateDirection_LastChild => guard.last().map(|entry| entry.node.runtime_id),
             _ => None,
         };
         drop(guard);
@@ -394,22 +451,29 @@ impl IRawElementProviderFragment_Impl for WindowRootProvider_Impl {
     IRawElementProviderSimple,
     IRawElementProviderFragment,
     IInvokeProvider,
-    IToggleProvider
+    IToggleProvider,
+    IRangeValueProvider
 )]
 struct ChildNodeProvider {
     hwnd: HWND,
-    nodes: Arc<Mutex<Vec<A11yNode>>>,
+    nodes: Arc<Mutex<Vec<A11yNodeSnapshot>>>,
     root: IRawElementProviderSimple,
     runtime_id: i32,
 }
 
 impl ChildNodeProvider {
-    fn snapshot(&self) -> Option<A11yNode> {
+    fn snapshot(&self) -> Option<A11yNodeSnapshot> {
         let guard = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .find(|node| node.runtime_id == self.runtime_id)
+            .find(|entry| entry.node.runtime_id == self.runtime_id)
             .cloned()
+    }
+
+    fn range_value(&self) -> Result<A11yRangeValue> {
+        self.snapshot()
+            .and_then(|entry| entry.range_value)
+            .ok_or_else(|| HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32).into())
     }
 
     fn sibling(&self, runtime_id: i32) -> IRawElementProviderFragment {
@@ -446,9 +510,14 @@ impl IRawElementProviderSimple_Impl for ChildNodeProvider_Impl {
         &self,
         patternid: windows::Win32::UI::Accessibility::UIA_PATTERN_ID,
     ) -> Result<IUnknown> {
-        let Some(node) = self.snapshot() else {
+        let Some(entry) = self.snapshot() else {
             return Err(E_NOTIMPL.into());
         };
+        if patternid == UIA_RangeValuePatternId && entry.range_value.is_some() {
+            let range: IRangeValueProvider = self.to_interface();
+            return Ok(range.into());
+        }
+        let node = entry.node;
         if patternid == UIA_InvokePatternId
             && matches!(node.role, A11yRole::Button | A11yRole::TabItem)
         {
@@ -463,9 +532,10 @@ impl IRawElementProviderSimple_Impl for ChildNodeProvider_Impl {
     }
 
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let Some(node) = self.snapshot() else {
+        let Some(entry) = self.snapshot() else {
             return Ok(VARIANT::default());
         };
+        let node = entry.node;
         match propertyid {
             UIA_ControlTypePropertyId => Ok(VARIANT::from(node.role.control_type_id())),
             UIA_NamePropertyId => Ok(VARIANT::from(BSTR::from(node.name.as_str()))),
@@ -506,11 +576,15 @@ impl IRawElementProviderFragment_Impl for ChildNodeProvider_Impl {
             return self.root.cast();
         }
         let guard = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
-        let pos = guard.iter().position(|n| n.runtime_id == self.runtime_id);
+        let pos = guard
+            .iter()
+            .position(|entry| entry.node.runtime_id == self.runtime_id);
         let neighbor = match (pos, direction) {
-            (Some(i), NavigateDirection_NextSibling) => guard.get(i + 1).map(|n| n.runtime_id),
+            (Some(i), NavigateDirection_NextSibling) => {
+                guard.get(i + 1).map(|entry| entry.node.runtime_id)
+            }
             (Some(i), NavigateDirection_PreviousSibling) if i > 0 => {
-                guard.get(i - 1).map(|n| n.runtime_id)
+                guard.get(i - 1).map(|entry| entry.node.runtime_id)
             }
             _ => None,
         };
@@ -538,7 +612,10 @@ impl IRawElementProviderFragment_Impl for ChildNodeProvider_Impl {
     }
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        Ok(self.snapshot().map(|n| n.uia_rect()).unwrap_or_default())
+        Ok(self
+            .snapshot()
+            .map(|entry| entry.node.uia_rect())
+            .unwrap_or_default())
     }
 
     fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
@@ -568,10 +645,57 @@ impl IToggleProvider_Impl for ChildNodeProvider_Impl {
     }
 
     fn ToggleState(&self) -> Result<ToggleState> {
-        Ok(match self.snapshot().and_then(|n| n.toggled) {
+        Ok(match self.snapshot().and_then(|entry| entry.node.toggled) {
             Some(true) => ToggleState_On,
             _ => ToggleState_Off,
         })
+    }
+}
+
+impl IRangeValueProvider_Impl for ChildNodeProvider_Impl {
+    fn SetValue(&self, val: f64) -> Result<()> {
+        let percent = validate_range_value(val)?;
+        let entry = self
+            .snapshot()
+            .filter(|entry| entry.range_value.is_some())
+            .ok_or(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))?;
+        if !entry.node.enabled {
+            return Err(HRESULT(UIA_E_ELEMENTNOTENABLED as i32).into());
+        }
+        // SAFETY: Posting integer payloads to the owning window routes the change to the UI thread.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                MSG_UIA_SET_VALUE,
+                WPARAM(self.runtime_id as usize),
+                LPARAM(isize::from(percent)),
+            )
+        }
+    }
+
+    fn Value(&self) -> Result<f64> {
+        Ok(self.range_value()?.value)
+    }
+
+    fn IsReadOnly(&self) -> Result<BOOL> {
+        self.range_value()?;
+        Ok(false.into())
+    }
+
+    fn Maximum(&self) -> Result<f64> {
+        Ok(self.range_value()?.maximum)
+    }
+
+    fn Minimum(&self) -> Result<f64> {
+        Ok(self.range_value()?.minimum)
+    }
+
+    fn LargeChange(&self) -> Result<f64> {
+        Ok(self.range_value()?.large_change)
+    }
+
+    fn SmallChange(&self) -> Result<f64> {
+        Ok(self.range_value()?.small_change)
     }
 }
 
@@ -597,6 +721,68 @@ mod tests {
             BSTR::try_from(&id).unwrap().to_string(),
             "IsloraSettingsRoot"
         );
+    }
+
+    fn quick_control_provider(
+        role: A11yRole,
+        range_value: Option<A11yRangeValue>,
+    ) -> IRawElementProviderSimple {
+        let host = UiaHost::new(HWND::default(), "Islora", "IsloraIslandRoot");
+        host.update_node_snapshots(vec![A11yNodeSnapshot {
+            node: A11yNode {
+                runtime_id: 1,
+                automation_id: "qc_volume".into(),
+                name: "Volume".into(),
+                role,
+                left: 0.0,
+                top: 0.0,
+                width: 100.0,
+                height: 20.0,
+                enabled: true,
+                focused: false,
+                toggled: None,
+                value_text: None,
+            },
+            range_value,
+        }]);
+        let root: IRawElementProviderFragment = host.provider.cast().unwrap();
+        unsafe { root.Navigate(NavigateDirection_FirstChild) }
+            .unwrap()
+            .cast()
+            .unwrap()
+    }
+
+    #[test]
+    fn uia_range_value_reports_slider_value() {
+        let child = quick_control_provider(A11yRole::Slider, Some(A11yRangeValue::percent(42)));
+        let pattern = unsafe { child.GetPatternProvider(UIA_RangeValuePatternId) }.unwrap();
+        let range: IRangeValueProvider = pattern.cast().unwrap();
+        assert_eq!(unsafe { range.Value() }.unwrap(), 42.0);
+        assert_eq!(unsafe { range.Minimum() }.unwrap(), 0.0);
+        assert_eq!(unsafe { range.Maximum() }.unwrap(), 100.0);
+        assert_eq!(unsafe { range.SmallChange() }.unwrap(), 1.0);
+        assert_eq!(unsafe { range.LargeChange() }.unwrap(), 10.0);
+        assert!(!unsafe { range.IsReadOnly() }.unwrap().as_bool());
+    }
+
+    #[test]
+    fn uia_range_value_keeps_fallback_button_invoke_only() {
+        let child = quick_control_provider(A11yRole::Button, None);
+        assert!(unsafe { child.GetPatternProvider(UIA_InvokePatternId) }.is_ok());
+        assert!(unsafe { child.GetPatternProvider(UIA_RangeValuePatternId) }.is_err());
+    }
+
+    #[test]
+    fn uia_range_value_rejects_invalid_slider_values() {
+        for value in [-0.01, 100.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                validate_range_value(value).unwrap_err().code(),
+                E_INVALIDARG
+            );
+        }
+        assert_eq!(validate_range_value(0.0).unwrap(), 0);
+        assert_eq!(validate_range_value(100.0).unwrap(), 100);
+        assert_eq!(validate_range_value(42.5).unwrap(), 43);
     }
 
     #[test]
@@ -634,10 +820,10 @@ mod tests {
         ]);
         let nodes = host.nodes.lock().unwrap();
         assert_eq!(nodes.len(), 2);
-        assert!(nodes[0].contains(50.0, 30.0));
-        assert!(!nodes[0].contains(250.0, 90.0));
-        assert!(nodes[1].contains(250.0, 90.0));
-        assert_eq!(nodes[1].toggled, Some(true));
+        assert!(nodes[0].node.contains(50.0, 30.0));
+        assert!(!nodes[0].node.contains(250.0, 90.0));
+        assert!(nodes[1].node.contains(250.0, 90.0));
+        assert_eq!(nodes[1].node.toggled, Some(true));
         // Non-UIA WM_GETOBJECT lparam is ignored cleanly.
         assert!(host.on_get_object(WPARAM(0), LPARAM(0)).is_none());
     }
