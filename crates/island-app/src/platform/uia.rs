@@ -149,6 +149,7 @@ pub fn dip_rect_to_screen(
 /// Per-window UI Automation provider host owned by `SettingsWindow` or `App`.
 pub struct UiaHost {
     hwnd: HWND,
+    name: Arc<Mutex<String>>,
     nodes: Arc<Mutex<Vec<A11yNode>>>,
     provider: IRawElementProviderSimple,
 }
@@ -156,18 +157,25 @@ pub struct UiaHost {
 impl UiaHost {
     pub fn new(hwnd: HWND, name: &str, automation_id: &str) -> Self {
         let nodes = Arc::new(Mutex::new(Vec::new()));
+        let name = Arc::new(Mutex::new(name.to_owned()));
         let root = WindowRootProvider {
             hwnd,
-            name: name.to_owned(),
+            name: name.clone(),
             automation_id: automation_id.to_owned(),
             nodes: nodes.clone(),
         };
         let provider: IRawElementProviderSimple = root.into();
         Self {
             hwnd,
+            name,
             nodes,
             provider,
         }
+    }
+
+    pub fn set_name(&self, name: &str) {
+        let mut guard = self.name.lock().unwrap_or_else(|e| e.into_inner());
+        name.clone_into(&mut guard);
     }
 
     pub fn update_nodes(&self, next: Vec<A11yNode>) {
@@ -249,7 +257,7 @@ impl UiaHost {
 )]
 struct WindowRootProvider {
     hwnd: HWND,
-    name: String,
+    name: Arc<Mutex<String>>,
     automation_id: String,
     nodes: Arc<Mutex<Vec<A11yNode>>>,
 }
@@ -285,7 +293,10 @@ impl IRawElementProviderSimple_Impl for WindowRootProvider_Impl {
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> Result<VARIANT> {
         match propertyid {
             UIA_ControlTypePropertyId => Ok(VARIANT::from(UIA_WindowControlTypeId.0)),
-            UIA_NamePropertyId => Ok(VARIANT::from(BSTR::from(self.name.as_str()))),
+            UIA_NamePropertyId => {
+                let name = self.name.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(VARIANT::from(BSTR::from(name.as_str())))
+            }
             UIA_AutomationIdPropertyId => {
                 Ok(VARIANT::from(BSTR::from(self.automation_id.as_str())))
             }
@@ -567,6 +578,26 @@ impl IToggleProvider_Impl for ChildNodeProvider_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn n2_uia_provider_keeps_its_id_when_the_name_changes() {
+        let host = UiaHost::new(
+            HWND::default(),
+            "Islora Ayarlar\u{131}",
+            "IsloraSettingsRoot",
+        );
+        host.set_name("Islora Settings");
+        let name = unsafe { host.provider.GetPropertyValue(UIA_NamePropertyId) }.unwrap();
+        let id = unsafe { host.provider.GetPropertyValue(UIA_AutomationIdPropertyId) }.unwrap();
+        assert_eq!(
+            BSTR::try_from(&name).unwrap().to_string(),
+            "Islora Settings"
+        );
+        assert_eq!(
+            BSTR::try_from(&id).unwrap().to_string(),
+            "IsloraSettingsRoot"
+        );
+    }
 
     #[test]
     fn uia_host_builds_and_hit_tests_nodes() {

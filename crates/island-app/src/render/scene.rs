@@ -4,6 +4,7 @@
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 use std::sync::Arc;
 
+use crate::i18n::{self, t, tf};
 use island_core::MediaSnapshot;
 use island_core::convert::Target;
 use island_core::drop::{
@@ -25,6 +26,7 @@ use island_core::quick_controls::{
     Page as QuickPage, RadioState, SETTINGS_BOUNDS, SLIDER_BOUNDS, Target as QuickTarget,
 };
 use island_core::scheduler::QuickControlsView;
+use island_core::settings::Language;
 use island_core::shelf::ShelfView;
 use island_core::transfer::{Direct, Shown, TransferView};
 use island_core::{
@@ -613,7 +615,9 @@ impl Scene {
                 PanelView::Drop(view) => drop_panel(view, &canvas),
                 PanelView::Shelf(view) => shelf_panel(view, &canvas),
                 PanelView::Convert(view) => convert_panel(view, &canvas),
-                PanelView::QuickControls(view) => quick_controls_panel(view, &canvas),
+                PanelView::QuickControls(view) => {
+                    quick_controls_panel(view, &canvas, i18n::current())
+                }
             };
         }
         if let Some(home) = &self.home {
@@ -796,17 +800,7 @@ impl Scene {
                 1.0,
                 Align::Leading,
             ));
-            let fallback = match self.icon {
-                Some(Icon::Muted) => "Sessize alındı",
-                Some(Icon::Volume) => "Sistem sesi",
-                Some(Icon::Brightness) => "Ekran parlaklığı",
-                Some(Icon::Charging) => "Harici güç",
-                Some(Icon::Battery) => "Pil gücü",
-                Some(Icon::BatteryLow) => "Pil seviyesi düşük",
-                Some(Icon::Cpu) => "İşlemci kullanımı yüksek",
-                Some(Icon::Memory) => "Bellek kullanımı yüksek",
-                _ => "",
-            };
+            let fallback = indicator_fallback(self.icon, i18n::current());
             let context = self
                 .indicator_context
                 .as_ref()
@@ -924,9 +918,14 @@ impl Scene {
                 bounds,
                 opacity: 0.16,
             });
-            painting
-                .texts
-                .push(canvas.text("Göster", bounds, 12.5, true, 1.0, Align::Center));
+            painting.texts.push(canvas.text(
+                t("Show", "G\u{f6}ster"),
+                bounds,
+                12.5,
+                true,
+                1.0,
+                Align::Center,
+            ));
         }
         painting
     }
@@ -970,21 +969,21 @@ impl Scene {
                             20.0,
                         );
                         painting.texts.push(canvas.text(
-                            "Ağ kuruluyor…",
+                            t("Setting up network\u{2026}", "A\u{11f} kuruluyor\u{2026}"),
                             note,
                             12.0,
                             false,
                             0.7,
                             Align::Center,
                         ));
-                        "Doğrudan bağlan"
+                        t("Connect directly", "Do\u{11f}rudan ba\u{11f}lan")
                     }
                     Some(Direct::Ready { code: join, .. }) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: join,
                         });
-                        "Telefonu bağla"
+                        t("Connect your phone", "Telefonu ba\u{11f}la")
                     }
                     // No code without a network: Wi-Fi in its place, dimmed.
                     None if transfer.offline => {
@@ -1004,21 +1003,21 @@ impl Scene {
                             20.0,
                         );
                         painting.texts.push(canvas.text(
-                            "Wi-Fi kapalı",
+                            t("Wi-Fi is off", "Wi-Fi kapal\u{131}"),
                             note,
                             12.0,
                             false,
                             0.7,
                             Align::Center,
                         ));
-                        "Telefona gönder"
+                        t("Send to phone", "Telefona g\u{f6}nder")
                     }
                     _ => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: &transfer.code,
                         });
-                        "Telefona gönder"
+                        t("Send to phone", "Telefona g\u{f6}nder")
                     }
                 }
             }
@@ -1095,7 +1094,7 @@ impl Scene {
                             .push((format!("%{}", permille / 10), percent));
                     }
                 }
-                "Gönderiliyor"
+                t("Sending", "G\u{f6}nderiliyor")
             }
             Shown::Done => {
                 let circle = canvas.bounds(middle_x - 40.0, middle_y - 40.0, 80.0, 80.0);
@@ -1108,7 +1107,7 @@ impl Scene {
                 painting
                     .texts
                     .push(canvas.icon(glyph(Icon::Check), circle, 38.0));
-                "Gönderildi"
+                t("Sent", "G\u{f6}nderildi")
             }
         };
 
@@ -1139,7 +1138,7 @@ impl Scene {
                 None if transfer.offline => {
                     painting.colored.push((
                         canvas.text(
-                            "Wi-Fi kapalı",
+                            t("Wi-Fi is off", "Wi-Fi kapal\u{131}"),
                             line_beside_time,
                             12.0,
                             false,
@@ -1149,7 +1148,10 @@ impl Scene {
                         WARNING_COLOR,
                     ));
                     painting.texts.push(canvas.text(
-                        "Wi-Fi açılınca kod hazırlanır",
+                        t(
+                            "Turn on Wi-Fi to generate the code",
+                            "Wi-Fi a\u{e7}\u{131}l\u{131}nca kod haz\u{131}rlan\u{131}r",
+                        ),
                         note,
                         12.0,
                         false,
@@ -1174,7 +1176,10 @@ impl Scene {
                         // Some networks keep phones away from computers, which
                         // looks like nobody coming at all.
                         None if transfer.nudge => painting.texts.push(canvas.text(
-                            "Açılmazsa Doğrudan bağlan'ı dene",
+                            t(
+                                "If it doesn't open, try Connect directly",
+                                "A\u{e7}\u{131}lmazsa Do\u{11f}rudan ba\u{11f}lan'\u{131} dene",
+                            ),
                             note,
                             12.0,
                             false,
@@ -1182,7 +1187,10 @@ impl Scene {
                             Align::Leading,
                         )),
                         None => painting.texts.push(canvas.text(
-                            "Telefonun kamerasıyla okut",
+                            t(
+                                "Scan with your phone's camera",
+                                "Telefonun kameras\u{131}yla okut",
+                            ),
                             note,
                             12.0,
                             false,
@@ -1196,7 +1204,7 @@ impl Scene {
                         opacity: if transfer.nudge { 0.3 } else { 0.14 },
                     });
                     painting.texts.push(canvas.text(
-                        "Doğrudan bağlan",
+                        t("Connect directly", "Do\u{11f}rudan ba\u{11f}lan"),
                         other,
                         11.5,
                         true,
@@ -1214,7 +1222,10 @@ impl Scene {
                         Align::Leading,
                     ));
                     painting.texts.push(canvas.text(
-                        "Telefon etkin noktadaysa okut",
+                        t(
+                            "Scan if your phone is on the hotspot",
+                            "Telefon etkin noktadaysa okut",
+                        ),
                         note,
                         12.0,
                         false,
@@ -1224,7 +1235,10 @@ impl Scene {
                 }
                 Some(Direct::Preparing) => {
                     painting.texts.push(canvas.text(
-                        "Islora kendi ağını kuruyor",
+                        t(
+                            "Islora is setting up its own network",
+                            "Islora kendi a\u{11f}\u{131}n\u{131} kuruyor",
+                        ),
                         line_beside_time,
                         12.0,
                         false,
@@ -1232,7 +1246,10 @@ impl Scene {
                         Align::Leading,
                     ));
                     painting.texts.push(canvas.text(
-                        "Telefon başka bir ağdaysa",
+                        t(
+                            "If your phone is on a different network",
+                            "Telefon ba\u{15f}ka bir a\u{11f}daysa",
+                        ),
                         note,
                         12.0,
                         false,
@@ -1250,7 +1267,10 @@ impl Scene {
                         Align::Leading,
                     ));
                     painting.texts.push(canvas.text(
-                        "Kamerayla okut, bu ağa katıl",
+                        t(
+                            "Scan with your camera to join this network",
+                            "Kamerayla okut, bu a\u{11f}a kat\u{131}l",
+                        ),
                         note,
                         12.0,
                         false,
@@ -1269,7 +1289,10 @@ impl Scene {
                     ));
                     painting.colored.push((
                         canvas.text(
-                            "Bağlandı, şimdi bu kodu okut",
+                            t(
+                                "Connected. Now scan this code",
+                                "Ba\u{11f}land\u{131}, \u{15f}imdi bu kodu okut",
+                            ),
                             note,
                             12.0,
                             false,
@@ -1302,9 +1325,14 @@ impl Scene {
                 bounds: stop,
                 opacity: 0.14,
             });
-            painting
-                .texts
-                .push(canvas.text("Durdur", stop, 12.5, true, 1.0, Align::Center));
+            painting.texts.push(canvas.text(
+                t("Stop", "Durdur"),
+                stop,
+                12.5,
+                true,
+                1.0,
+                Align::Center,
+            ));
         }
         if let Some(Companion::Strip { media, text }) = &self.companion {
             music_strip(&mut painting, media, text, canvas);
@@ -1344,9 +1372,14 @@ impl Scene {
                 bounds,
                 opacity: 0.14,
             });
-            painting
-                .texts
-                .push(canvas.text("Gizle", bounds, 13.0, true, 1.0, Align::Center));
+            painting.texts.push(canvas.text(
+                t("Hide", "Gizle"),
+                bounds,
+                13.0,
+                true,
+                1.0,
+                Align::Center,
+            ));
         }
         painting
     }
@@ -1525,13 +1558,29 @@ impl Scene {
         match home.events.as_slice() {
             [] => {
                 let (title, detail) = match home.calendar {
-                    CalendarState::Ready => ("Yaklaşan etkinlik yok", ""),
-                    CalendarState::NotSet => {
-                        ("Takvim bağlı değil", "Ayarlar'dan takvim adresini ekle")
+                    CalendarState::Ready => {
+                        (t("No upcoming events", "Yakla\u{15f}an etkinlik yok"), "")
                     }
-                    CalendarState::Unreachable => {
-                        ("Takvime ulaşılamadı", "Bağlantı gelince yeniden denenecek")
-                    }
+                    CalendarState::NotSet => (
+                        t(
+                            "Calendar is not connected",
+                            "Takvim ba\u{11f}l\u{131} de\u{11f}il",
+                        ),
+                        t(
+                            "Add your calendar address in Settings",
+                            "Ayarlar'dan takvim adresini ekle",
+                        ),
+                    ),
+                    CalendarState::Unreachable => (
+                        t(
+                            "Couldn't reach the calendar",
+                            "Takvime ula\u{15f}\u{131}lamad\u{131}",
+                        ),
+                        t(
+                            "Islora will retry when you're back online",
+                            "Ba\u{11f}lant\u{131} gelince yeniden denenecek",
+                        ),
+                    ),
                 };
                 painting.texts.push(canvas.text(
                     title,
@@ -1552,7 +1601,7 @@ impl Scene {
             }
             [only] => {
                 painting.texts.push(canvas.text(
-                    "Sıradaki",
+                    t("Up next", "S\u{131}radaki"),
                     label,
                     11.5,
                     false,
@@ -1579,7 +1628,7 @@ impl Scene {
             several => {
                 const WHEN_WIDTH: f32 = 96.0;
                 painting.texts.push(canvas.text(
-                    "Sıradaki",
+                    t("Up next", "S\u{131}radaki"),
                     label,
                     11.5,
                     false,
@@ -1627,7 +1676,7 @@ impl Scene {
                 }
                 let opacity = if chosen { 1.0 } else { 0.6 };
                 painting.texts.push(canvas.text(
-                    mode.label(),
+                    start_mode_label(mode, i18n::current()),
                     bounds,
                     11.5,
                     chosen,
@@ -1638,7 +1687,7 @@ impl Scene {
         } else {
             let bounds = canvas.bounds(MARGIN, MODE_TAB_Y - 8.0, inner, 16.0);
             painting.texts.push(canvas.text(
-                "Zamanlayıcı başlat",
+                t("Start a timer", "Zamanlay\u{131}c\u{131} ba\u{15f}lat"),
                 bounds,
                 11.5,
                 false,
@@ -1660,7 +1709,7 @@ impl Scene {
             });
             painting
                 .owned_labels
-                .push((format!("{minutes} dk"), bounds));
+                .push((format!("{minutes} {}", t("min", "dk")), bounds));
         }
         let half = SETTINGS_SHORTCUT_SIZE / 2.0;
         let gear = canvas.bounds(
@@ -1971,7 +2020,45 @@ pub fn bubble_painting(bubble: &Bubble, size: f32, scale: f32) -> Painting<'_> {
     painting
 }
 
-fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Painting<'a> {
+fn indicator_fallback(icon: Option<Icon>, lang: Language) -> &'static str {
+    match icon {
+        Some(Icon::Muted) => tf(lang, "Muted", "Sessize al\u{131}nd\u{131}"),
+        Some(Icon::Volume) => tf(lang, "System volume", "Sistem sesi"),
+        Some(Icon::Brightness) => tf(
+            lang,
+            "Screen brightness",
+            "Ekran parlakl\u{131}\u{11f}\u{131}",
+        ),
+        Some(Icon::Charging) => tf(lang, "External power", "Harici g\u{fc}\u{e7}"),
+        Some(Icon::Battery) => tf(lang, "Battery power", "Pil g\u{fc}c\u{fc}"),
+        Some(Icon::BatteryLow) => tf(lang, "Low battery", "Pil seviyesi d\u{fc}\u{15f}\u{fc}k"),
+        Some(Icon::Cpu) => tf(
+            lang,
+            "High CPU usage",
+            "\u{130}\u{15f}lemci kullan\u{131}m\u{131} y\u{fc}ksek",
+        ),
+        Some(Icon::Memory) => tf(
+            lang,
+            "High memory usage",
+            "Bellek kullan\u{131}m\u{131} y\u{fc}ksek",
+        ),
+        _ => "",
+    }
+}
+
+fn start_mode_label(mode: StartMode, lang: Language) -> &'static str {
+    let en = match mode {
+        StartMode::Focus => "Focus",
+        StartMode::Timer => "Timer",
+    };
+    tf(lang, en, mode.label())
+}
+
+fn quick_controls_panel<'a>(
+    view: &'a QuickControlsView,
+    canvas: &Canvas,
+    lang: Language,
+) -> Painting<'a> {
     let mut painting = Painting::default();
     painting.shapes.push(ShapeRun {
         bounds: canvas.bounds(0.0, 0.0, canvas.width, canvas.height),
@@ -1984,11 +2071,11 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         border: None,
     });
     let title = match view.page {
-        QuickPage::Main => crate::i18n::t("Quick Controls", "Hızlı Kontroller"),
-        QuickPage::Timer => crate::i18n::t("Timer", "Zamanlayıcı"),
-        QuickPage::Calendar => crate::i18n::t("Calendar", "Takvim"),
-        QuickPage::Volume => crate::i18n::t("Volume", "Ses"),
-        QuickPage::Brightness => crate::i18n::t("Brightness", "Parlaklık"),
+        QuickPage::Main => tf(lang, "Quick Controls", "H\u{131}zl\u{131} Kontroller"),
+        QuickPage::Timer => tf(lang, "Timer", "Zamanlay\u{131}c\u{131}"),
+        QuickPage::Calendar => tf(lang, "Calendar", "Takvim"),
+        QuickPage::Volume => tf(lang, "Volume", "Ses"),
+        QuickPage::Brightness => tf(lang, "Brightness", "Parlakl\u{131}k"),
     };
     let title_x = if view.page == QuickPage::Main {
         22.0
@@ -2046,14 +2133,18 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         if view.calendar.coming.is_empty() {
             let label = match view.calendar.state {
                 CalendarState::Ready => {
-                    crate::i18n::t("No upcoming events", "Yaklaşan etkinlik yok")
+                    tf(lang, "No upcoming events", "Yakla\u{15f}an etkinlik yok")
                 }
-                CalendarState::NotSet => {
-                    crate::i18n::t("Calendar is not connected", "Takvim bağlı değil")
-                }
-                CalendarState::Unreachable => {
-                    crate::i18n::t("Calendar is unavailable", "Takvime ulaşılamıyor")
-                }
+                CalendarState::NotSet => tf(
+                    lang,
+                    "Calendar is not connected",
+                    "Takvim ba\u{11f}l\u{131} de\u{11f}il",
+                ),
+                CalendarState::Unreachable => tf(
+                    lang,
+                    "Calendar is unavailable",
+                    "Takvime ula\u{15f}\u{131}lam\u{131}yor",
+                ),
             };
             painting.texts.push(canvas.text(
                 label,
@@ -2070,7 +2161,7 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
                     opacity: 0.18,
                 });
                 painting.texts.push(canvas.text(
-                    crate::i18n::t("Set up calendar", "Takvim ayarla"),
+                    tf(lang, "Set up calendar", "Takvim ayarla"),
                     bounds,
                     12.0,
                     true,
@@ -2144,7 +2235,14 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
                     });
                 }
                 painting.colored.push((
-                    canvas.text(mode.label(), bounds, 12.5, chosen, 1.0, Align::Center),
+                    canvas.text(
+                        start_mode_label(mode, lang),
+                        bounds,
+                        12.5,
+                        chosen,
+                        1.0,
+                        Align::Center,
+                    ),
                     if chosen {
                         super::tokens::PRIMARY
                     } else {
@@ -2158,7 +2256,7 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         } else {
             painting.colored.push((
                 canvas.text(
-                    "Zamanlayıcı",
+                    tf(lang, "Timer", "Zamanlay\u{131}c\u{131}"),
                     canvas.bounds(24.0, 58.0, 352.0, 30.0),
                     12.5,
                     false,
@@ -2180,7 +2278,7 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
                 border: None,
             });
             painting.owned_colored_labels.push((
-                format!("{minutes} dk"),
+                format!("{minutes} {}", tf(lang, "min", "dk")),
                 bounds,
                 super::tokens::PRIMARY,
             ));
@@ -2224,11 +2322,16 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
                 opacity: 0.18,
             });
             let fallback = if view.page == QuickPage::Volume {
-                crate::i18n::t("Open Windows sound settings", "Windows ses ayarlarını aç")
+                tf(
+                    lang,
+                    "Open Windows sound settings",
+                    "Windows ses ayarlar\u{131}n\u{131} a\u{e7}",
+                )
             } else {
-                crate::i18n::t(
+                tf(
+                    lang,
                     "Open Windows display settings",
-                    "Windows ekran ayarlarını aç",
+                    "Windows ekran ayarlar\u{131}n\u{131} a\u{e7}",
                 )
             };
             painting
@@ -2245,9 +2348,9 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
             });
             painting.texts.push(canvas.text(
                 if muted {
-                    crate::i18n::t("Unmute", "Sesi aç")
+                    tf(lang, "Unmute", "Sesi a\u{e7}")
                 } else {
-                    crate::i18n::t("Mute", "Sessize al")
+                    tf(lang, "Mute", "Sessize al")
                 },
                 bounds,
                 12.0,
@@ -2276,12 +2379,12 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         let (icon, label) = match control {
             QuickControl::Wifi => (Icon::Wifi, "Wi-Fi"),
             QuickControl::Bluetooth => (Icon::Bluetooth, "Bluetooth"),
-            QuickControl::Volume => (Icon::Volume, crate::i18n::t("Volume", "Ses")),
+            QuickControl::Volume => (Icon::Volume, tf(lang, "Volume", "Ses")),
             QuickControl::Brightness => {
-                (Icon::Brightness, crate::i18n::t("Brightness", "Parlaklık"))
+                (Icon::Brightness, tf(lang, "Brightness", "Parlakl\u{131}k"))
             }
-            QuickControl::Timer => (Icon::Timer, crate::i18n::t("Timer", "Sayaç")),
-            QuickControl::Calendar => (Icon::Calendar, crate::i18n::t("Calendar", "Takvim")),
+            QuickControl::Timer => (Icon::Timer, tf(lang, "Timer", "Saya\u{e7}")),
+            QuickControl::Calendar => (Icon::Calendar, tf(lang, "Calendar", "Takvim")),
         };
         painting.texts.push(canvas.icon(glyph(icon), bounds, 22.0));
         painting.texts.push(canvas.text(
@@ -2304,8 +2407,8 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         };
         if let Some(state) = radio {
             let label = match state {
-                RadioState::On => crate::i18n::t("On", "Açık"),
-                RadioState::Off => crate::i18n::t("Off", "Kapalı"),
+                RadioState::On => tf(lang, "On", "A\u{e7}\u{131}k"),
+                RadioState::Off => tf(lang, "Off", "Kapal\u{131}"),
                 RadioState::Unknown => "—",
             };
             painting.texts.push(canvas.text(
@@ -2320,7 +2423,7 @@ fn quick_controls_panel<'a>(view: &'a QuickControlsView, canvas: &Canvas) -> Pai
         let value = match control {
             QuickControl::Volume => view.volume.map(|(level, muted)| {
                 if muted {
-                    crate::i18n::t("Muted", "Sessiz").to_owned()
+                    tf(lang, "Muted", "Sessiz").to_owned()
                 } else {
                     format!("{level}%")
                 }
@@ -2431,14 +2534,22 @@ fn drop_panel<'a>(view: &'a DropView, canvas: &Canvas) -> Painting<'a> {
             opacity,
             ..canvas.icon(glyph(zone_icon(zone)), icon, 22.0)
         });
+        let title = t(
+            match zone {
+                Zone::Shelf => "Shelf",
+                Zone::Phone => "Send to phone",
+                Zone::Convert => "Convert",
+            },
+            zone.label(),
+        );
         let label = canvas.bounds(area.x + 6.0, area.y + 56.0, area.width - 12.0, 20.0);
         painting
             .texts
-            .push(canvas.text(zone.label(), label, 13.0, true, opacity, Align::Center));
+            .push(canvas.text(title, label, 13.0, true, opacity, Align::Center));
         let hint = refusal.unwrap_or(match zone {
-            Zone::Shelf => "Sonra sürükle",
-            Zone::Phone => "QR kod ile",
-            Zone::Convert => "JPG, PNG, küçült",
+            Zone::Shelf => t("Drag out later", "Sonra s\u{fc}r\u{fc}kle"),
+            Zone::Phone => t("Use a QR code", "QR kod ile"),
+            Zone::Convert => t("JPG, PNG, resize", "JPG, PNG, k\u{fc}\u{e7}\u{fc}lt"),
         });
         let note = canvas.bounds(area.x + 6.0, area.y + 78.0, area.width - 12.0, 18.0);
         painting
@@ -2462,7 +2573,7 @@ fn shelf_panel<'a>(view: &'a ShelfView, canvas: &Canvas) -> Painting<'a> {
     });
     painting
         .texts
-        .push(canvas.text("Temizle", clear, 12.0, true, 1.0, Align::Center));
+        .push(canvas.text(t("Clear", "Temizle"), clear, 12.0, true, 1.0, Align::Center));
 
     for (slot, item) in view.items.iter().enumerate() {
         let picture = thumbnail(slot);
@@ -2553,13 +2664,24 @@ fn convert_panel<'a>(view: &'a ConvertView, canvas: &Canvas) -> Painting<'a> {
             fill: with_alpha(CONVERT_COLOR, 0.16 * opacity),
             border: None,
         });
+        let title = match target {
+            Target::Smaller => t("Resize", target.label()),
+            _ => target.label(),
+        };
         let label = canvas.bounds(area.x, area.y + 16.0, area.width, 26.0);
         painting
             .texts
-            .push(canvas.text(target.label(), label, 17.0, true, opacity, Align::Center));
+            .push(canvas.text(title, label, 17.0, true, opacity, Align::Center));
         let hint = canvas.bounds(area.x + 4.0, area.y + 46.0, area.width - 8.0, 18.0);
         painting.texts.push(canvas.text(
-            target.hint(),
+            t(
+                match target {
+                    Target::Jpg => "Opens anywhere",
+                    Target::Png => "Lossless, transparent",
+                    Target::Smaller => "For sharing",
+                },
+                target.hint(),
+            ),
             hint,
             11.0,
             false,
@@ -2568,9 +2690,15 @@ fn convert_panel<'a>(view: &'a ConvertView, canvas: &Canvas) -> Painting<'a> {
         ));
     }
     let note = if view.busy {
-        "Dönüştürülüyor…"
+        t(
+            "Converting\u{2026}",
+            "D\u{f6}n\u{fc}\u{15f}t\u{fc}r\u{fc}l\u{fc}yor\u{2026}",
+        )
     } else {
-        "Yeni dosya aslının yanına kaydedilir"
+        t(
+            "The new file is saved next to the original",
+            "Yeni dosya asl\u{131}n\u{131}n yan\u{131}na kaydedilir",
+        )
     };
     painting.texts.push(canvas.text(
         note,
@@ -2730,6 +2858,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn n2_indicator_fallback_is_localized() {
+        assert_eq!(
+            indicator_fallback(Some(Icon::Brightness), Language::English),
+            "Screen brightness"
+        );
+        assert_eq!(
+            indicator_fallback(Some(Icon::Brightness), Language::Turkish),
+            "Ekran parlakl\u{131}\u{11f}\u{131}"
+        );
+    }
+
+    #[test]
     fn quick_timer_controls_fit_at_supported_scales_and_keep_focus() {
         let mut view = QuickControlsView {
             page: QuickPage::Timer,
@@ -2755,7 +2895,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
             };
-            let painting = quick_controls_panel(&view, &canvas);
+            let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
             assert_eq!(painting.owned_colored_labels.len(), 4);
             assert_eq!(painting.owned_colored_labels[3].0, "720 dk");
             assert_eq!(painting.outlines.len(), 1);
@@ -2789,7 +2929,7 @@ mod tests {
             corner: 42.0,
             notch: false,
         };
-        let painting = quick_controls_panel(&view, &canvas);
+        let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
         assert_eq!(painting.owned_colored_labels.len(), 4);
         assert!(
             !painting
@@ -2877,7 +3017,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
             };
-            let painting = quick_controls_panel(&view, &canvas);
+            let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
             assert_eq!(painting.shapes.len(), 7);
             assert_eq!(painting.texts.len(), 17);
             for shape in painting.shapes.iter().skip(1) {
@@ -2925,7 +3065,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
             };
-            let painting = quick_controls_panel(&view, &canvas);
+            let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
             assert_eq!(painting.outlines.len(), 1);
             assert_eq!(painting.owned_texts.len(), 2);
             for (_, bounds, size, bold, opacity, _) in &painting.owned_texts {

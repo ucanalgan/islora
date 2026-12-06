@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use island_core::settings::Language;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -47,13 +49,18 @@ pub fn backup_filename() -> String {
     )
 }
 
+fn json_filter_name(lang: Language) -> &'static str {
+    crate::i18n::tf(lang, "JSON files (*.json)", "JSON dosyalar\u{131} (*.json)")
+}
+
 pub fn pick_save_json(owner: HWND, default_name: &str) -> Option<PathBuf> {
     let _com = ComGuard::init();
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter_name = HSTRING::from(json_filter_name(crate::i18n::current()));
         let filter = [COMDLG_FILTERSPEC {
-            pszName: w!("JSON dosyaları (*.json)"),
+            pszName: PCWSTR(filter_name.as_ptr()),
             pszSpec: w!("*.json"),
         }];
         let _ = dialog.SetFileTypes(&filter);
@@ -77,8 +84,9 @@ pub fn pick_open_json(owner: HWND) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filter_name = HSTRING::from(json_filter_name(crate::i18n::current()));
         let filter = [COMDLG_FILTERSPEC {
-            pszName: w!("JSON dosyaları (*.json)"),
+            pszName: PCWSTR(filter_name.as_ptr()),
             pszSpec: w!("*.json"),
         }];
         let _ = dialog.SetFileTypes(&filter);
@@ -92,5 +100,19 @@ pub fn pick_open_json(owner: HWND) -> Option<PathBuf> {
         let text = raw.to_string().ok();
         CoTaskMemFree(Some(raw.0.cast()));
         text.map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn n2_json_filter_name_is_localized() {
+        assert_eq!(json_filter_name(Language::English), "JSON files (*.json)");
+        assert_eq!(
+            json_filter_name(Language::Turkish),
+            "JSON dosyalar\u{131} (*.json)"
+        );
     }
 }
