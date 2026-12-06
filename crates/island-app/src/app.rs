@@ -1249,19 +1249,23 @@ impl App {
                 }
                 OpenView::QuickControls => {
                     let drag_page = self.island.quick_controls().and_then(|c| {
-                        let draggable = (c.page == QuickPage::Volume
-                            && self.island.quick_volume().is_some())
-                            || (c.page == QuickPage::Brightness
-                                && self.island.quick_brightness().is_some());
-                        (draggable && quick_controls::SLIDER_BOUNDS.contains(pill_x, pill_y))
-                            .then_some(c.page)
+                        if !quick_controls::SLIDER_BOUNDS.contains(pill_x, pill_y) {
+                            return None;
+                        }
+                        let draggable = match c.page {
+                            QuickPage::Volume => self.island.quick_volume().is_some(),
+                            QuickPage::Brightness => self.quick_brightness.begin_scrub(),
+                            _ => false,
+                        };
+                        draggable.then_some(c.page)
                     });
+                    let brightness_scrub = drag_page == Some(QuickPage::Brightness);
                     if let Some(page) = drag_page {
                         self.quick_scrub = Some(page);
                         // SAFETY: `self.island_window` is the active island HWND; capture ends on button-up or capture-lost.
                         unsafe { SetCapture(self.island_window) };
                     }
-                    self.on_quick_controls_click(pill_x, pill_y, now);
+                    self.on_quick_controls_press(pill_x, pill_y, now, brightness_scrub);
                     return;
                 }
                 OpenView::Other => {}
@@ -1287,7 +1291,7 @@ impl App {
             quick_controls::RadioState::Unknown,
         );
         self.quick_radios.refresh();
-        self.quick_brightness.read();
+        self.read_quick_brightness();
         let volume = self
             .audio
             .as_ref()
@@ -1324,15 +1328,29 @@ impl App {
     }
 
     fn on_quick_brightness(&mut self) {
-        if let Some(brightness) = self.quick_brightness.latest() {
-            self.island.set_quick_brightness(brightness);
-            if self.island.quick_controls().is_some() {
-                self.refresh();
-            }
+        if self.sync_quick_brightness() && self.island.quick_controls().is_some() {
+            self.refresh();
         }
     }
 
+    fn read_quick_brightness(&mut self) {
+        self.quick_brightness.read();
+        self.sync_quick_brightness();
+    }
+
+    fn sync_quick_brightness(&mut self) -> bool {
+        let open = self.island.quick_controls().is_some();
+        let brightness = self.quick_brightness.panel_value(open);
+        let changed = self.island.quick_brightness() != brightness;
+        self.island.set_quick_brightness(brightness);
+        changed
+    }
+
     fn on_quick_controls_click(&mut self, x: f32, y: f32, now: Millis) {
+        self.on_quick_controls_press(x, y, now, false);
+    }
+
+    fn on_quick_controls_press(&mut self, x: f32, y: f32, now: Millis, brightness_scrub: bool) {
         let Some(controls) = self.island.quick_controls() else {
             return;
         };
@@ -1398,8 +1416,7 @@ impl App {
                             self.island.set_quick_volume(Some(volume));
                         }
                     } else if page == QuickPage::Brightness {
-                        // Keep the last known brightness while refreshing in the background.
-                        self.quick_brightness.read();
+                        self.read_quick_brightness();
                     }
                     if let Some(controls) = self.island.quick_controls_mut() {
                         controls.set_page(page, now);
@@ -1456,11 +1473,12 @@ impl App {
             }
             QuickPage::Brightness => {
                 if let Some(percent) = quick_controls::slider_percent(x, y) {
-                    if self.island.quick_brightness().is_some() {
-                        self.quick_brightness.set(percent);
-                    } else {
+                    if brightness_scrub {
+                        self.quick_brightness.set_scrub(percent);
+                    } else if !self.quick_brightness.set(percent) {
                         shell::open("ms-settings:display");
                     }
+                    self.sync_quick_brightness();
                 }
             }
         }
@@ -1482,9 +1500,19 @@ impl App {
         if focused == Some(QuickTarget::Slider)
             && matches!(key, VK_LEFT | VK_DOWN | VK_RIGHT | VK_UP)
         {
+            if page == QuickPage::Brightness {
+                let increase = matches!(key, VK_RIGHT | VK_UP);
+                let sent = self.quick_brightness.step(increase);
+                if sent && let Some(controls) = self.island.quick_controls_mut() {
+                    controls.touch(now);
+                }
+                if self.sync_quick_brightness() || sent {
+                    self.refresh();
+                }
+                return;
+            }
             let current = match page {
                 QuickPage::Volume => self.island.quick_volume().map(|(level, _)| level),
-                QuickPage::Brightness => self.island.quick_brightness(),
                 _ => None,
             };
             if let Some(current) = current {
@@ -1597,9 +1625,15 @@ impl App {
                     )
                 })
             }
+            Some(QuickTarget::Slider) if page == QuickPage::Brightness => {
+                self.on_quick_brightness();
+                if !self.quick_brightness.accepts_absolute_values() {
+                    shell::open("ms-settings:display");
+                }
+                None
+            }
             Some(QuickTarget::Slider)
-                if (page == QuickPage::Brightness && self.island.quick_brightness().is_none())
-                    || (page == QuickPage::Volume && self.island.quick_volume().is_none()) =>
+                if page == QuickPage::Volume && self.island.quick_volume().is_none() =>
             {
                 Some((
                     quick_controls::SLIDER_BOUNDS.x + 10.0,
@@ -3671,10 +3705,11 @@ impl App {
                         self.refresh();
                     }
                 }
-                QuickPage::Brightness if self.island.quick_brightness() != Some(percent) => {
-                    self.island.set_quick_brightness(Some(percent));
-                    self.quick_brightness.set(percent);
-                    self.refresh();
+                QuickPage::Brightness => {
+                    if self.quick_brightness.set_scrub(percent) {
+                        self.island.set_quick_brightness(Some(percent));
+                        self.refresh();
+                    }
                 }
                 _ => {}
             }
@@ -4440,9 +4475,9 @@ impl App {
                     if quick_open { None } else { changed }
                 }
                 Indicator::Brightness { percent } => {
-                    self.island.set_quick_brightness(Some(percent.min(100)));
-                    quick_updated = true;
                     if quick_open {
+                        self.read_quick_brightness();
+                        quick_updated = true;
                         None
                     } else {
                         Some(Indicator::Brightness { percent })
@@ -4470,9 +4505,9 @@ impl App {
             PowerEvent::Source { on_battery } => self.tracker.power_source_changed(on_battery),
             PowerEvent::Battery(percent) => self.tracker.battery_changed(percent),
             PowerEvent::Brightness(percent) => {
-                self.island.set_quick_brightness(Some(percent.min(100)));
                 let shown = self.tracker.brightness_changed(percent, now);
                 if self.island.quick_controls().is_some() {
+                    self.read_quick_brightness();
                     self.refresh();
                     None
                 } else {
@@ -4743,6 +4778,7 @@ impl App {
         ) {
             Ok(placement) => {
                 self.placement = placement;
+                self.sync_quick_brightness();
                 if let Err(error) = self.renderer.set_metrics(placement.scale, placement.width) {
                     eprintln!("metrics failed: {error}");
                     return false;
@@ -5841,6 +5877,11 @@ unsafe extern "system" fn island_proc(
         MSG_QUICK_RADIOS => {
             with_app(App::on_quick_radios);
         }
+        WM_MOVE => unsafe {
+            // Placement can send this while App is borrowed and still moving the window.
+            let _ = PostMessageW(Some(hwnd), MSG_QUICK_BRIGHTNESS, WPARAM(0), LPARAM(0));
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
         MSG_QUICK_BRIGHTNESS => {
             with_app(App::on_quick_brightness);
         }

@@ -1,11 +1,7 @@
 //! On a single-monitor system, WMI can control an active integrated panel.
 //! Multi-monitor mapping is deliberately left to the Windows settings fallback.
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{
-    DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromWindow,
-};
+use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_IMP_LEVEL_IMPERSONATE,
@@ -17,9 +13,12 @@ use windows::Win32::System::Wmi::{
 };
 use windows::core::{BSTR, PCWSTR, Result, w};
 
-pub(super) fn brightness(hwnd: HWND, requested: Option<u8>) -> Option<u8> {
-    let device_id = monitor_id(hwnd)?;
-    match unsafe { read_or_set(&device_id, requested) } {
+pub(super) fn brightness(
+    device_id: &str,
+    requested: Option<u8>,
+    is_connected: impl FnOnce() -> bool,
+) -> Option<u8> {
+    match unsafe { read_or_set(device_id, requested, is_connected) } {
         Ok(value) => value,
         Err(error) => {
             eprintln!("integrated display brightness unavailable: {error}");
@@ -28,26 +27,15 @@ pub(super) fn brightness(hwnd: HWND, requested: Option<u8>) -> Option<u8> {
     }
 }
 
-fn monitor_id(hwnd: HWND) -> Option<String> {
+pub(super) fn monitor_id(device_name: &[u16; 32]) -> Option<String> {
     unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(
-            monitor,
-            (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>(),
-        )
-        .as_bool()
-        {
-            return None;
-        }
         let mut device = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
         // EDD_GET_DEVICE_INTERFACE_NAME yields the monitor interface path,
         // including the PnP instance used by the WMI brightness provider.
-        if !EnumDisplayDevicesW(PCWSTR(info.szDevice.as_ptr()), 0, &mut device, 1).as_bool() {
+        if !EnumDisplayDevicesW(PCWSTR(device_name.as_ptr()), 0, &mut device, 1).as_bool() {
             return None;
         }
         let end = device
@@ -55,11 +43,15 @@ fn monitor_id(hwnd: HWND) -> Option<String> {
             .iter()
             .position(|unit| *unit == 0)
             .unwrap_or(device.DeviceID.len());
-        Some(String::from_utf16_lossy(&device.DeviceID[..end]))
+        (end != 0).then(|| String::from_utf16_lossy(&device.DeviceID[..end]))
     }
 }
 
-unsafe fn read_or_set(device_id: &str, requested: Option<u8>) -> Result<Option<u8>> {
+unsafe fn read_or_set(
+    device_id: &str,
+    requested: Option<u8>,
+    is_connected: impl FnOnce() -> bool,
+) -> Result<Option<u8>> {
     unsafe {
         let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
         let empty = BSTR::new();
@@ -136,6 +128,9 @@ unsafe fn read_or_set(device_id: &str, requested: Option<u8>) -> Result<Option<u
             (*timeout.Anonymous.Anonymous).vt = VT_I4;
             (*timeout.Anonymous.Anonymous).Anonymous.lVal = 0;
             input.Put(w!("Timeout"), 0, &timeout, 0)?;
+            if !is_connected() {
+                return Ok(None);
+            }
             let mut output = None;
             services.ExecMethod(
                 &path,
@@ -155,6 +150,9 @@ unsafe fn read_or_set(device_id: &str, requested: Option<u8>) -> Result<Option<u
             let Some(updated) = one_active(&services, "WmiMonitorBrightness")? else {
                 return Ok(None);
             };
+            if string_property(&updated, w!("InstanceName"))?.as_ref() != Some(&current_name) {
+                return Ok(None);
+            }
             return Ok(number_property(&updated, w!("CurrentBrightness"))?
                 .and_then(|value| u8::try_from(value).ok())
                 .filter(|value| *value <= 100));
@@ -242,6 +240,14 @@ unsafe fn string_property(object: &IWbemClassObject, name: PCWSTR) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::same_display;
+
+    #[test]
+    fn captured_device_id_matches_only_its_wmi_instance() {
+        let captured = r"\\?\DISPLAY#ABC#Panel_12#{guid}";
+        assert!(same_display(captured, r"display\abc\panel_12_10"));
+        assert!(!same_display(captured, r"DISPLAY\ABC\Panel_13_10"));
+        assert!(!same_display(captured, r"DISPLAY\ABC\Panel_12_0x10"));
+    }
 
     #[test]
     fn requires_matching_instance_not_just_monitor_model() {
