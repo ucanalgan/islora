@@ -1,6 +1,7 @@
+use std::cell::Cell;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -12,6 +13,55 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 pub const MSG_TRAY: u32 = WM_APP + 1;
+
+#[derive(Clone, Copy)]
+enum ActiveMenu {
+    Tray,
+    Island { anchor_y: i32 },
+}
+
+thread_local! {
+    static ACTIVE_MENU: Cell<Option<ActiveMenu>> = const { Cell::new(None) };
+}
+
+struct ActiveMenuGuard;
+
+impl ActiveMenuGuard {
+    fn new(menu: ActiveMenu) -> Self {
+        ACTIVE_MENU.set(Some(menu));
+        Self
+    }
+}
+
+impl Drop for ActiveMenuGuard {
+    fn drop(&mut self) {
+        ACTIVE_MENU.set(None);
+    }
+}
+
+pub(crate) fn menu_is_open() -> bool {
+    ACTIVE_MENU.get().is_some()
+}
+
+pub(crate) struct IslandMenuBounds {
+    pub target: RECT,
+    pub animated_bottom: Option<i32>,
+}
+
+pub(crate) enum MenuPlacement {
+    Tray,
+    Island(Option<IslandMenuBounds>),
+}
+
+pub(crate) fn close_overlapped_island_menu(next_bottom: i32) {
+    if let Some(ActiveMenu::Island { anchor_y }) = ACTIVE_MENU.get()
+        && menu_should_close(anchor_y, next_bottom)
+    {
+        unsafe {
+            let _ = EndMenu();
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub enum Command {
@@ -154,9 +204,73 @@ fn menu_items(offer_mute: bool) -> Vec<usize> {
     items
 }
 
+fn menu_anchor(cursor: POINT, target: RECT, animated_bottom: Option<i32>) -> POINT {
+    POINT {
+        x: cursor.x,
+        y: target.bottom.max(animated_bottom.unwrap_or(target.bottom)),
+    }
+}
+
+fn menu_should_close(anchor: i32, next_bottom: i32) -> bool {
+    next_bottom > anchor
+}
+
 /// Blocks in a modal loop until the menu closes, so it must not be called
 /// while the app state is borrowed.
-pub fn show_menu(hwnd: HWND, mute_offer: Option<String>) -> Option<Command> {
+pub(crate) fn track_menu(hwnd: HWND, menu: HMENU, placement: MenuPlacement) -> Option<usize> {
+    if menu_is_open() {
+        return None;
+    }
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+    let (active_menu, island_popup) = match placement {
+        MenuPlacement::Tray => (ActiveMenu::Tray, None),
+        MenuPlacement::Island(bounds) => {
+            let popup = bounds.map(|bounds| {
+                let anchor = menu_anchor(cursor, bounds.target, bounds.animated_bottom);
+                let exclusion = RECT {
+                    bottom: anchor.y,
+                    ..bounds.target
+                };
+                (anchor, exclusion)
+            });
+            let anchor_y = popup.as_ref().map_or(cursor.y, |(anchor, _)| anchor.y);
+            (ActiveMenu::Island { anchor_y }, popup)
+        }
+    };
+    let _active_menu = ActiveMenuGuard::new(active_menu);
+
+    let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+    let chosen = unsafe {
+        // Make clicks outside dismiss the popup and allow it to reopen.
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = if let Some((anchor, exclusion)) = island_popup {
+            let placement = TPMPARAMS {
+                cbSize: size_of::<TPMPARAMS>() as u32,
+                rcExclude: exclusion,
+            };
+            TrackPopupMenuEx(
+                menu,
+                (flags | TPM_TOPALIGN | TPM_LEFTALIGN | TPM_VERTICAL | TPM_NOANIMATION).0,
+                anchor.x,
+                anchor.y,
+                hwnd,
+                Some(&placement),
+            )
+        } else {
+            TrackPopupMenu(menu, flags, cursor.x, cursor.y, None, hwnd, None)
+        };
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        chosen.0 as usize
+    };
+    Some(chosen)
+}
+
+pub fn show_menu(
+    hwnd: HWND,
+    mute_offer: Option<String>,
+    placement: MenuPlacement,
+) -> Option<Command> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let appended = menu_items(mute_offer.is_some())
@@ -175,25 +289,11 @@ pub fn show_menu(hwnd: HWND, mute_offer: Option<String>) -> Option<Command> {
                 AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label))
             });
 
-        let mut cursor = POINT::default();
-        let chosen = if appended.is_ok() && GetCursorPos(&mut cursor).is_ok() {
-            // Without this the menu stays open when the user clicks elsewhere.
-            let _ = SetForegroundWindow(hwnd);
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                cursor.x,
-                cursor.y,
-                None,
-                hwnd,
-                None,
-            )
-            .0 as usize
-        } else {
-            0
-        };
+        let chosen = appended
+            .ok()
+            .and_then(|_| track_menu(hwnd, menu, placement));
         let _ = DestroyMenu(menu);
-        match chosen {
+        match chosen? {
             ID_MUTE_APP => mute_offer.map(Command::MuteApp),
             ID_SETTINGS => Some(Command::OpenSettings),
             ID_RELEASE_NOTES => Some(Command::ReleaseNotes),
@@ -226,6 +326,61 @@ pub fn open_release_notes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_anchor_uses_compact_pill_bottom() {
+        let cursor = POINT { x: 960, y: 14 };
+        let visible = RECT {
+            left: 855,
+            top: 6,
+            right: 1065,
+            bottom: 42,
+        };
+
+        let anchor = menu_anchor(cursor, visible, None);
+
+        assert_eq!(anchor.x, cursor.x);
+        assert_eq!(anchor.y, visible.bottom);
+    }
+
+    #[test]
+    fn menu_anchor_uses_expanded_panel_bottom_on_an_offset_monitor() {
+        let cursor = POINT { x: -960, y: 214 };
+        let visible = RECT {
+            left: -1160,
+            top: 206,
+            right: -760,
+            bottom: 376,
+        };
+
+        let anchor = menu_anchor(cursor, visible, Some(242));
+
+        assert_eq!(anchor.x, cursor.x);
+        assert_eq!(anchor.y, visible.bottom);
+    }
+
+    #[test]
+    fn menu_anchor_uses_animated_bottom_while_the_panel_shrinks() {
+        let cursor = POINT { x: 960, y: 96 };
+        let target = RECT {
+            left: 855,
+            top: 6,
+            right: 1065,
+            bottom: 42,
+        };
+
+        let anchor = menu_anchor(cursor, target, Some(154));
+
+        assert_eq!(anchor.x, cursor.x);
+        assert_eq!(anchor.y, 154);
+    }
+
+    #[test]
+    fn menu_anchor_closes_only_when_island_growth_crosses_it() {
+        assert!(!menu_should_close(154, 42));
+        assert!(!menu_should_close(154, 154));
+        assert!(menu_should_close(154, 155));
+    }
 
     #[test]
     fn menu_items_offer_mute_first_only_for_a_shown_notification() {
