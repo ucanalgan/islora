@@ -2799,7 +2799,7 @@ impl Canvas {
         }
     }
 
-    /// The Home shortcut, in the same spot on expanded activity views.
+    /// The Quick Controls shortcut, in the same spot on expanded activity views.
     fn home_shortcut(&self, painting: &mut Painting<'_>) {
         for (offset, knob) in [(-6.0, -3.0), (0.0, 3.0), (6.0, -2.0)] {
             painting.shapes.push(ShapeRun {
