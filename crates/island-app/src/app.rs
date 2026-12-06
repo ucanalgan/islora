@@ -4288,8 +4288,15 @@ impl App {
             return;
         }
         self.island.set_converting(true);
-        self.imaging
-            .convert(std::mem::take(&mut self.to_convert), target);
+        if let Err(error) = self
+            .imaging
+            .convert(std::mem::take(&mut self.to_convert), target)
+        {
+            eprintln!("couldn't queue image conversion: {error}");
+            self.island.set_converting(false);
+            self.island.close_views();
+            self.notify_conversion_failed(None);
+        }
         self.refresh();
     }
 
@@ -4339,22 +4346,22 @@ impl App {
                             self.converted = done.outputs;
                         }
                         None => {
-                            let title = tf(
-                                self.language,
-                                "Couldn't convert",
-                                "D\u{f6}n\u{fc}\u{15f}t\u{fc}r\u{fc}lemedi",
-                            );
-                            self.notify(
-                                title,
-                                done.failure.as_deref().unwrap_or(title),
-                                Icon::Warning,
-                            );
+                            self.notify_conversion_failed(done.failure.as_deref());
                         }
                     }
                 }
             }
         }
         self.refresh();
+    }
+
+    fn notify_conversion_failed(&mut self, reason: Option<&str>) {
+        let title = tf(
+            self.language,
+            "Couldn't convert",
+            "D\u{f6}n\u{fc}\u{15f}t\u{fc}r\u{fc}lemedi",
+        );
+        self.notify(title, reason.unwrap_or(title), Icon::Warning);
     }
 
     fn notify(&mut self, title: &str, detail: &str, icon: Icon) {
