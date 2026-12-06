@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::thread::JoinHandle;
 
 use island_core::convert::{self, JPG_QUALITY, SMALLER_QUALITY, Target};
@@ -52,7 +52,7 @@ pub struct Converted {
     pub preview: Option<Arc<[u8]>>,
 }
 
-enum Job {
+pub(crate) enum Job {
     Thumbnails { paths: Vec<String>, size: i32 },
     Convert { paths: Vec<String>, target: Target },
 }
@@ -74,7 +74,7 @@ impl Imaging {
         let worker = std::thread::Builder::new()
             .name("imaging".into())
             .spawn(move || {
-                run_worker(window_raw, jobs_rx, sender, worker_stop);
+                run_worker(window_raw, jobs_rx, sender, worker_stop, create_wic);
             })
             .inspect_err(|error| eprintln!("imaging thread failed to start: {error}"))
             .ok();
@@ -98,9 +98,15 @@ impl Imaging {
         }
     }
 
-    pub fn convert(&self, paths: Vec<String>, target: Target) {
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(Job::Convert { paths, target });
+    pub fn convert(
+        &self,
+        paths: Vec<String>,
+        target: Target,
+    ) -> std::result::Result<(), SendError<Job>> {
+        let job = Job::Convert { paths, target };
+        match &self.jobs {
+            Some(jobs) => jobs.send(job),
+            None => Err(SendError(job)),
         }
     }
 }
@@ -115,15 +121,14 @@ impl Drop for Imaging {
     }
 }
 
-fn run_worker(window: isize, inbox: Receiver<Job>, sender: Sender<Made>, stop: Arc<AtomicBool>) {
-    // Wait for the first job before initializing COM/WIC so idle startup stays cheap.
-    let Ok(first) = inbox.recv() else {
-        return;
-    };
-    if stop.load(Ordering::Acquire) {
-        return;
-    }
-    with_com(|wic| {
+fn run_worker(
+    window: isize,
+    inbox: Receiver<Job>,
+    sender: Sender<Made>,
+    stop: Arc<AtomicBool>,
+    mut create_factory: impl FnMut() -> Result<IWICImagingFactory>,
+) {
+    let work = |wic: &IWICImagingFactory, first| {
         let mut next = Some(first);
         while let Some(job) = next.take() {
             if stop.load(Ordering::Acquire) {
@@ -160,7 +165,36 @@ fn run_worker(window: isize, inbox: Receiver<Job>, sender: Sender<Made>, stop: A
             }
             next = inbox.recv().ok();
         }
-    });
+    };
+
+    // Stay idle until a job arrives, and keep the factory once setup succeeds.
+    while let Ok(first) = inbox.recv() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let is_conversion = matches!(first, Job::Convert { .. });
+        let Err(error) = with_com(&mut create_factory, |wic| work(wic, first)) else {
+            break;
+        };
+        eprintln!("imaging unavailable: {error}");
+        if is_conversion && !stop.load(Ordering::Acquire) {
+            send(
+                &sender,
+                window,
+                Made::Converted(Converted {
+                    outputs: Vec::new(),
+                    failure: Some(
+                        crate::i18n::t(
+                            "Windows imaging is unavailable",
+                            "Windows g\u{f6}r\u{fc}nt\u{fc} i\u{15f}leme bile\u{15f}eni kullan\u{131}lam\u{131}yor",
+                        )
+                        .to_owned(),
+                    ),
+                    preview: None,
+                }),
+            );
+        }
+    }
 }
 
 fn send(sender: &Sender<Made>, window: isize, made: Made) {
@@ -170,24 +204,22 @@ fn send(sender: &Sender<Made>, window: isize, made: Made) {
     }
 }
 
+fn create_wic() -> Result<IWICImagingFactory> {
+    // SAFETY: Called on the worker thread with its STA COM apartment initialized.
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
 /// Runs `work` with its own apartment, which the shell and WIC need.
-fn with_com(work: impl FnOnce(&IWICImagingFactory)) {
-    // SAFETY: Initializes an STA COM apartment on this worker thread, creates WIC factory,
-    // and balances `CoInitializeEx` with `CoUninitialize` before returning.
-    unsafe {
-        let started = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        match CoCreateInstance::<_, IWICImagingFactory>(
-            &CLSID_WICImagingFactory,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) {
-            Ok(wic) => work(&wic),
-            Err(error) => eprintln!("imaging unavailable: {error}"),
-        }
-        if started {
-            CoUninitialize();
-        }
-    }
+fn with_com(
+    create_factory: impl FnOnce() -> Result<IWICImagingFactory>,
+    work: impl FnOnce(&IWICImagingFactory),
+) -> Result<()> {
+    // SAFETY: The worker uses an STA apartment for the factory and its work.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let result = create_factory().map(|wic| work(&wic));
+    // SAFETY: COM was initialized successfully on this thread and the factory is released.
+    unsafe { CoUninitialize() };
+    result
 }
 
 fn thumbnail(wic: &IWICImagingFactory, path: &str, size: i32) -> Result<Vec<u8>> {
@@ -563,6 +595,96 @@ fn preview(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imaging_worker_retries_setup_after_a_failed_job() {
+        let dir = std::env::temp_dir().join(format!(
+            "islora-imaging-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("source.bmp");
+        // A 1x1, 24-bit BMP with one padded scanline.
+        std::fs::write(
+            &input,
+            [
+                66, 77, 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 24, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 255, 0,
+            ],
+        )
+        .unwrap();
+        let input_path = input.to_str().unwrap().to_owned();
+        let (jobs, inbox) = channel();
+        let (sender, results) = channel();
+        jobs.send(Job::Thumbnails {
+            paths: vec![input_path.clone()],
+            size: 32,
+        })
+        .unwrap();
+        for _ in 0..2 {
+            jobs.send(Job::Convert {
+                paths: vec![input_path.clone()],
+                target: Target::Png,
+            })
+            .unwrap();
+        }
+        drop(jobs);
+
+        let mut attempts = 0;
+        run_worker(0, inbox, sender, Arc::new(AtomicBool::new(false)), || {
+            attempts += 1;
+            if attempts <= 2 {
+                Err(windows::Win32::Foundation::E_FAIL.into())
+            } else {
+                create_wic()
+            }
+        });
+
+        let output = dir.join("source.png");
+        let png = std::fs::read(&output);
+        std::fs::remove_file(input).unwrap();
+        if output.exists() {
+            std::fs::remove_file(&output).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+
+        let results: Vec<_> = results.into_iter().collect();
+        let [Made::Converted(failed), Made::Converted(succeeded)] = results.as_slice() else {
+            panic!(
+                "expected two conversion results, received {}",
+                results.len()
+            );
+        };
+        assert!(failed.outputs.is_empty());
+        assert!(failed.failure.is_some());
+        assert!(failed.preview.is_none());
+        assert_eq!(succeeded.outputs, [output.to_str().unwrap()]);
+        assert!(succeeded.failure.is_none());
+        assert!(png.unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn imaging_convert_reports_a_closed_job_channel() {
+        let (jobs, inbox) = channel();
+        drop(inbox);
+        let imaging = Imaging {
+            jobs: Some(jobs),
+            receiver: channel().1,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+
+        assert!(
+            imaging
+                .convert(vec!["source.bmp".into()], Target::Png)
+                .is_err()
+        );
+    }
 
     #[test]
     fn imaging_worker_stops_and_joins_cleanly_on_drop() {
