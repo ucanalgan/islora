@@ -2482,7 +2482,9 @@ fn drop_panel<'a>(view: &'a DropView, canvas: &Canvas) -> Painting<'a> {
         let area = zone.bounds();
         let bounds = canvas.rect(area);
         let color = zone_color(zone);
-        let refusal = view.refusal(zone);
+        let refusal = view
+            .refusal(zone)
+            .map(|reason| reason.text(crate::i18n::current()));
         let lit = view.hovered == Some(zone) && refusal.is_none();
         let radius = 16.0 * canvas.scale;
         if lit {
@@ -2534,14 +2536,7 @@ fn drop_panel<'a>(view: &'a DropView, canvas: &Canvas) -> Painting<'a> {
             opacity,
             ..canvas.icon(glyph(zone_icon(zone)), icon, 22.0)
         });
-        let title = t(
-            match zone {
-                Zone::Shelf => "Shelf",
-                Zone::Phone => "Send to phone",
-                Zone::Convert => "Convert",
-            },
-            zone.label(),
-        );
+        let title = zone.label(crate::i18n::current());
         let label = canvas.bounds(area.x + 6.0, area.y + 56.0, area.width - 12.0, 20.0);
         painting
             .texts
@@ -2664,24 +2659,14 @@ fn convert_panel<'a>(view: &'a ConvertView, canvas: &Canvas) -> Painting<'a> {
             fill: with_alpha(CONVERT_COLOR, 0.16 * opacity),
             border: None,
         });
-        let title = match target {
-            Target::Smaller => t("Resize", target.label()),
-            _ => target.label(),
-        };
+        let title = target.label(crate::i18n::current());
         let label = canvas.bounds(area.x, area.y + 16.0, area.width, 26.0);
         painting
             .texts
             .push(canvas.text(title, label, 17.0, true, opacity, Align::Center));
         let hint = canvas.bounds(area.x + 4.0, area.y + 46.0, area.width - 8.0, 18.0);
         painting.texts.push(canvas.text(
-            t(
-                match target {
-                    Target::Jpg => "Opens anywhere",
-                    Target::Png => "Lossless, transparent",
-                    Target::Smaller => "For sharing",
-                },
-                target.hint(),
-            ),
+            target.hint(crate::i18n::current()),
             hint,
             11.0,
             false,

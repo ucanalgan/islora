@@ -417,7 +417,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 .iter()
                 .map(|file| (file.name.clone(), file.size))
                 .collect();
-            let page = http::page(&shared.token, &listed);
+            let page = http::page(&shared.token, &listed, crate::i18n::current());
             let body = if request.method == Method::Head {
                 &[][..]
             } else {

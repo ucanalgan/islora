@@ -343,7 +343,9 @@ fn convert_one(
         let frame = decoder.GetFrame(0).map_err(unreadable)?;
         prepare(wic, &frame, path, target).map_err(unreadable)?
     };
-    let output = convert::output_path(path, target, |candidate| Path::new(candidate).exists());
+    let output = convert::output_path(path, target, crate::i18n::current(), |candidate| {
+        Path::new(candidate).exists()
+    });
     if let Err(error) = write(wic, &source, &output, target) {
         eprintln!("image write failed: {}", error.code());
         let _ = std::fs::remove_file(&output);
