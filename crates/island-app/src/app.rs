@@ -3861,11 +3861,9 @@ impl App {
                         self.refresh();
                     }
                 }
-                QuickPage::Brightness => {
-                    if self.quick_brightness.set_scrub(percent) {
-                        self.island.set_quick_brightness(Some(percent));
-                        self.refresh();
-                    }
+                QuickPage::Brightness if self.quick_brightness.set_scrub(percent) => {
+                    self.island.set_quick_brightness(Some(percent));
+                    self.refresh();
                 }
                 _ => {}
             }

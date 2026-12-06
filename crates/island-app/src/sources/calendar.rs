@@ -195,7 +195,7 @@ fn decode_calendar(bytes: Vec<u8>) -> String {
         }
     };
 
-    let units = payload.chunks_exact(2).map(|chunk| {
+    let units = payload.as_chunks::<2>().0.iter().map(|chunk| {
         let pair = [chunk[0], chunk[1]];
         if little_endian {
             u16::from_le_bytes(pair)
