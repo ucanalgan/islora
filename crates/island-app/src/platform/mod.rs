@@ -10,6 +10,7 @@ pub mod crash_log;
 pub mod drop_target;
 pub mod file_dialog;
 pub mod hotkey;
+pub(crate) mod locale;
 pub mod native_osd;
 pub mod native_toast;
 pub mod settings;

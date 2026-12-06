@@ -125,6 +125,16 @@ pub enum Language {
     Turkish,
 }
 
+/// Pick the app language from the primary part of a locale name.
+pub fn language_for_locale(locale: &str) -> Language {
+    let primary = locale.trim().split(['-', '_']).next().unwrap_or_default();
+    if primary.eq_ignore_ascii_case("tr") {
+        Language::Turkish
+    } else {
+        Language::English
+    }
+}
+
 impl Language {
     pub const ALL: [Self; 2] = [Self::English, Self::Turkish];
 
@@ -401,7 +411,11 @@ impl QuickControls {
 }
 impl General {
     pub fn language(&self) -> Language {
-        self.language.unwrap_or_default()
+        self.language_or(Language::default())
+    }
+
+    pub fn language_or(&self, system: Language) -> Language {
+        self.language.unwrap_or(system)
     }
 }
 /// Why a preference is temporarily constrained. The preference itself remains unchanged.
@@ -571,6 +585,30 @@ pub fn reset_all(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn language_default_matches_primary_locale() {
+        for locale in ["tr-TR", "tr", "TR_tr", " tr-TR "] {
+            assert_eq!(language_for_locale(locale), Language::Turkish, "{locale:?}");
+        }
+        for locale in ["en-US", "", "de-DE", "trx"] {
+            assert_eq!(language_for_locale(locale), Language::English, "{locale:?}");
+        }
+    }
+
+    #[test]
+    fn language_default_yields_to_saved_choice_until_reset() {
+        let system = Language::Turkish;
+        assert_eq!(Settings::read("").general.language_or(system), system);
+
+        let saved = "language = \"en\"\n";
+        let general = Settings::read(saved).general;
+        assert_eq!(general.language_or(system), Language::English);
+
+        let reset = reset_feature(saved, Feature::General);
+        assert!(config::read_value(&reset, "language").is_none());
+        assert_eq!(Settings::read(&reset).general.language_or(system), system);
+    }
+
     #[test]
     fn native_osd_suppression_is_on_unless_turned_off() {
         let suppress = |text: &str| Settings::read(text).indicators.suppress_native_osd();

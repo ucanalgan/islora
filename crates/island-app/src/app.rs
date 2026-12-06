@@ -2058,8 +2058,14 @@ impl App {
         self.update_native_osd();
         self.suppress_native_toast = stored_suppress_native_toast();
         self.update_native_toast();
-        self.language = stored_language();
-        crate::i18n::set(self.language);
+        let language = stored_language();
+        if language != self.language {
+            self.language = language;
+            crate::i18n::set(language);
+            if let Some(window) = &self.settings {
+                window.sync_language();
+            }
+        }
         self.sync_load_timer();
         self.calendar.set_address(calendar_address());
         self.sound_wave = stored_sound_wave();
@@ -5238,13 +5244,10 @@ fn stored_suppress_native_toast() -> bool {
 }
 
 fn stored_language() -> island_core::settings::Language {
-    config_store::text()
-        .map(|text| {
-            island_core::settings::Settings::read(&text)
-                .general
-                .language()
-        })
-        .unwrap_or_default()
+    let text = config_store::text().unwrap_or_default();
+    island_core::settings::Settings::read(&text)
+        .general
+        .language_or(crate::platform::locale::system_language())
 }
 
 fn stored_visible_idle() -> bool {
