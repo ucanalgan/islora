@@ -287,9 +287,15 @@ pub const ENTRIES: &[SearchEntry] = &[
     SearchEntry {
         key: "focus_hides_notifications",
         section: Section::SystemNotifications,
-        name: "Odak oturumunda gizle",
-        aliases: &["odak", "focus", "dnd", "rahatsız etmeyin"],
-        description: "Odak oturumu çalışırken dış bildirimleri gizle",
+        name: "Odak / Rahats\u{131}z etmeyin a\u{e7}\u{131}kken gizle",
+        aliases: &[
+            "odak",
+            "focus",
+            "dnd",
+            "rahats\u{131}z etmeyin",
+            "Hide during Focus / Do not disturb",
+        ],
+        description: "Odak oturumu veya Rahats\u{131}z etmeyin a\u{e7}\u{131}kken ada bildirimlerini gizle",
     },
     SearchEntry {
         key: "muted_apps",
@@ -444,6 +450,29 @@ mod tests {
         let hits = search("İŞLEMCİ");
         assert_eq!(hits[0].entry.key, "notices_off");
         assert_eq!(hits[0].entry.section, Section::SystemNotifications);
+    }
+
+    #[test]
+    fn search_finds_focus_and_do_not_disturb_in_both_languages() {
+        let hits = search("Odak / Rahats\u{131}z etmeyin a\u{e7}\u{131}kken gizle");
+        assert!(hits.iter().any(|hit| {
+            hit.entry.key == "focus_hides_notifications" && hit.rank == MatchRank::ExactName
+        }));
+
+        for query in [
+            "Odak",
+            "Rahats\u{131}z etmeyin",
+            "Focus",
+            "Do not disturb",
+            "Hide during Focus / Do not disturb",
+        ] {
+            assert!(
+                search(query)
+                    .iter()
+                    .any(|hit| hit.entry.key == "focus_hides_notifications"),
+                "missing the notification setting for {query}"
+            );
+        }
     }
 
     #[test]
