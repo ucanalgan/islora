@@ -207,12 +207,14 @@ impl QuickBrightness {
         if scrub.last_requested == Some(percent) {
             return false;
         }
-        scrub.last_requested = Some(percent);
         let target = scrub.target.clone();
         let current = self
             .current_target()
             .is_some_and(|current| target.same_monitor(&current));
         let sent = self.send(target.clone(), Request::Set(percent));
+        if sent && let Some(scrub) = self.scrub.as_mut() {
+            scrub.last_requested = Some(percent);
+        }
         if sent
             && current
             && let Some(reading) = self.reading.as_mut()
