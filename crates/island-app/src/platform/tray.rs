@@ -13,16 +13,19 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 pub const MSG_TRAY: u32 = WM_APP + 1;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Command {
     OpenSettings,
     ReleaseNotes,
     Quit,
+    MuteApp(String),
 }
 
+const ID_SEPARATOR: usize = 0;
 const ID_SETTINGS: usize = 1;
 const ID_RELEASE_NOTES: usize = 2;
 const ID_QUIT: usize = 3;
+const ID_MUTE_APP: usize = 4;
 
 const RELEASE_NOTES: &str = concat!(
     "https://github.com/ucanalgan/islora/releases/tag/v",
@@ -142,50 +145,56 @@ pub fn is_theme_change(lparam: LPARAM) -> bool {
             .is_ok_and(|setting| setting == "ImmersiveColorSet")
 }
 
+fn menu_items(offer_mute: bool) -> Vec<usize> {
+    let mut items = Vec::new();
+    if offer_mute {
+        items.extend([ID_MUTE_APP, ID_SEPARATOR]);
+    }
+    items.extend([ID_SETTINGS, ID_RELEASE_NOTES, ID_SEPARATOR, ID_QUIT]);
+    items
+}
+
 /// Blocks in a modal loop until the menu closes, so it must not be called
 /// while the app state is borrowed.
-/// Everything else lives in the settings window, which the first item opens.
-pub fn show_menu(hwnd: HWND) -> Option<Command> {
+pub fn show_menu(hwnd: HWND, mute_offer: Option<String>) -> Option<Command> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_SETTINGS,
-            &HSTRING::from(crate::i18n::t("Settings", "Ayarlar")),
-        )
-        .ok()?;
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_RELEASE_NOTES,
-            &HSTRING::from(crate::i18n::t("Release notes", "Sürüm notları")),
-        )
-        .ok()?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, None).ok()?;
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_QUIT,
-            &HSTRING::from(crate::i18n::t("Quit Islora", "Islora'dan çık")),
-        )
-        .ok()?;
+        let appended = menu_items(mute_offer.is_some())
+            .into_iter()
+            .try_for_each(|id| {
+                let label = match id {
+                    ID_MUTE_APP => crate::i18n::t("Mute this app", "Bu uygulamay\u{131} sustur"),
+                    ID_SETTINGS => crate::i18n::t("Settings", "Ayarlar"),
+                    ID_RELEASE_NOTES => {
+                        crate::i18n::t("Release notes", "S\u{fc}r\u{fc}m notlar\u{131}")
+                    }
+                    ID_QUIT => crate::i18n::t("Quit Islora", "Islora'dan \u{e7}\u{131}k"),
+                    ID_SEPARATOR => return AppendMenuW(menu, MF_SEPARATOR, 0, None),
+                    _ => unreachable!(),
+                };
+                AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label))
+            });
 
         let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor).ok()?;
-        // Without this the menu stays open when the user clicks elsewhere.
-        let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            cursor.x,
-            cursor.y,
-            None,
-            hwnd,
-            None,
-        );
+        let chosen = if appended.is_ok() && GetCursorPos(&mut cursor).is_ok() {
+            // Without this the menu stays open when the user clicks elsewhere.
+            let _ = SetForegroundWindow(hwnd);
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                cursor.x,
+                cursor.y,
+                None,
+                hwnd,
+                None,
+            )
+            .0 as usize
+        } else {
+            0
+        };
         let _ = DestroyMenu(menu);
-        match chosen.0 as usize {
+        match chosen {
+            ID_MUTE_APP => mute_offer.map(Command::MuteApp),
             ID_SETTINGS => Some(Command::OpenSettings),
             ID_RELEASE_NOTES => Some(Command::ReleaseNotes),
             ID_QUIT => Some(Command::Quit),
@@ -212,4 +221,28 @@ pub fn open_release_notes() {
             SW_SHOWNORMAL,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_items_offer_mute_first_only_for_a_shown_notification() {
+        assert_eq!(
+            menu_items(false),
+            [ID_SETTINGS, ID_RELEASE_NOTES, ID_SEPARATOR, ID_QUIT]
+        );
+        assert_eq!(
+            menu_items(true),
+            [
+                ID_MUTE_APP,
+                ID_SEPARATOR,
+                ID_SETTINGS,
+                ID_RELEASE_NOTES,
+                ID_SEPARATOR,
+                ID_QUIT,
+            ]
+        );
+    }
 }
