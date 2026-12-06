@@ -28,11 +28,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GWL_EXSTYLE, GetClassNameW,
     GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, PBT_POWERSETTINGCHANGE,
-    PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, Result};
 
@@ -218,7 +218,7 @@ struct Search {
 }
 
 /// Visits windows front to back until one over the island fills the monitor
-/// or is maximized with a caption.
+/// or is maximized.
 unsafe extern "system" fn front_of_island(hwnd: HWND, data: LPARAM) -> BOOL {
     let search = unsafe { &mut *(data.0 as *mut Search) };
     if !could_be_in_front(hwnd, search.own) {
@@ -232,10 +232,8 @@ unsafe extern "system" fn front_of_island(hwnd: HWND, data: LPARAM) -> BOOL {
     if !rect.intersects(search.spot) {
         return TRUE;
     }
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    let maximized_with_caption =
-        unsafe { IsZoomed(hwnd) }.as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0;
-    match scan_step(rect, search.screen, maximized_with_caption) {
+    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    match scan_step(rect, search.screen, maximized) {
         ControlFlow::Continue(()) => TRUE,
         ControlFlow::Break(covered) => {
             search.covered = covered;

@@ -57,23 +57,18 @@ impl ScreenRect {
     }
 }
 
-/// Whether the window in front of the island fills the island's screen. A
-/// maximized window with a title bar fills it too when the taskbar hides
-/// itself, and is no full screen app.
-pub fn fills_screen(window: ScreenRect, screen: ScreenRect, maximized_with_caption: bool) -> bool {
-    !maximized_with_caption && window.contains(screen)
+/// Whether the window in front of the island fills the island's screen in
+/// fullscreen mode. Maximized windows can also fill it when the taskbar hides.
+pub fn fills_screen(window: ScreenRect, screen: ScreenRect, maximized: bool) -> bool {
+    !maximized && window.contains(screen)
 }
 
 /// Decides whether to continue past an intersecting window or stop with
 /// its fullscreen coverage.
-pub fn scan_step(
-    window: ScreenRect,
-    screen: ScreenRect,
-    maximized_with_caption: bool,
-) -> ControlFlow<bool> {
-    if fills_screen(window, screen, maximized_with_caption) {
+pub fn scan_step(window: ScreenRect, screen: ScreenRect, maximized: bool) -> ControlFlow<bool> {
+    if fills_screen(window, screen, maximized) {
         ControlFlow::Break(true)
-    } else if maximized_with_caption {
+    } else if maximized {
         ControlFlow::Break(false)
     } else {
         ControlFlow::Continue(())
@@ -208,6 +203,31 @@ mod tests {
         assert_eq!(scan(&[partial, partial]), ControlFlow::Continue(()));
         assert_eq!(scan(&[maximized, fullscreen]), ControlFlow::Break(false));
         assert_eq!(scan(&[]), ControlFlow::Continue(()));
+    }
+
+    #[test]
+    fn scan_step_handles_captionless_maximized_and_fullscreen_windows() {
+        let maximized_no_caption = (PRIMARY, true);
+        let partial = (
+            ScreenRect {
+                right: PRIMARY.right / 2,
+                ..PRIMARY
+            },
+            false,
+        );
+        let fullscreen = (PRIMARY, false);
+        let scan = |windows: &[(ScreenRect, bool)]| {
+            windows
+                .iter()
+                .try_for_each(|&(rect, maximized)| scan_step(rect, PRIMARY, maximized))
+        };
+
+        assert_eq!(scan(&[maximized_no_caption]), ControlFlow::Break(false));
+        assert_eq!(
+            scan(&[partial, maximized_no_caption]),
+            ControlFlow::Break(false)
+        );
+        assert_eq!(scan(&[fullscreen]), ControlFlow::Break(true));
     }
 
     #[test]
