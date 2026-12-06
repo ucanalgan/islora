@@ -446,6 +446,18 @@ mod tests {
     }
 
     #[test]
+    fn same_poll_notices_group_with_last_added_and_total_count() {
+        let mut queue = NotificationQueue::default();
+        for id in [1, 2, 3] {
+            queue.add_at(notice(id, "chat"), 0, false);
+        }
+
+        let popped = queue.pop_at(0, false).unwrap();
+        assert_eq!(popped.notice.id, 3);
+        assert_eq!(popped.count, 3);
+    }
+
+    #[test]
     fn removing_latest_notice_in_group_falls_back_to_previous_notice() {
         let mut queue = NotificationQueue::default();
         let mut first = notice(1, "chat");
