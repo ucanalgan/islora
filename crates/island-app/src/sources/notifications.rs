@@ -1,8 +1,8 @@
 //! Reads Windows app notifications after the user grants access.
 //!
-//! Limitation: real-time `NotificationChanged` delivery requires a Windows
-//! package identity (MSIX). For an unpackaged `.exe`, a 5-second bounded poll
-//! stays active while Windows notifications are enabled.
+//! Real-time `NotificationChanged` delivery requires package identity (MSIX).
+//! With a subscription, the reader also polls every 5 seconds as a fallback.
+//! Without one (the unpackaged `.exe`), it polls every 1 second while access is allowed.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -31,6 +31,7 @@ use windows_future::{AsyncOperationCompletedHandler, AsyncStatus};
 
 pub const MSG_NOTIFICATIONS: u32 = WM_APP + 25;
 const CHECK_EVERY: Duration = Duration::from_secs(5);
+const POLL_WITHOUT_EVENTS: Duration = Duration::from_secs(1);
 const READER_FRESH_FOR: Duration = CHECK_EVERY.saturating_mul(3);
 const MAX_LOGO_BYTES: u64 = 256 * 1024;
 const MAX_CACHED_NOTICES: usize = 128;
@@ -302,7 +303,10 @@ fn run(
                 }
             }
         }
-        match inbox.recv_timeout(CHECK_EVERY) {
+        match inbox.recv_timeout(poll_interval(
+            token.is_some(),
+            status == UserNotificationListenerAccessStatus::Allowed,
+        )) {
             Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Signal::Refresh) | Err(RecvTimeoutError::Timeout) => {}
         }
@@ -311,6 +315,14 @@ fn run(
         let _ = listener.RemoveNotificationChanged(token);
     }
     Ok(())
+}
+
+fn poll_interval(subscribed: bool, allowed: bool) -> Duration {
+    if !subscribed && allowed {
+        POLL_WITHOUT_EVENTS
+    } else {
+        CHECK_EVERY
+    }
 }
 
 fn added_in_order(current: &HashMap<u32, Notice>, known: &HashMap<u32, Notice>) -> Vec<Notice> {
@@ -598,6 +610,22 @@ fn read_logo(display: &windows::ApplicationModel::AppDisplayInfo) -> Option<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_interval_is_one_second_only_when_unsubscribed_and_allowed() {
+        assert_eq!(poll_interval(false, true), Duration::from_secs(1));
+        assert_eq!(poll_interval(false, false), Duration::from_secs(5));
+        assert_eq!(poll_interval(true, true), Duration::from_secs(5));
+        assert_eq!(poll_interval(true, false), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn reader_freshness_outlasts_poll_intervals() {
+        assert!(READER_FRESH_FOR > poll_interval(false, true));
+        assert!(READER_FRESH_FOR > poll_interval(false, false));
+        assert!(READER_FRESH_FOR > poll_interval(true, true));
+        assert!(READER_FRESH_FOR > poll_interval(true, false));
+    }
 
     #[test]
     fn new_notices_are_published_in_ascending_id_order() {
