@@ -1838,7 +1838,8 @@ impl App {
         let now = self.now();
         let suppressed = self.island.is_suppressed();
         let updates: Vec<_> = source.updates().collect();
-        let mut health_changed = false;
+        let mut reader_health_changed = false;
+        let mut settings_health_changed = false;
         for update in updates {
             match update {
                 NotificationUpdate::Seed(ids) => self.notification_queue.seed(ids),
@@ -1859,18 +1860,25 @@ impl App {
                     }
                 }
                 NotificationUpdate::Health(health) => {
+                    reader_health_changed = true;
                     let note = match health {
-                        NotificationHealth::Ok => None,
-                        NotificationHealth::AccessDenied => Some(
-                            "Windows bildirim erişimi reddedildi — Windows Ayarları'ndan izin verin",
-                        ),
-                        NotificationHealth::WorkerFailed => {
-                            Some("Bildirim dinleyicisi durdu — kapatıp yeniden açmayı deneyin")
-                        }
+                        NotificationHealth::Ok | NotificationHealth::AccessUnspecified => None,
+                        NotificationHealth::AccessDenied => Some(crate::i18n::t(
+                            "Windows notification access was denied. Grant access in Windows Settings.",
+                            "Windows bildirim eri\u{15f}imi reddedildi. Windows Ayarlar\u{131}'ndan izin verin.",
+                        )),
+                        NotificationHealth::ReadFailed => Some(crate::i18n::t(
+                            "Windows notifications could not be read. Islora will retry.",
+                            "Windows bildirimleri okunamad\u{131}. Islora tekrar deneyecek.",
+                        )),
+                        NotificationHealth::WorkerFailed => Some(crate::i18n::t(
+                            "The notification reader stopped. Try turning Windows notifications off and on again.",
+                            "Bildirim dinleyicisi durdu. Windows bildirimlerini kapat\u{131}p yeniden a\u{e7}may\u{131} deneyin.",
+                        )),
                     };
                     if self.notification_note != note {
                         self.notification_note = note;
-                        health_changed = true;
+                        settings_health_changed = true;
                     }
                 }
                 NotificationUpdate::Dnd(dnd) => {
@@ -1884,8 +1892,11 @@ impl App {
                 }
             }
         }
+        if reader_health_changed {
+            self.update_native_toast();
+        }
         self.refresh();
-        if health_changed {
+        if settings_health_changed {
             self.sync_settings_window();
         }
     }
@@ -3242,18 +3253,32 @@ impl App {
     }
 
     fn update_native_toast(&mut self) {
-        let want = !self.quiet && self.windows_notifications && self.suppress_native_toast;
-        if want {
-            if self.native_toast.is_none()
-                && let Some(source) = &self.notification_source
-            {
-                self.native_toast = optional(
-                    "Windows toast banner suppression",
-                    native_toast::NativeToast::start_guarded(source.refresh_trigger()),
-                );
-            }
-        } else {
+        // A self-closed hook can safely stay in native_toast until the next health or setting change.
+        let source = self
+            .notification_source
+            .as_ref()
+            .filter(|_| !self.quiet && self.windows_notifications && self.suppress_native_toast)
+            .and_then(|source| Some((source, source.reader_health().fresh_generation()?)));
+        let Some((source, generation)) = source else {
             self.native_toast = None;
+            return;
+        };
+        if self
+            .native_toast
+            .as_ref()
+            .is_some_and(|hook| hook.reader_generation() != generation)
+        {
+            self.native_toast = None;
+        }
+        if self.native_toast.is_none() {
+            self.native_toast = optional(
+                "Windows toast banner suppression",
+                native_toast::NativeToast::start_guarded(
+                    Arc::clone(source.reader_health()),
+                    generation,
+                    source.refresh_trigger(),
+                ),
+            );
         }
     }
 
