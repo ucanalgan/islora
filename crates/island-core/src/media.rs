@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::activity::{Activity, Icon, Kind, Millis};
+use crate::layout::MediaButton;
 
 /// A paused session stops drawing attention after this long, but stays
 /// reachable: a peek or the shortcut brings it back so it can be resumed.
@@ -17,6 +19,63 @@ const POSITION_NOISE_MS: u64 = 3_000;
 /// error before a persistent failure clears the active media session.
 pub const MEDIA_RETRY_LIMIT: u8 = 3;
 pub const MEDIA_RETRY_MS: Millis = 1_000;
+
+const PENDING_COMMAND_TTL_MS: Millis = 3_000;
+const PENDING_COMMAND_CAPACITY: usize = 4;
+
+/// What is asked of the followed player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCommand {
+    Press(MediaButton),
+    Pause(u64),
+    Play(u64),
+}
+
+/// Commands held while the current media session is being resolved.
+#[derive(Default)]
+pub struct PendingMediaCommands {
+    commands: VecDeque<(MediaCommand, Millis)>,
+}
+
+impl PendingMediaCommands {
+    /// Consecutive play/pause presses collapse to the latest press.
+    pub fn push(&mut self, command: MediaCommand, queued_at: Millis) -> Option<MediaCommand> {
+        let dropped = if command == MediaCommand::Press(MediaButton::PlayPause)
+            && self
+                .commands
+                .back()
+                .is_some_and(|&(last, _)| last == command)
+        {
+            self.commands.pop_back()
+        } else if self.commands.len() == PENDING_COMMAND_CAPACITY {
+            self.commands.pop_front()
+        } else {
+            None
+        };
+        self.commands.push_back((command, queued_at));
+        dropped.map(|(command, _)| command)
+    }
+
+    /// Drains the queue, returning fresh commands and expired commands in order.
+    pub fn drain_fresh(
+        &mut self,
+        now: Millis,
+    ) -> (impl Iterator<Item = MediaCommand> + '_, Vec<MediaCommand>) {
+        let mut expired = Vec::new();
+        self.commands.retain(|&(command, queued_at)| {
+            let fresh = now.saturating_sub(queued_at) <= PENDING_COMMAND_TTL_MS;
+            if !fresh {
+                expired.push(command);
+            }
+            fresh
+        });
+        (self.drain(), expired)
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = MediaCommand> + '_ {
+        self.commands.drain(..).map(|(command, _)| command)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadOutcome<T> {
@@ -226,6 +285,89 @@ pub fn format_time(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_commands_return_fresh_commands_in_order() {
+        let mut pending = PendingMediaCommands::default();
+        let toggle = MediaCommand::Press(MediaButton::PlayPause);
+        pending.push(toggle, 100);
+        pending.push(MediaCommand::Pause(7), 110);
+        pending.push(toggle, 120);
+
+        let (fresh, expired) = pending.drain_fresh(1_100);
+        assert_eq!(
+            fresh.collect::<Vec<_>>(),
+            [toggle, MediaCommand::Pause(7), toggle]
+        );
+        assert!(expired.is_empty());
+        assert!(pending.drain().next().is_none());
+    }
+
+    #[test]
+    fn pending_commands_return_only_commands_older_than_ttl_as_expired() {
+        let mut pending = PendingMediaCommands::default();
+        pending.push(MediaCommand::Pause(7), 100);
+        pending.push(MediaCommand::Play(7), 101);
+
+        let (fresh, expired) = pending.drain_fresh(3_101);
+        assert_eq!(fresh.collect::<Vec<_>>(), [MediaCommand::Play(7)]);
+        assert_eq!(expired, [MediaCommand::Pause(7)]);
+        assert!(pending.drain().next().is_none());
+    }
+
+    #[test]
+    fn pending_commands_return_the_oldest_when_evicted_at_capacity() {
+        let mut pending = PendingMediaCommands::default();
+        for session in 1..=4 {
+            assert_eq!(pending.push(MediaCommand::Pause(session), 100), None);
+        }
+        assert_eq!(
+            pending.push(MediaCommand::Pause(5), 100),
+            Some(MediaCommand::Pause(1))
+        );
+
+        let (fresh, expired) = pending.drain_fresh(100);
+        assert_eq!(
+            fresh.collect::<Vec<_>>(),
+            [
+                MediaCommand::Pause(2),
+                MediaCommand::Pause(3),
+                MediaCommand::Pause(4),
+                MediaCommand::Pause(5),
+            ]
+        );
+        assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn pending_commands_collapse_consecutive_play_pause_presses() {
+        let mut pending = PendingMediaCommands::default();
+        let toggle = MediaCommand::Press(MediaButton::PlayPause);
+        pending.push(toggle, 100);
+        assert_eq!(pending.push(toggle, 200), Some(toggle));
+        let (fresh, expired) = pending.drain_fresh(200);
+        assert_eq!(fresh.collect::<Vec<_>>(), [toggle]);
+        assert!(expired.is_empty());
+
+        pending.push(toggle, 300);
+        pending.push(toggle, 400);
+        let (fresh, expired) = pending.drain_fresh(3_301);
+        assert_eq!(fresh.collect::<Vec<_>>(), [toggle]);
+        assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn pending_commands_drain_returns_all_discarded_commands() {
+        let mut pending = PendingMediaCommands::default();
+        pending.push(MediaCommand::Pause(7), 100);
+        pending.push(MediaCommand::Play(8), 110);
+
+        assert_eq!(
+            pending.drain().collect::<Vec<_>>(),
+            [MediaCommand::Pause(7), MediaCommand::Play(8)]
+        );
+        assert!(pending.drain().next().is_none());
+    }
 
     fn snapshot(playing: bool) -> MediaSnapshot {
         MediaSnapshot {
