@@ -144,6 +144,7 @@ const NETWORK_QUIET_AFTER_WAKE_MS: Millis = 20_000;
 // Clipboard content values from clipboard::copied().
 const CLIPBOARD_IMAGE: &str = "G\u{f6}rsel";
 const CLIPBOARD_TEXT: &str = "Metin";
+pub(crate) const CLIPBOARD_FILE: &str = "Dosya";
 
 /// Apps often write the clipboard several times for one copy.
 const CLIPBOARD_QUIET_MS: Millis = 800;
@@ -267,7 +268,7 @@ enum OpenView {
 }
 
 impl OpenView {
-    /// Views of an activity have a way to Quick Controls in their corner.
+    /// Views of an activity have a way back to Home in their corner.
     fn has_home_shortcut(self) -> bool {
         matches!(
             self,
@@ -4699,6 +4700,7 @@ impl App {
             }
             _ => return,
         };
+        // The brightness scrub has no release step and stays armed; the next press or UIA set re-arms it with begin_scrub, so this is harmless.
         // Enter the same slider path as the initial press of a pointer drag.
         let bounds = quick_controls::SLIDER_BOUNDS;
         let x =
@@ -4880,7 +4882,7 @@ impl App {
         let copied_content = match &indicator {
             Indicator::Copied { what } => Some(match *what {
                 CLIPBOARD_IMAGE => tf(self.language, "Image", CLIPBOARD_IMAGE),
-                "Dosya" => tf(self.language, "File", "Dosya"),
+                CLIPBOARD_FILE => tf(self.language, "File", CLIPBOARD_FILE),
                 CLIPBOARD_TEXT => tf(self.language, "Text", CLIPBOARD_TEXT),
                 other => other,
             }),

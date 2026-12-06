@@ -30,7 +30,7 @@ pub fn copied() -> Option<Indicator> {
         return None;
     }
     let what = if holds(CF_HDROP) {
-        "Dosya"
+        crate::app::CLIPBOARD_FILE
     } else if holds(CF_DIB) || holds(CF_BITMAP) {
         "Görsel"
     } else if holds(CF_UNICODETEXT) {
