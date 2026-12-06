@@ -29,29 +29,41 @@ const STEP_SIZE: f32 = 32.0;
 const PRESET_STEP: u64 = 5;
 const LONGEST_PRESET: u64 = 720;
 
-/// Every notice that can be turned off: its name in the settings file and its label.
-pub const NOTICES: [(&str, &str); 21] = [
-    ("volume", "Ses düzeyi"),
-    ("brightness", "Parlaklık"),
-    ("audio_output", "Ses çıkışı"),
-    ("microphone", "Mikrofon"),
-    ("microphone_use", "Mikrofon kullanımı"),
-    ("camera", "Kamera"),
-    ("internet", "İnternet"),
-    ("wifi", "Wi-Fi"),
-    ("vpn", "VPN"),
-    ("airplane", "Uçak modu"),
-    ("bluetooth_battery", "Bluetooth pili"),
-    ("airpods", "AirPods"),
-    ("usb", "USB"),
-    ("display", "Ekranlar"),
-    ("screenshot", "Ekran görüntüsü"),
-    ("clipboard", "Kopyalama"),
-    ("track_change", "Şarkı değişimi"),
-    ("battery_saver", "Enerji tasarrufu"),
-    ("keyboard_language", "Klavye dili"),
-    ("cpu", "İşlemci"),
-    ("memory", "Bellek"),
+/// Every notice that can be turned off: its settings key and its English and Turkish labels.
+pub const NOTICES: [(&str, (&str, &str)); 21] = [
+    ("volume", ("Volume", "Ses d\u{fc}zeyi")),
+    ("brightness", ("Brightness", "Parlakl\u{131}k")),
+    (
+        "audio_output",
+        ("Audio output", "Ses \u{e7}\u{131}k\u{131}\u{15f}\u{131}"),
+    ),
+    ("microphone", ("Microphone", "Mikrofon")),
+    (
+        "microphone_use",
+        ("Mic in use", "Mikrofon kullan\u{131}m\u{131}"),
+    ),
+    ("camera", ("Camera", "Kamera")),
+    ("internet", ("Internet", "\u{130}nternet")),
+    ("wifi", ("Wi-Fi", "Wi-Fi")),
+    ("vpn", ("VPN", "VPN")),
+    ("airplane", ("Airplane mode", "U\u{e7}ak modu")),
+    ("bluetooth_battery", ("Bluetooth battery", "Bluetooth pili")),
+    ("airpods", ("AirPods", "AirPods")),
+    ("usb", ("USB", "USB")),
+    ("display", ("Displays", "Ekranlar")),
+    (
+        "screenshot",
+        ("Screenshot", "Ekran g\u{f6}r\u{fc}nt\u{fc}s\u{fc}"),
+    ),
+    ("clipboard", ("Clipboard", "Kopyalama")),
+    (
+        "track_change",
+        ("Track change", "\u{15e}ark\u{131} de\u{11f}i\u{15f}imi"),
+    ),
+    ("battery_saver", ("Energy saver", "Enerji tasarrufu")),
+    ("keyboard_language", ("Keyboard layout", "Klavye dili")),
+    ("cpu", ("CPU", "\u{130}\u{15f}lemci")),
+    ("memory", ("Memory", "Bellek")),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,36 +206,6 @@ pub fn caption_with_source_in(base: &str, source: PreferenceSource, lang: Langua
         PreferenceSource::Default => base.to_owned(),
         PreferenceSource::Custom => format!("{base} · {}", tf(lang, "Custom", "Özel")),
         PreferenceSource::Automatic => format!("{base} · {}", tf(lang, "Automatic", "Otomatik")),
-    }
-}
-
-fn notice_label(setting: &str, tr_fallback: &'static str, lang: Language) -> &'static str {
-    if lang.is_turkish() {
-        return tr_fallback;
-    }
-    match setting {
-        "volume" => "Volume",
-        "brightness" => "Brightness",
-        "audio_output" => "Audio output",
-        "microphone" => "Microphone",
-        "microphone_use" => "Mic in use",
-        "camera" => "Camera",
-        "internet" => "Internet",
-        "wifi" => "Wi-Fi",
-        "vpn" => "VPN",
-        "airplane" => "Airplane mode",
-        "bluetooth_battery" => "Bluetooth battery",
-        "airpods" => "AirPods",
-        "usb" => "USB",
-        "display" => "Displays",
-        "screenshot" => "Screenshot",
-        "clipboard" => "Clipboard",
-        "track_change" => "Track change",
-        "battery_saver" => "Energy saver",
-        "keyboard_language" => "Keyboard layout",
-        "cpu" => "CPU",
-        "memory" => "Memory",
-        _ => tr_fallback,
     }
 }
 
@@ -1329,7 +1311,7 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
     const COLUMNS: usize = 3;
     let col_w = (m.width - GAP * (COLUMNS - 1) as f32) / COLUMNS as f32;
     let rows = NOTICES.len().div_ceil(COLUMNS);
-    for (index, (setting, label)) in NOTICES.into_iter().enumerate() {
+    for (index, (setting, (en, tr))) in NOTICES.into_iter().enumerate() {
         let column = index / rows;
         let row = index % rows;
         let bounds = Rect {
@@ -1343,7 +1325,7 @@ fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
             Action::Notice(index),
             Look::Switch { on },
             bounds,
-            notice_label(setting, label, lang),
+            tf(lang, en, tr),
         );
     }
 
@@ -2149,6 +2131,28 @@ mod tests {
                 });
         for (index, on) in switches {
             assert_eq!(on, index != wifi && index != volume && index != brightness);
+        }
+    }
+
+    #[test]
+    fn n2_notice_labels_follow_the_settings_language() {
+        let screenshot = NOTICES
+            .iter()
+            .position(|(setting, _)| *setting == "screenshot")
+            .unwrap();
+        let mut current = state(Page::SystemNotifications);
+        for (language, expected) in [
+            (Language::English, "Screenshot"),
+            (Language::Turkish, "Ekran g\u{f6}r\u{fc}nt\u{fc}s\u{fc}"),
+        ] {
+            current.language = language;
+            let view = view(&current);
+            let control = view
+                .controls
+                .iter()
+                .find(|control| control.action == Action::Notice(screenshot))
+                .unwrap();
+            assert_eq!(control.label, expected);
         }
     }
 

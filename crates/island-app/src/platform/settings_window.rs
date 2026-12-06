@@ -205,7 +205,9 @@ pub struct SettingsWindow {
     target: ID2D1HwndRenderTarget,
     context: ID2D1DeviceContext,
     address: HWND,
+    address_label: HWND,
     search: HWND,
+    search_label: HWND,
     address_font: HFONT,
     address_font_scale: f32,
     field_brush: HBRUSH,
@@ -254,7 +256,8 @@ impl SettingsWindow {
             };
             // Fails only when the window was opened before, which leaves the class.
             RegisterClassW(&class);
-            let title = HSTRING::from(crate::i18n::t("Islora Settings", "Islora Ayarları"));
+            let title_text = crate::i18n::t("Islora Settings", "Islora Ayarlar\u{131}");
+            let title = HSTRING::from(title_text);
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
@@ -351,9 +354,9 @@ impl SettingsWindow {
 
             let target = create_target(hwnd, width, height)?;
             let context = target.cast()?;
-            let address = create_address_field(hwnd, instance.into(), address)?;
+            let (address, address_label) = create_address_field(hwnd, instance.into(), address)?;
             FIELD.store(address.0 as isize, Ordering::Relaxed);
-            let search = create_search_field(hwnd, instance.into())?;
+            let (search, search_label) = create_search_field(hwnd, instance.into())?;
             SEARCH_FIELD.store(search.0 as isize, Ordering::Relaxed);
             let field_brush = CreateSolidBrush(palette.field_bg);
             let view = view_in(&state, client_width, client_height);
@@ -363,7 +366,9 @@ impl SettingsWindow {
                 target,
                 context,
                 address,
+                address_label,
                 search,
+                search_label,
                 address_font: HFONT::default(),
                 address_font_scale: 0.0,
                 field_brush,
@@ -380,7 +385,7 @@ impl SettingsWindow {
                 focus: None,
                 ring: false,
                 transition: None,
-                uia: UiaHost::new(hwnd, "Islora Ayarları", "IsloraSettingsRoot"),
+                uia: UiaHost::new(hwnd, title_text, "IsloraSettingsRoot"),
             };
             window.fit_address_field();
             window.show_address_on_its_page();
@@ -653,10 +658,18 @@ impl SettingsWindow {
     }
 
     pub fn sync_language(&self) {
-        let title = HSTRING::from(crate::i18n::t("Islora Settings", "Islora Ayarları"));
+        let title = crate::i18n::t("Islora Settings", "Islora Ayarlar\u{131}");
         let hint = HSTRING::from(crate::i18n::t("Search settings...", "Ayar ara..."));
+        self.uia.set_name(title);
+        let title = HSTRING::from(title);
+        let address_name = address_field_name();
+        let search_name = search_field_name();
+        uia::set_hwnd_accessible_name(self.address, address_name);
+        uia::set_hwnd_accessible_name(self.search, search_name);
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &title);
+            let _ = SetWindowTextW(self.address_label, &HSTRING::from(address_name));
+            let _ = SetWindowTextW(self.search_label, &HSTRING::from(search_name));
             SendMessageW(
                 self.search,
                 0x1501,
@@ -1648,15 +1661,27 @@ fn create_target(hwnd: HWND, width: u32, height: u32) -> Result<ID2D1HwndRenderT
     }
 }
 
+fn address_field_name() -> &'static str {
+    crate::i18n::t("Calendar address (ICS)", "Takvim adresi (ICS)")
+}
+
+fn search_field_name() -> &'static str {
+    crate::i18n::t("Search settings", "Ayar ara")
+}
+
 /// Hidden `STATIC` sibling placed immediately before a Win32 `EDIT` in Z-order
 /// so Windows UIA/MSAA derives the edit control's accessible name reliably.
-fn create_edit_label(parent: HWND, instance: windows::Win32::Foundation::HINSTANCE, name: PCWSTR) {
+fn create_edit_label(
+    parent: HWND,
+    instance: windows::Win32::Foundation::HINSTANCE,
+    name: &str,
+) -> HWND {
     // SAFETY: Standard child `STATIC` creation; failure is non-fatal.
     unsafe {
-        let _ = CreateWindowExW(
+        CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
-            name,
+            &HSTRING::from(name),
             WS_CHILD,
             0,
             0,
@@ -1666,7 +1691,8 @@ fn create_edit_label(parent: HWND, instance: windows::Win32::Foundation::HINSTAN
             None,
             Some(instance),
             None,
-        );
+        )
+        .unwrap_or_default()
     }
 }
 
@@ -1675,8 +1701,9 @@ fn create_address_field(
     parent: HWND,
     instance: windows::Win32::Foundation::HINSTANCE,
     address: &str,
-) -> Result<HWND> {
-    create_edit_label(parent, instance, w!("Takvim adresi (ICS)"));
+) -> Result<(HWND, HWND)> {
+    let name = address_field_name();
+    let label = create_edit_label(parent, instance, name);
     let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32;
     unsafe {
         let hwnd = CreateWindowExW(
@@ -1693,16 +1720,17 @@ fn create_address_field(
             Some(instance),
             None,
         )?;
-        uia::set_hwnd_accessible_name(hwnd, "Takvim adresi (ICS)");
-        Ok(hwnd)
+        uia::set_hwnd_accessible_name(hwnd, name);
+        Ok((hwnd, label))
     }
 }
 
 fn create_search_field(
     parent: HWND,
     instance: windows::Win32::Foundation::HINSTANCE,
-) -> Result<HWND> {
-    create_edit_label(parent, instance, w!("Ayar ara"));
+) -> Result<(HWND, HWND)> {
+    let name = search_field_name();
+    let label = create_edit_label(parent, instance, name);
     let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32;
     unsafe {
         let hwnd = CreateWindowExW(
@@ -1727,8 +1755,8 @@ fn create_search_field(
             Some(WPARAM(1)),
             Some(LPARAM(hint.as_ptr() as isize)),
         );
-        uia::set_hwnd_accessible_name(hwnd, "Ayar ara");
-        Ok(hwnd)
+        uia::set_hwnd_accessible_name(hwnd, name);
+        Ok((hwnd, label))
     }
 }
 
@@ -2100,7 +2128,7 @@ fn card_marks(state: &SettingsState) -> Vec<Mark> {
     };
     let words = CARD_WIDTH - 76.0;
     marks.push(Mark::text(
-        "Gönderiliyor",
+        crate::i18n::tf(state.language, "Sending", "G\u{f6}nderiliyor"),
         Rect {
             x: 66.0,
             y: center - 17.0,

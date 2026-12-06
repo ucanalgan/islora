@@ -23,74 +23,143 @@ use windows::core::{HSTRING, w};
 /// The primary configuration file name, whose security a protected backup copies.
 pub(crate) const PRIMARY_NAME: &str = "config.toml";
 
-const TEMPLATE: &str = "\
-# Islora ayarları
-#
-# Google Takvim adresi. Google Takvim'de: Ayarlar > sol taraftan takviminin adı >
-# Takvimi entegre et > \"iCal biçiminde gizli adres\". Bu adres şifre gibidir,
-# kimseyle paylaşma. Ekledikten sonra tepsi menüsünden \"Takvimi ve ayarları
-# yenile\" de.
-calendar_ics_url = \"\"
-";
+fn initial_config_template(lang: island_core::settings::Language) -> String {
+    use crate::i18n::tf;
 
-/// Also added to files made before these settings existed.
-const START_SETTINGS: &str = "
-# Ana görünümdeki süre düğmeleri, dakika olarak. Tam dört tane olmalı.
-timer_presets = \"5, 10, 15, 25\"
-
-# Düğmelerin ne başlatacağı: focus, Windows Odak oturumu demek ve Windows
-# ayarlarına göre bildirimleri susturabilir. timer, yalnızca island'ın kendi
-# sayacıdır. Ana görünümden de değiştirilebilir.
-start_mode = \"focus\"
-
-# Görünüm: island, üst kenardan ayrı durur. notch, üst kenara yapışıktır. Tepsi
-# menüsünden de değiştirilebilir.
-island_style = \"island\"
-";
-
-/// Added on its own to files made before it existed.
-const NOTICE_SETTINGS: &str = "
-# Görmek istemediğin bildirimler, virgülle ayrılmış olarak. Seçenekler:
-# volume, brightness, audio_output, microphone, microphone_use, camera, internet,
-# wifi, vpn, airplane,
-# bluetooth_battery, usb, display, screenshot, clipboard, track_change,
-# battery_saver, keyboard_language
-notices_off = \"\"
-";
-
-const LEVEL_NOTICES: &str = "
-# notices_off için ek seçenekler: volume, brightness. Windows'un kendi ses ve
-# parlaklık göstergesi de görünür kalır.
-";
-
-const WAVE_SETTINGS: &str = "
-# Küçük pill'deki ses dalgası: on veya off. Kapalıyken dalga görünmez.
-# Enerji tasarrufu açıkken dalga da görünmez; kapatılınca seçimin geri gelir.
-sound_wave = \"on\"
-";
-
-const AIRPODS_EAR_SETTINGS: &str = "
-# AirPods'tan bir kulaklık çıkınca müzik duraklar, geri takınca (duraklatan
-# Islora ise) devam eder: on veya off.
-airpods_ear_pause = \"on\"
-";
-
-const WAVE_STYLE_SETTINGS: &str = "
-# Ses dalgasının hareketi: calm sakin, normal, lively canlı.
-wave_style = \"normal\"
-";
-
-const MATERIAL_SETTINGS: &str = "
-# Tasarım: black düz siyah, glass arkasını bulanık gösteren camdır. Cam, enerji
-# tasarrufunda ve Windows şeffaflığı kapalıyken siyah görünür.
-material = \"black\"
-";
-
-const PROGRESS_SETTINGS: &str = "
-# Telefona gönderirken açık görünümde ilerleme: ring halka, edge kenar ışığı,
-# fill dolgu. Küçük pill her durumda küçük bir halka gösterir.
-progress_style = \"ring\"
-";
+    let sections = [
+        (
+            tf(
+                lang,
+                "# Islora settings\n\
+             #\n\
+             # Google Calendar address. In Google Calendar, go to Settings, select your\n\
+             # calendar on the left, and open Integrate calendar > Secret address in iCal format.\n\
+             # Keep this address private. After adding it, choose \"Reload calendar & settings\"\n\
+             # from the tray menu.\n",
+                "# Islora ayarlar\u{131}\n\
+             #\n\
+             # Google Takvim adresi. Google Takvim'de: Ayarlar > sol taraftan takviminin ad\u{131} >\n\
+             # Takvimi entegre et > \"iCal bi\u{e7}iminde gizli adres\". Bu adres \u{15f}ifre gibidir,\n\
+             # kimseyle payla\u{15f}ma. Ekledikten sonra tepsi men\u{fc}s\u{fc}nden \"Takvimi ve ayarlar\u{131}\n\
+             # yenile\" de.\n",
+            ),
+            "calendar_ics_url = \"\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Home view timer presets in minutes. Enter exactly four values.\n",
+                "# Ana g\u{f6}r\u{fc}n\u{fc}mdeki s\u{fc}re d\u{fc}\u{11f}meleri, dakika olarak. Tam d\u{f6}rt tane olmal\u{131}.\n",
+            ),
+            "timer_presets = \"5, 10, 15, 25\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# What the presets start: focus opens a Windows Focus session, which can\n\
+             # silence notifications depending on your Windows settings. timer starts\n\
+             # Islora's own countdown. You can also change this in the home view.\n",
+                "# D\u{fc}\u{11f}melerin ne ba\u{15f}lataca\u{11f}\u{131}: focus, Windows Odak oturumu demek ve Windows\n\
+             # ayarlar\u{131}na g\u{f6}re bildirimleri susturabilir. timer, yaln\u{131}zca island'\u{131}n kendi\n\
+             # sayac\u{131}d\u{131}r. Ana g\u{f6}r\u{fc}n\u{fc}mden de de\u{11f}i\u{15f}tirilebilir.\n",
+            ),
+            "start_mode = \"focus\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Shape: island floats below the top edge. notch attaches to the top edge.\n\
+             # You can also change this in the tray menu.\n",
+                "# G\u{f6}r\u{fc}n\u{fc}m: island, \u{fc}st kenardan ayr\u{131} durur. notch, \u{fc}st kenara yap\u{131}\u{15f}\u{131}kt\u{131}r. Tepsi\n\
+             # men\u{fc}s\u{fc}nden de de\u{11f}i\u{15f}tirilebilir.\n",
+            ),
+            "island_style = \"island\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Notifications you want to hide, separated by commas. Options:\n\
+             # volume, brightness, audio_output, microphone, microphone_use, camera, internet,\n\
+             # wifi, vpn, airplane,\n\
+             # bluetooth_battery, usb, display, screenshot, clipboard, track_change,\n\
+             # battery_saver, keyboard_language\n",
+                "# G\u{f6}rmek istemedi\u{11f}in bildirimler, virg\u{fc}lle ayr\u{131}lm\u{131}\u{15f} olarak. Se\u{e7}enekler:\n\
+             # volume, brightness, audio_output, microphone, microphone_use, camera, internet,\n\
+             # wifi, vpn, airplane,\n\
+             # bluetooth_battery, usb, display, screenshot, clipboard, track_change,\n\
+             # battery_saver, keyboard_language\n",
+            ),
+            "notices_off = \"\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Additional notices_off options: volume and brightness. Windows still shows\n\
+             # its own volume and brightness indicators.\n",
+                "# notices_off i\u{e7}in ek se\u{e7}enekler: volume, brightness. Windows'un kendi ses ve\n\
+             # parlakl\u{131}k g\u{f6}stergesi de g\u{f6}r\u{fc}n\u{fc}r kal\u{131}r.\n",
+            ),
+            "",
+        ),
+        (
+            tf(
+                lang,
+                "# Sound wave in the compact pill: on or off. The wave stays hidden while\n\
+             # energy saver is enabled and returns to your chosen setting when it ends.\n",
+                "# K\u{fc}\u{e7}\u{fc}k pill'deki ses dalgas\u{131}: on veya off. Kapal\u{131}yken dalga g\u{f6}r\u{fc}nmez.\n\
+             # Enerji tasarrufu a\u{e7}\u{131}kken dalga da g\u{f6}r\u{fc}nmez; kapat\u{131}l\u{131}nca se\u{e7}imin geri gelir.\n",
+            ),
+            "sound_wave = \"on\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Pause music when an AirPod is removed and resume when it is put back in\n\
+             # (if Islora paused it): on or off.\n",
+                "# AirPods'tan bir kulakl\u{131}k \u{e7}\u{131}k\u{131}nca m\u{fc}zik duraklar, geri tak\u{131}nca (duraklatan\n\
+             # Islora ise) devam eder: on veya off.\n",
+            ),
+            "airpods_ear_pause = \"on\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Sound wave movement: calm, normal, or lively.\n",
+                "# Ses dalgas\u{131}n\u{131}n hareketi: calm sakin, normal, lively canl\u{131}.\n",
+            ),
+            "wave_style = \"normal\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Surface: black is solid black and glass blurs the background. Glass appears\n\
+             # black in energy saver or when Windows transparency is off.\n",
+                "# Tasar\u{131}m: black d\u{fc}z siyah, glass arkas\u{131}n\u{131} bulan\u{131}k g\u{f6}steren camd\u{131}r. Cam, enerji\n\
+             # tasarrufunda ve Windows \u{15f}effafl\u{131}\u{11f}\u{131} kapal\u{131}yken siyah g\u{f6}r\u{fc}n\u{fc}r.\n",
+            ),
+            "material = \"black\"\n",
+        ),
+        (
+            tf(
+                lang,
+                "# Expanded phone transfer progress: ring, edge light, or fill. The compact\n\
+             # pill always shows a small ring.\n",
+                "# Telefona g\u{f6}nderirken a\u{e7}\u{131}k g\u{f6}r\u{fc}n\u{fc}mde ilerleme: ring halka, edge kenar \u{131}\u{15f}\u{131}\u{11f}\u{131},\n\
+             # fill dolgu. K\u{fc}\u{e7}\u{fc}k pill her durumda k\u{fc}\u{e7}\u{fc}k bir halka g\u{f6}sterir.\n",
+            ),
+            "progress_style = \"ring\"\n",
+        ),
+    ];
+    let mut template = String::new();
+    for (index, (comment, setting)) in sections.into_iter().enumerate() {
+        if index > 0 {
+            template.push('\n');
+        }
+        template.push_str(comment);
+        template.push_str(setting);
+    }
+    template
+}
 
 #[cfg(test)]
 fn is_new_install(path: &Path) -> bool {
@@ -269,9 +338,7 @@ pub(crate) fn prepare_storage_locked(base: &Path) -> io::Result<(bool, WriterLoc
             ));
         }
         config_recovery::RecoveryOutcome::Missing { evidence: false } => {
-            let template = format!(
-                "{TEMPLATE}{START_SETTINGS}{NOTICE_SETTINGS}{LEVEL_NOTICES}{WAVE_SETTINGS}{AIRPODS_EAR_SETTINGS}{WAVE_STYLE_SETTINGS}{MATERIAL_SETTINGS}{PROGRESS_SETTINGS}"
-            );
+            let template = initial_config_template(crate::i18n::current());
             let mut text = island_core::settings::reset_all(&template);
             text.push_str("config_version = \"2\"\n");
             config_commit::commit_primary(dir, &path, &text, None)?;
@@ -509,43 +576,70 @@ pub fn persist_or_rollback(key: &str, value: &str, rollback: impl FnOnce() -> bo
 }
 
 pub(crate) fn persistence_failure_message(failure: SaveFailure) -> &'static str {
+    persistence_failure_message_in(failure, crate::i18n::current())
+}
+
+fn persistence_failure_message_in(
+    failure: SaveFailure,
+    lang: island_core::settings::Language,
+) -> &'static str {
     // A refusal occurs before commit, so it cannot also be a conflict.
     if let Some(refused) = failure.refused {
         use super::config_store::RefusedMode;
         return match (refused, failure.restored) {
-            (RefusedMode::ReadOnly, true) => {
-                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi."
-            }
-            (RefusedMode::ReadOnly, false) => {
-                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin."
-            }
-            (RefusedMode::Recovery, true) => {
-                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyebilirsiniz."
-            }
-            (RefusedMode::Recovery, false) => {
-                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin."
-            }
-            (RefusedMode::NotReady, true) => {
-                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin."
-            }
-            (RefusedMode::NotReady, false) => {
-                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin."
-            }
+            (RefusedMode::ReadOnly, true) => crate::i18n::tf(
+                lang,
+                "Couldn't save the setting. The settings file is read-only because it belongs to a newer version of Islora. The previous choice was restored.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi.",
+            ),
+            (RefusedMode::ReadOnly, false) => crate::i18n::tf(
+                lang,
+                "Couldn't save the setting. The settings file is read-only because it belongs to a newer version of Islora, and the previous state couldn't be restored. Check your settings.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait, salt okunur ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
+            ),
+            (RefusedMode::Recovery, true) => crate::i18n::tf(
+                lang,
+                "Couldn't save the setting. The settings file needs repair. The previous choice was restored. Use 'Reload calendar & settings' to try again.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyebilirsiniz.",
+            ),
+            (RefusedMode::Recovery, false) => crate::i18n::tf(
+                lang,
+                "Couldn't save the setting. The settings file needs repair, and the previous state couldn't be restored. Check your settings.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} onar\u{131}m bekliyor ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
+            ),
+            (RefusedMode::NotReady, true) => crate::i18n::tf(
+                lang,
+                "Couldn't save the setting. The settings file isn't ready yet. The previous choice was restored. Use 'Reload calendar & settings' to try again.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
+            ),
+            (RefusedMode::NotReady, false) => crate::i18n::tf(
+                lang,
+                "Couldn't save the setting. The settings file isn't ready yet, and the previous state couldn't be restored. Check your settings.",
+                "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
+            ),
         };
     }
     match (failure.restored, failure.conflict) {
-        (true, false) => {
-            "Ayar kaydedilemedi. Önceki seçim geri yüklendi. config.toml erişimini kontrol edin."
-        }
-        (false, false) => {
-            "Ayar kaydedilemedi ve önceki durum geri yüklenemedi. Değişiklik bu oturumda veya Windows'ta etkin kalmış olabilir. Ayarları kontrol edin."
-        }
-        (true, true) => {
-            "Ayar kaydedilemedi: config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. Dosyadaki de\u{11f}i\u{15f}ikli\u{11f}i kontrol edip tekrar deneyin."
-        }
-        (false, true) => {
-            "Ayar kaydedilemedi: config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi ve \u{f6}nceki durum geri y\u{fc}klenemedi. De\u{11f}i\u{15f}iklik bu oturumda veya Windows'ta etkin kalm\u{131}\u{15f} olabilir. Ayarlar\u{131} kontrol edin."
-        }
+        (true, false) => crate::i18n::tf(
+            lang,
+            "Couldn't save the setting. The previous choice was restored. Check access to config.toml.",
+            "Ayar kaydedilemedi. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. config.toml eri\u{15f}imini kontrol edin.",
+        ),
+        (false, false) => crate::i18n::tf(
+            lang,
+            "Couldn't save the setting or restore the previous state. The change may still be active in this session or in Windows. Check your settings.",
+            "Ayar kaydedilemedi ve \u{f6}nceki durum geri y\u{fc}klenemedi. De\u{11f}i\u{15f}iklik bu oturumda veya Windows'ta etkin kalm\u{131}\u{15f} olabilir. Ayarlar\u{131} kontrol edin.",
+        ),
+        (true, true) => crate::i18n::tf(
+            lang,
+            "Couldn't save the setting because another program changed config.toml. The previous choice was restored. Review the changes in the file and try again.",
+            "Ayar kaydedilemedi: config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi. \u{d6}nceki se\u{e7}im geri y\u{fc}klendi. Dosyadaki de\u{11f}i\u{15f}ikli\u{11f}i kontrol edip tekrar deneyin.",
+        ),
+        (false, true) => crate::i18n::tf(
+            lang,
+            "Couldn't save the setting because another program changed config.toml, and the previous state couldn't be restored. The change may still be active in this session or in Windows. Check your settings.",
+            "Ayar kaydedilemedi: config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi ve \u{f6}nceki durum geri y\u{fc}klenemedi. De\u{11f}i\u{15f}iklik bu oturumda veya Windows'ta etkin kalm\u{131}\u{15f} olabilir. Ayarlar\u{131} kontrol edin.",
+        ),
     }
 }
 
@@ -1480,6 +1574,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn n2_config_template_localizes_only_comments() {
+        use island_core::settings::Language;
+
+        let english = initial_config_template(Language::English);
+        let turkish = initial_config_template(Language::Turkish);
+        assert!(english.starts_with("# Islora settings\n"));
+        assert!(turkish.starts_with("# Islora ayarlar\u{131}\n"));
+        assert!(
+            english
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .eq(turkish.lines().filter(|line| !line.starts_with('#')))
+        );
+    }
+
+    #[test]
+    fn n2_persistence_failure_message_is_localized() {
+        let failure = SaveFailure {
+            restored: true,
+            conflict: false,
+            refused: None,
+        };
+        assert_eq!(
+            persistence_failure_message_in(failure, island_core::settings::Language::English),
+            "Couldn't save the setting. The previous choice was restored. Check access to config.toml."
+        );
+    }
+
+    #[test]
     fn persistence_failure_message_covers_all_outcomes() {
         for (failure, expected) in [
             (
@@ -1563,7 +1686,8 @@ pub(crate) mod tests {
                 "Ayar kaydedilmedi: ayar dosyas\u{131} \u{15f}u anda haz\u{131}r de\u{11f}il ve \u{f6}nceki durum geri y\u{fc}klenemedi. Ayarlar\u{131} kontrol edin.",
             ),
         ] {
-            let text = persistence_failure_message(failure);
+            let text =
+                persistence_failure_message_in(failure, island_core::settings::Language::Turkish);
             assert_eq!(text, expected);
             if failure.refused.is_some() {
                 assert!(!text.contains("config.toml"));
