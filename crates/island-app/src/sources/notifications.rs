@@ -295,10 +295,8 @@ fn run(
                     );
                     seeded = true;
                 } else {
-                    for (id, notice) in &current {
-                        if !known.contains_key(id) {
-                            publish_update(window, publish, Update::Added(notice.clone()));
-                        }
+                    for notice in added_in_order(&current, &known) {
+                        publish_update(window, publish, Update::Added(notice));
                     }
                     for id in known.keys() {
                         if !current.contains_key(id) {
@@ -328,6 +326,17 @@ fn run(
         let _ = listener.RemoveNotificationChanged(token);
     }
     Ok(())
+}
+
+fn added_in_order(current: &HashMap<u32, Notice>, known: &HashMap<u32, Notice>) -> Vec<Notice> {
+    let mut added: Vec<_> = current
+        .iter()
+        .filter(|(id, _)| !known.contains_key(id))
+        .map(|(_, notice)| notice.clone())
+        .collect();
+    // Toast IDs increase, and the queue uses the last added notice for each group.
+    added.sort_unstable_by_key(|notice| notice.id);
+    added
 }
 
 fn validate_notification_read<T>(
@@ -501,6 +510,34 @@ fn read_logo(display: &windows::ApplicationModel::AppDisplayInfo) -> Option<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_notices_are_published_in_ascending_id_order() {
+        let current: HashMap<_, _> = [9, 3, 7, 5]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    Notice {
+                        id,
+                        app_id: "chat".into(),
+                        app: "Chat".into(),
+                        title: String::new(),
+                        body: String::new(),
+                        logo: None,
+                    },
+                )
+            })
+            .collect();
+        let known = HashMap::from([(5, current[&5].clone())]);
+
+        let published_ids: Vec<_> = added_in_order(&current, &known)
+            .into_iter()
+            .map(|notice| notice.id)
+            .collect();
+
+        assert_eq!(published_ids, [3, 7, 9]);
+    }
 
     #[test]
     fn toast_fail_open_truncated_list_does_not_open_the_gate() {
