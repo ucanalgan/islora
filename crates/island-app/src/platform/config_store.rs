@@ -559,6 +559,14 @@ pub(crate) fn reload() -> ReloadOutcome {
     reload_folder(&STORE, config_folder())
 }
 
+/// Read the primary from disk, including while a locked update is in progress.
+pub(crate) fn read_primary() -> io::Result<String> {
+    let dir = ConfigDir::open(&config_folder()?).map_err(io::Error::from)?;
+    let mut file =
+        VerifiedFile::open(&dir, settings::PRIMARY_NAME.as_ref()).map_err(io::Error::from)?;
+    read_verified(&mut file)
+}
+
 fn read_locked(lock: &WriterLock, path: &Path) -> io::Result<String> {
     let name = path
         .file_name()
