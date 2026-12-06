@@ -347,7 +347,7 @@ impl Appearance {
 }
 impl SystemIndicators {
     pub fn suppress_native_osd(&self) -> bool {
-        self.suppress_native_osd.unwrap_or(false)
+        self.suppress_native_osd.unwrap_or(true)
     }
 }
 impl MusicPlayer {
@@ -571,6 +571,19 @@ pub fn reset_all(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_osd_suppression_is_on_unless_turned_off() {
+        let suppress = |text: &str| Settings::read(text).indicators.suppress_native_osd();
+        let disabled = "indicator_style = \"ring\"\nsuppress_native_osd = \"off\"\n";
+
+        assert!(suppress(""));
+        assert!(suppress("ui_density = \"minimal\"\n"));
+        assert!(!suppress(disabled));
+        let reset = reset_feature(disabled, Feature::SystemIndicators);
+        assert!(suppress(&reset));
+        assert!(suppress(&reset_all(disabled)));
+    }
+
     #[test]
     fn the_ear_pause_is_on_unless_turned_off() {
         let ear = |text: &str| Settings::read(text).music.airpods_ear_pause();

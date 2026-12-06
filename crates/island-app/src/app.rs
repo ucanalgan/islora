@@ -5266,11 +5266,10 @@ fn stored_visible_idle() -> bool {
 }
 
 fn stored_suppress_native_osd() -> bool {
-    config_store::text().is_some_and(|text| {
-        island_core::settings::Settings::read(&text)
-            .indicators
-            .suppress_native_osd()
-    })
+    let text = config_store::text().unwrap_or_default();
+    island_core::settings::Settings::read(&text)
+        .indicators
+        .suppress_native_osd()
 }
 
 fn stored_settings_theme() -> island_core::settings::SettingsTheme {
@@ -6201,6 +6200,12 @@ fn calendar_address() -> Option<String> {
 mod tests {
     use super::*;
     use crate::platform::config_migrate::FallbackReason;
+
+    #[test]
+    fn stored_native_osd_suppression_defaults_on_without_settings_text() {
+        assert!(config_store::text().is_none());
+        assert!(stored_suppress_native_osd());
+    }
 
     #[test]
     fn reload_refresh_or_refusal_keeps_current_report() {
