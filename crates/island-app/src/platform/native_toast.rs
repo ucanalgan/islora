@@ -4,21 +4,23 @@
 //! Design and safety invariants:
 //! - Never installs any hook or spawns a worker thread when disabled.
 //! - Uses an out-of-context `SetWinEventHook(EVENT_OBJECT_SHOW)` and
-//!   `ShowWindowAsync(SW_HIDE)` — no DLL injection, no DND, no Registry edits.
+//!   a worker running `ShowWindow(SW_HIDE)` to verify the visibility transition.
 //! - Matches only `ShellExperienceHost.exe` `Windows.UI.Core.CoreWindow` toast
 //!   banners positioned in the bottom-right notification corner (never full-height
 //!   Action Center / Quick Settings panels).
 //! - Notifies the `NotificationSource` immediately on match so unpackaged polling
 //!   refreshes in ~100-200 ms instead of waiting 5 seconds.
-//! - Performs a 50 ms post-hide check and automatically disables itself (fail-open)
-//!   after repeated hide failures.
+//! - Checks reader freshness every 50 ms on the hook thread and automatically
+//!   disables itself (fail-open) after repeated hide failures.
+//! - Only hides banners while the notification reader is healthy, and restores
+//!   hidden banners when suppression stops.
 //! - On exit or crash, Windows destroys the out-of-context hook automatically so
 //!   native Windows toasts immediately resume.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::cell::RefCell;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -33,53 +35,223 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_SHOW, GetClassNameW, GetMessageW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SHOW_WINDOW_CMD, SetTimer, ShowWindowAsync, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER,
+    PostThreadMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer, ShowWindow, ShowWindowAsync,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER,
 };
 use windows::core::{Error, PWSTR, Result};
 
-const MAX_HIDE_FAILURES: u8 = 3;
-const POST_HIDE_VERIFY_MS: u32 = 50;
+use crate::sources::notifications::ReaderHealth;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static SELF_DISABLED: AtomicBool = AtomicBool::new(false);
-static HIDE_FAILURES: AtomicU8 = AtomicU8::new(0);
-static WORKER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static PENDING_VERIFY_HWND: AtomicIsize = AtomicIsize::new(0);
-static PENDING_VERIFY_TIMER: AtomicIsize = AtomicIsize::new(0);
-static ON_TOAST: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+const MAX_HIDE_FAILURES: u8 = 3;
+const HEALTH_CHECK_MS: u32 = 50;
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(200);
+const MAX_HIDDEN_TOASTS: usize = 32;
+const RESTORE_EXEMPTION: Duration = Duration::from_secs(10);
+
+// A restore can outlive the hook that requested it when the setting is toggled.
+static RESTORED_TOASTS: Mutex<RestoreExemptions> = Mutex::new(RestoreExemptions(Vec::new()));
+
+thread_local! {
+    // Out-of-context events are delivered on the thread that installed the hook.
+    static TOAST_HOOK: RefCell<Option<ToastHook>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToastWindow {
+    hwnd: isize,
+    thread_id: u32,
+    process_id: u32,
+}
+
+impl ToastWindow {
+    fn from_hwnd(hwnd: HWND) -> Option<Self> {
+        let mut process_id = 0;
+        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+        (thread_id != 0).then_some(Self {
+            hwnd: hwnd.0 as isize,
+            thread_id,
+            process_id,
+        })
+    }
+
+    fn hwnd(self) -> HWND {
+        HWND(self.hwnd as _)
+    }
+
+    fn is_current(self) -> bool {
+        (unsafe { IsWindow(Some(self.hwnd())).as_bool() })
+            && Self::from_hwnd(self.hwnd()) == Some(self)
+    }
+
+    fn is_hidden(self) -> bool {
+        self.is_current() && !unsafe { IsWindowVisible(self.hwnd()).as_bool() }
+    }
+}
+
+#[derive(Default)]
+struct HiddenToasts {
+    closed: bool,
+    pending: Option<ToastWindow>,
+    hidden_by_us: Vec<ToastWindow>,
+}
+
+impl HiddenToasts {
+    fn begin(&mut self, window: ToastWindow) -> bool {
+        if self.closed || self.pending.is_some() {
+            return false;
+        }
+        self.pending = Some(window);
+        true
+    }
+
+    fn complete(
+        &mut self,
+        was_visible: bool,
+        mut is_hidden: impl FnMut(ToastWindow) -> bool,
+        show: impl FnMut(ToastWindow),
+    ) -> bool {
+        let Some(window) = self.pending.take() else {
+            return false;
+        };
+        let hidden = is_hidden(window);
+        if was_visible && hidden {
+            if !self.hidden_by_us.contains(&window) {
+                self.hidden_by_us.push(window);
+            }
+            if self.closed {
+                self.close(is_hidden, show);
+            }
+        }
+        hidden
+    }
+
+    fn forget_shown(&mut self, hwnd: isize) {
+        self.hidden_by_us.retain(|window| window.hwnd != hwnd);
+    }
+
+    fn close(
+        &mut self,
+        mut is_hidden: impl FnMut(ToastWindow) -> bool,
+        mut show: impl FnMut(ToastWindow),
+    ) {
+        self.closed = true;
+        for window in self.hidden_by_us.drain(..) {
+            if is_hidden(window) {
+                show(window);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RestoreExemptions(Vec<(ToastWindow, Instant)>);
+
+impl RestoreExemptions {
+    fn remember(&mut self, window: ToastWindow, now: Instant) {
+        self.0
+            .retain(|&(entry, deadline)| entry != window && deadline > now);
+        self.0.push((window, now + RESTORE_EXEMPTION));
+    }
+
+    fn consume_show(&mut self, window: ToastWindow, now: Instant) -> bool {
+        self.0.retain(|&(_, deadline)| deadline > now);
+        if let Some(index) = self.0.iter().position(|&(entry, _)| entry == window) {
+            self.0.swap_remove(index);
+            return true;
+        }
+        false
+    }
+}
+
+fn restore_window(window: ToastWindow) {
+    if let Ok(mut restored) = RESTORED_TOASTS.lock() {
+        restored.remember(window, Instant::now());
+    }
+    unsafe {
+        let _ = ShowWindowAsync(window.hwnd(), SW_SHOWNOACTIVATE);
+    }
+}
+
+struct Suppression {
+    health: Arc<ReaderHealth>,
+    reader_generation: u64,
+    hidden: Mutex<HiddenToasts>,
+    pending_drained: Condvar,
+}
+
+impl Suppression {
+    fn check_gate(&self, hidden: &mut HiddenToasts, exempt: bool) -> bool {
+        let reader_healthy = self.health.fresh_generation() == Some(self.reader_generation);
+        if !hidden.closed && !reader_healthy {
+            hidden.close(ToastWindow::is_hidden, restore_window);
+        }
+        should_hide(reader_healthy, !hidden.closed, exempt)
+    }
+
+    fn is_open(&self) -> bool {
+        self.hidden
+            .lock()
+            .is_ok_and(|mut hidden| self.check_gate(&mut hidden, false))
+    }
+
+    fn close(&self) {
+        if let Ok(mut hidden) = self.hidden.lock() {
+            hidden.close(ToastWindow::is_hidden, restore_window);
+        }
+    }
+
+    fn wait_for_pending(&self) {
+        if let Ok(hidden) = self.hidden.lock() {
+            drop(
+                self.pending_drained
+                    .wait_timeout_while(hidden, SHUTDOWN_WAIT, |hidden| hidden.pending.is_some()),
+            );
+        }
+    }
+}
+
+struct ToastHook {
+    suppression: Arc<Suppression>,
+    requests: mpsc::SyncSender<ToastWindow>,
+}
 
 pub struct NativeToast {
+    suppression: Arc<Suppression>,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
 impl NativeToast {
-    /// Starts the guarded toast banner watcher. `on_toast` is invoked whenever a
-    /// Windows toast banner is intercepted so `NotificationSource` can refresh
-    /// immediately instead of waiting for the 5-second poll interval.
-    pub fn start_guarded(on_toast: impl Fn() + Send + Sync + 'static) -> Result<Self> {
-        if let Ok(mut slot) = ON_TOAST.lock() {
-            *slot = Some(Box::new(on_toast));
-        }
-        ENABLED.store(true, Ordering::Relaxed);
-        SELF_DISABLED.store(false, Ordering::Relaxed);
-        HIDE_FAILURES.store(0, Ordering::Relaxed);
-
+    /// Watches for toast banners while the reader has a fresh list. Matching
+    /// banners trigger a reader refresh ahead of the normal poll interval.
+    pub fn start_guarded(
+        health: Arc<ReaderHealth>,
+        reader_generation: u64,
+        on_toast: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let suppression = Arc::new(Suppression {
+            health,
+            reader_generation,
+            hidden: Mutex::new(HiddenToasts::default()),
+            pending_drained: Condvar::new(),
+        });
+        let worker = Arc::clone(&suppression);
         let (ready, result) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("native-toast".into())
             .spawn(move || {
-                // SAFETY: `GetCurrentThreadId` and `PeekMessageW` initialize this
-                // thread's message queue before posting `WM_QUIT` on shutdown.
                 let thread_id = unsafe { GetCurrentThreadId() };
-                WORKER_THREAD_ID.store(thread_id, Ordering::Relaxed);
                 let mut message = MSG::default();
+                // Initialize the queue before a caller can post WM_QUIT.
                 unsafe {
                     let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
                 }
-                // SAFETY: Out-of-context WinEvent hook only observes `EVENT_OBJECT_SHOW`
-                // and calls `on_event` on this worker thread's message loop.
+                let timer = unsafe { SetTimer(None, 0, HEALTH_CHECK_MS, None) };
+                if timer == 0 {
+                    let _ = ready.send(Err(Error::from_thread()));
+                    return;
+                }
+                // SAFETY: The callback runs on this worker's message loop.
                 let hook = unsafe {
                     SetWinEventHook(
                         EVENT_OBJECT_SHOW,
@@ -92,71 +264,86 @@ impl NativeToast {
                     )
                 };
                 if hook.is_invalid() {
-                    WORKER_THREAD_ID.store(0, Ordering::Relaxed);
-                    let _ = ready.send(Err(Error::from_thread()));
+                    let error = Error::from_thread();
+                    unsafe {
+                        let _ = KillTimer(None, timer);
+                    }
+                    let _ = ready.send(Err(error));
                     return;
                 }
-                let _ = ready.send(Ok(thread_id));
+                let (requests, inbox) = mpsc::sync_channel(MAX_HIDDEN_TOASTS);
+                let hide_worker = Arc::clone(&worker);
+                // A synchronous hide can wait on ShellExperienceHost. Keep it
+                // off the hook's watchdog loop so it can finish during teardown.
+                let started = std::thread::Builder::new()
+                    .name("native-toast-hide".into())
+                    .spawn(move || run_hides(hide_worker, inbox, on_toast));
+                match started {
+                    Ok(_hide_thread) => {
+                        TOAST_HOOK.with(|slot| {
+                            slot.replace(Some(ToastHook {
+                                suppression: Arc::clone(&worker),
+                                requests,
+                            }));
+                        });
+                        if ready.send(Ok(thread_id)).is_ok() {
+                            while worker.is_open()
+                                && unsafe { GetMessageW(&mut message, None, 0, 0).0 } > 0
+                            {
+                                if message.message != WM_TIMER || message.wParam.0 != timer {
+                                    unsafe {
+                                        let _ = TranslateMessage(&message);
+                                        DispatchMessageW(&message);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(Error::new(
+                            E_FAIL,
+                            format!("native toast hide worker failed: {error}"),
+                        )));
+                    }
+                }
+                worker.close();
+                TOAST_HOOK.with(|slot| {
+                    slot.replace(None);
+                });
                 unsafe {
-                    loop {
-                        let status = GetMessageW(&mut message, None, 0, 0).0;
-                        if status <= 0 {
-                            break;
-                        }
-                        if message.message == WM_TIMER {
-                            let timer_id = PENDING_VERIFY_TIMER.swap(0, Ordering::Relaxed);
-                            if timer_id != 0 {
-                                let _ = KillTimer(None, timer_id as usize);
-                            }
-                            let raw_hwnd = PENDING_VERIFY_HWND.swap(0, Ordering::Relaxed);
-                            if raw_hwnd != 0 {
-                                let hwnd = HWND(raw_hwnd as _);
-                                let hidden = !IsWindow(Some(hwnd)).as_bool()
-                                    || !IsWindowVisible(hwnd).as_bool();
-                                record_hide_outcome(hidden);
-                            }
-                            continue;
-                        }
-                        let _ = TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                    }
-                    let timer_id = PENDING_VERIFY_TIMER.swap(0, Ordering::Relaxed);
-                    if timer_id != 0 {
-                        let _ = KillTimer(None, timer_id as usize);
-                    }
-                    PENDING_VERIFY_HWND.store(0, Ordering::Relaxed);
-                    WORKER_THREAD_ID.store(0, Ordering::Relaxed);
+                    let _ = KillTimer(None, timer);
                     let _ = UnhookWinEvent(hook);
                 }
+                // The hide worker retains the shared state if ShowWindow outlasts this wait.
+                worker.wait_for_pending();
             })
             .map_err(|error| Error::new(E_FAIL, format!("native toast worker failed: {error}")))?;
 
         match result.recv() {
             Ok(Ok(thread_id)) => Ok(Self {
+                suppression,
                 thread_id,
                 thread: Some(thread),
             }),
-            Ok(Err(error)) => {
+            outcome => {
                 let _ = thread.join();
-                ENABLED.store(false, Ordering::Relaxed);
-                Err(error)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                ENABLED.store(false, Ordering::Relaxed);
-                Err(Error::new(E_FAIL, "native toast worker stopped early"))
+                Err(outcome
+                    .ok()
+                    .and_then(Result::err)
+                    .unwrap_or_else(|| Error::new(E_FAIL, "native toast worker stopped early")))
             }
         }
+    }
+
+    pub fn reader_generation(&self) -> u64 {
+        self.suppression.reader_generation
     }
 }
 
 impl Drop for NativeToast {
     fn drop(&mut self) {
-        ENABLED.store(false, Ordering::Relaxed);
-        if let Ok(mut slot) = ON_TOAST.lock() {
-            *slot = None;
-        }
-        // SAFETY: `self.thread_id` belongs to the worker thread created in `start_guarded`.
+        self.suppression.close();
+        // SAFETY: The hook thread initialized its queue before returning its ID.
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
@@ -166,18 +353,68 @@ impl Drop for NativeToast {
     }
 }
 
-fn record_hide_outcome(hidden: bool) {
+fn should_hide(reader_healthy: bool, suppression_enabled: bool, exempt: bool) -> bool {
+    reader_healthy && suppression_enabled && !exempt
+}
+
+fn reached_hide_failure_limit(failures: &mut u8, hidden: bool) -> bool {
     if hidden {
-        HIDE_FAILURES.store(0, Ordering::Relaxed);
-        return;
+        *failures = 0;
+    } else {
+        *failures += 1;
     }
-    let failures = HIDE_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-    if failures >= MAX_HIDE_FAILURES {
-        ENABLED.store(false, Ordering::Relaxed);
-        SELF_DISABLED.store(true, Ordering::Relaxed);
-        eprintln!(
-            "native toast suppression disabled itself after {failures} consecutive failed hides (fail-open)"
-        );
+    *failures >= MAX_HIDE_FAILURES
+}
+
+fn run_hides(
+    suppression: Arc<Suppression>,
+    inbox: mpsc::Receiver<ToastWindow>,
+    on_toast: impl Fn(),
+) {
+    let mut failures = 0;
+    for window in inbox {
+        if !suppression.is_open() {
+            break;
+        }
+        let hwnd = window.hwnd();
+        if !unsafe { is_toast_banner(hwnd) } {
+            continue;
+        }
+        on_toast();
+        let Ok(mut tracked) = suppression.hidden.lock() else {
+            return;
+        };
+        tracked.hidden_by_us.retain(|window| window.is_hidden());
+        if tracked.hidden_by_us.len() >= MAX_HIDDEN_TOASTS
+            || !window.is_current()
+            || !unsafe { IsWindowVisible(hwnd).as_bool() }
+            || !suppression.check_gate(&mut tracked, false)
+            || !tracked.begin(window)
+        {
+            continue;
+        }
+        drop(tracked);
+
+        // ShowWindow completes on the target thread and reports prior visibility.
+        let was_visible = unsafe { ShowWindow(hwnd, SW_HIDE).as_bool() };
+        let Ok(mut tracked) = suppression.hidden.lock() else {
+            return;
+        };
+        suppression.check_gate(&mut tracked, false);
+        let is_hidden = tracked.complete(was_visible, ToastWindow::is_hidden, restore_window);
+        suppression.pending_drained.notify_all();
+        drop(tracked);
+
+        if !is_hidden && window.is_current() && reached_hide_failure_limit(&mut failures, false) {
+            suppression.close();
+            eprintln!(
+                "native toast suppression disabled itself after {failures} consecutive failed hides (fail-open)"
+            );
+            break;
+        }
+        if was_visible && is_hidden {
+            reached_hide_failure_limit(&mut failures, true);
+        }
     }
 }
 
@@ -190,38 +427,32 @@ unsafe extern "system" fn on_event(
     _thread: u32,
     _time: u32,
 ) {
-    if object_id != 0 || child_id != 0 || !ENABLED.load(Ordering::Relaxed) {
+    if object_id != 0 || child_id != 0 {
         return;
     }
-    if unsafe { !is_toast_banner(hwnd) } {
-        return;
-    }
-    if let Ok(slot) = ON_TOAST.lock()
-        && let Some(callback) = slot.as_ref()
-    {
-        callback();
-    }
-    unsafe {
-        let _ = ShowWindowAsync(hwnd, SHOW_WINDOW_CMD(0)); // SW_HIDE
-        schedule_post_hide_verify(hwnd);
-    }
-}
-
-unsafe fn schedule_post_hide_verify(hwnd: HWND) {
-    if WORKER_THREAD_ID.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let old = PENDING_VERIFY_TIMER.swap(0, Ordering::Relaxed);
-    if old != 0 {
-        unsafe {
-            let _ = KillTimer(None, old as usize);
+    TOAST_HOOK.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else {
+            return;
+        };
+        let Some(hook) = slot.as_ref() else {
+            return;
+        };
+        let Ok(mut hidden) = hook.suppression.hidden.lock() else {
+            return;
+        };
+        hidden.forget_shown(hwnd.0 as isize);
+        let Some(window) = ToastWindow::from_hwnd(hwnd) else {
+            return;
+        };
+        let exempt = RESTORED_TOASTS
+            .lock()
+            .is_ok_and(|mut restored| restored.consume_show(window, Instant::now()));
+        let can_hide = hook.suppression.check_gate(&mut hidden, exempt);
+        drop(hidden);
+        if can_hide && unsafe { is_toast_banner(hwnd) } {
+            let _ = hook.requests.try_send(window);
         }
-    }
-    PENDING_VERIFY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-    let timer = unsafe { SetTimer(None, 0, POST_HIDE_VERIFY_MS, None) };
-    if timer != 0 {
-        PENDING_VERIFY_TIMER.store(timer as isize, Ordering::Relaxed);
-    }
+    });
 }
 
 unsafe fn is_toast_banner(hwnd: HWND) -> bool {
@@ -305,6 +536,116 @@ fn toast_banner_geometry(rect: RECT, work: RECT, dpi: u32) -> bool {
 mod tests {
     use super::*;
 
+    fn window(hwnd: isize) -> ToastWindow {
+        ToastWindow {
+            hwnd,
+            thread_id: 1,
+            process_id: 1,
+        }
+    }
+
+    #[test]
+    fn toast_fail_open_hide_decision_requires_health_suppression_and_no_exemption() {
+        assert!(!should_hide(false, true, false), "unhealthy reader");
+        assert!(
+            should_hide(true, true, false),
+            "healthy reader with suppression"
+        );
+        assert!(!should_hide(true, false, false), "suppression off");
+        assert!(!should_hide(true, true, true), "restored window exemption");
+    }
+
+    #[test]
+    fn toast_fail_open_new_show_invalidates_previous_hide() {
+        let mut hidden = HiddenToasts::default();
+        let shown_again = window(1);
+        let still_hidden = window(2);
+        for window in [shown_again, still_hidden] {
+            assert!(hidden.begin(window));
+            hidden.complete(true, |_| true, |_| panic!("gate is open"));
+        }
+
+        hidden.forget_shown(shown_again.hwnd);
+        let mut restored = Vec::new();
+        hidden.close(|_| true, |window| restored.push(window));
+        assert_eq!(restored, [still_hidden]);
+    }
+
+    #[test]
+    fn toast_fail_open_already_hidden_window_is_not_recorded() {
+        let mut hidden = HiddenToasts::default();
+        assert!(hidden.begin(window(1)));
+
+        hidden.complete(false, |_| true, |_| panic!("Windows hid this window"));
+        hidden.close(|_| true, |_| panic!("Windows hid this window"));
+        assert!(hidden.pending.is_none());
+        assert!(hidden.hidden_by_us.is_empty());
+    }
+
+    #[test]
+    fn toast_fail_open_restores_only_verified_hides() {
+        let mut hidden = HiddenToasts::default();
+        for (hwnd, was_visible, is_hidden) in [
+            (1, true, true),
+            (2, false, true), // Already hidden by Windows.
+            (3, true, false), // Hide did not take effect.
+            (4, true, true),  // Later closed by Windows.
+            (1, true, true),
+        ] {
+            assert!(hidden.begin(window(hwnd)));
+            hidden.complete(was_visible, |_| is_hidden, |_| panic!("gate is open"));
+        }
+
+        let mut checked = Vec::new();
+        let mut restored = Vec::new();
+        hidden.close(
+            |window| {
+                checked.push(window);
+                window.hwnd != 4
+            },
+            |window| restored.push(window),
+        );
+        assert_eq!(checked, [window(1), window(4)]);
+        assert_eq!(restored, [window(1)]);
+        assert!(hidden.hidden_by_us.is_empty());
+    }
+
+    #[test]
+    fn toast_fail_open_close_waits_for_pending_hide_confirmation() {
+        let mut hidden = HiddenToasts::default();
+        let pending = window(1);
+        assert!(hidden.begin(pending));
+
+        hidden.close(
+            |_| panic!("pending windows cannot be restored yet"),
+            |_| panic!("the hide has not completed"),
+        );
+        assert_eq!(hidden.pending, Some(pending));
+        assert!(!hidden.begin(window(2)));
+
+        let mut restored = Vec::new();
+        hidden.complete(true, |_| true, |window| restored.push(window));
+        assert_eq!(restored, [pending]);
+        assert!(hidden.pending.is_none());
+        assert!(hidden.hidden_by_us.is_empty());
+    }
+
+    #[test]
+    fn toast_fail_open_restored_window_skips_its_next_show() {
+        let mut restored = RestoreExemptions::default();
+        let now = Instant::now();
+        let other = window(2);
+        let window = window(1);
+        restored.remember(window, now);
+
+        assert!(!restored.consume_show(other, now));
+        assert!(restored.consume_show(window, now));
+        assert!(!restored.consume_show(window, now));
+
+        restored.remember(window, now);
+        assert!(!restored.consume_show(window, now + RESTORE_EXEMPTION));
+    }
+
     #[test]
     fn matches_bottom_right_toast_and_rejects_full_height_action_center() {
         for dpi in [96, 120, 144, 192] {
@@ -345,22 +686,13 @@ mod tests {
 
     #[test]
     fn repeated_hide_failures_self_disable_fail_open() {
-        ENABLED.store(true, Ordering::Relaxed);
-        SELF_DISABLED.store(false, Ordering::Relaxed);
-        HIDE_FAILURES.store(0, Ordering::Relaxed);
+        let mut failures = 0;
 
-        record_hide_outcome(false);
-        record_hide_outcome(false);
-        assert!(ENABLED.load(Ordering::Relaxed));
-        record_hide_outcome(true);
-        record_hide_outcome(false);
-        record_hide_outcome(false);
-        assert!(ENABLED.load(Ordering::Relaxed));
-        record_hide_outcome(false);
-        assert!(!ENABLED.load(Ordering::Relaxed));
-        assert!(SELF_DISABLED.load(Ordering::Relaxed));
-
-        SELF_DISABLED.store(false, Ordering::Relaxed);
-        HIDE_FAILURES.store(0, Ordering::Relaxed);
+        assert!(!reached_hide_failure_limit(&mut failures, false));
+        assert!(!reached_hide_failure_limit(&mut failures, false));
+        assert!(!reached_hide_failure_limit(&mut failures, true));
+        assert!(!reached_hide_failure_limit(&mut failures, false));
+        assert!(!reached_hide_failure_limit(&mut failures, false));
+        assert!(reached_hide_failure_limit(&mut failures, false));
     }
 }

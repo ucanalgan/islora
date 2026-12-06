@@ -5,9 +5,9 @@
 //! stays active while Windows notifications are enabled.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use island_core::notifications::Notice;
 use windows::Foundation::{Size, TypedEventHandler};
@@ -18,7 +18,7 @@ use windows::UI::Notifications::Management::{
 use windows::UI::Notifications::{
     KnownNotificationBindings, NotificationBinding, NotificationKinds, UserNotification,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, NTSTATUS, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, NTSTATUS, S_OK, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::Shell::{
@@ -26,10 +26,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{Result, s};
+use windows_collections::IVectorView;
 use windows_future::{AsyncOperationCompletedHandler, AsyncStatus};
 
 pub const MSG_NOTIFICATIONS: u32 = WM_APP + 25;
 const CHECK_EVERY: Duration = Duration::from_secs(5);
+const READER_FRESH_FOR: Duration = CHECK_EVERY.saturating_mul(3);
 const MAX_LOGO_BYTES: u64 = 256 * 1024;
 const MAX_CACHED_NOTICES: usize = 128;
 /// Windows 11 WNF state name for Quiet Hours / Do Not Disturb active profile.
@@ -43,8 +45,111 @@ enum Signal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
     Ok,
+    AccessUnspecified,
     AccessDenied,
+    ReadFailed,
     WorkerFailed,
+}
+
+#[derive(Default)]
+enum ReaderStatus {
+    #[default]
+    Unavailable,
+    Allowed {
+        last_read: Instant,
+    },
+    Stopped,
+}
+
+#[derive(Default)]
+struct ReaderState {
+    status: ReaderStatus,
+    generation: u64,
+}
+
+impl ReaderState {
+    fn fresh_generation(&self, now: Instant) -> Option<u64> {
+        match self.status {
+            ReaderStatus::Allowed { last_read }
+                if now.saturating_duration_since(last_read) < READER_FRESH_FOR =>
+            {
+                Some(self.generation)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ReaderHealth(Mutex<ReaderState>);
+
+impl ReaderHealth {
+    pub fn fresh_generation(&self) -> Option<u64> {
+        let state = self.0.lock().ok()?;
+        state.fresh_generation(Instant::now())
+    }
+
+    fn report(&self, health: Health, observed_at: Instant) -> Option<u64> {
+        let mut state = self.0.lock().ok()?;
+        if matches!(state.status, ReaderStatus::Stopped) {
+            return None;
+        }
+        let now = Instant::now();
+        // A recovery must not extend a prior suppression period across a gap in coverage.
+        if matches!(state.status, ReaderStatus::Allowed { .. })
+            && (health != Health::Ok || state.fresh_generation(now).is_none())
+        {
+            state.generation += 1;
+        }
+        state.status = if health == Health::Ok {
+            ReaderStatus::Allowed {
+                last_read: observed_at,
+            }
+        } else {
+            ReaderStatus::Unavailable
+        };
+        Some(state.generation)
+    }
+
+    fn stop(&self) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+        !matches!(
+            std::mem::replace(&mut state.status, ReaderStatus::Stopped),
+            ReaderStatus::Stopped
+        )
+    }
+}
+
+struct WorkerHealth<'a> {
+    window: isize,
+    publish: &'a Sender<Update>,
+    gate: &'a ReaderHealth,
+    last_reported: Option<(Health, u64)>,
+}
+
+impl WorkerHealth<'_> {
+    fn report(&mut self, health: Health, observed_at: Instant) {
+        if let Some(generation) = self.gate.report(health, observed_at)
+            && self.last_reported != Some((health, generation))
+        {
+            self.last_reported = Some((health, generation));
+            publish_update(self.window, self.publish, Update::Health(health));
+        }
+    }
+}
+
+impl Drop for WorkerHealth<'_> {
+    fn drop(&mut self) {
+        if self.gate.stop() {
+            publish_update(
+                self.window,
+                self.publish,
+                Update::Health(Health::WorkerFailed),
+            );
+        }
+    }
 }
 
 pub enum Update {
@@ -58,6 +163,7 @@ pub enum Update {
 pub struct NotificationSource {
     signals: Sender<Signal>,
     updates: Receiver<Update>,
+    reader_health: Arc<ReaderHealth>,
 }
 
 impl NotificationSource {
@@ -65,20 +171,37 @@ impl NotificationSource {
         let (signals, inbox) = mpsc::channel();
         let (publish, updates) = mpsc::channel();
         let worker_signals = signals.clone();
+        let reader_health = Arc::new(ReaderHealth::default());
+        let worker_gate = Arc::clone(&reader_health);
         let window = hwnd.0 as isize;
         std::thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
-                if let Err(error) = run(window, inbox, worker_signals, &publish) {
+                let mut health = WorkerHealth {
+                    window,
+                    publish: &publish,
+                    gate: &worker_gate,
+                    last_reported: None,
+                };
+                let result = run(inbox, worker_signals, &mut health);
+                drop(health);
+                if let Err(error) = result {
                     eprintln!("notification source stopped: {error}");
-                    publish_update(window, &publish, Update::Health(Health::WorkerFailed));
                 }
             })?;
-        Ok(Self { signals, updates })
+        Ok(Self {
+            signals,
+            updates,
+            reader_health,
+        })
     }
 
     pub fn updates(&self) -> impl Iterator<Item = Update> + '_ {
         self.updates.try_iter()
+    }
+
+    pub fn reader_health(&self) -> &Arc<ReaderHealth> {
+        &self.reader_health
     }
 
     /// Returns a thread-safe trigger that wakes the notification worker
@@ -111,16 +234,18 @@ impl NotificationSource {
 
 impl Drop for NotificationSource {
     fn drop(&mut self) {
+        self.reader_health.stop();
         let _ = self.signals.send(Signal::Stop);
     }
 }
 
 fn run(
-    window: isize,
     inbox: Receiver<Signal>,
     signals: Sender<Signal>,
-    publish: &Sender<Update>,
+    health: &mut WorkerHealth<'_>,
 ) -> Result<()> {
+    let window = health.window;
+    let publish = health.publish;
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let listener = UserNotificationListener::Current()?;
     let token = listener
@@ -131,7 +256,6 @@ fn run(
         .ok();
     let mut known = HashMap::<u32, Notice>::new();
     let mut seeded = false;
-    let mut last_health: Option<Health> = None;
     let mut last_dnd: Option<bool> = None;
     loop {
         let dnd = is_windows_dnd();
@@ -139,27 +263,30 @@ fn run(
             last_dnd = Some(dnd);
             publish_update(window, publish, Update::Dnd(dnd));
         }
-        let status = listener.GetAccessStatus()?;
-        if status == UserNotificationListenerAccessStatus::Allowed {
-            if last_health != Some(Health::Ok) {
-                last_health = Some(Health::Ok);
-                publish_update(window, publish, Update::Health(Health::Ok));
-            }
-            if let Ok(list) = listener
+        let mut status = listener.GetAccessStatus()?;
+        let read = if status == UserNotificationListenerAccessStatus::Allowed {
+            let list = listener
                 .GetNotificationsAsync(NotificationKinds::Toast)?
-                .join()
-            {
-                let mut current = HashMap::new();
-                for item in list {
-                    if current.len() >= MAX_CACHED_NOTICES {
-                        break;
-                    }
-                    if let Ok(id) = item.Id()
-                        && let Some(notice) = known.get(&id).cloned().or_else(|| read_notice(&item))
-                    {
-                        current.insert(id, notice);
-                    }
-                }
+                .join();
+            let read_at = Instant::now();
+            // A revoked listener can return an empty list without a read error.
+            status = listener.GetAccessStatus()?;
+            list.ok().map(|list| (list, read_at))
+        } else {
+            None
+        };
+        let read = validate_notification_read(status, read).and_then(|(list, read_at)| {
+            let size = list.Size().map_err(|_| Health::ReadFailed)?;
+            let poll_health = list_health(size);
+            if poll_health != Health::Ok {
+                health.report(poll_health, read_at);
+            }
+            read_notices(&list, size, &known)
+                .map(|current| (current, read_at, poll_health))
+                .map_err(|_| Health::ReadFailed)
+        });
+        match read {
+            Ok((current, read_at, poll_health)) => {
                 if !seeded {
                     publish_update(
                         window,
@@ -180,16 +307,17 @@ fn run(
                     }
                 }
                 known = current;
+                if poll_health == Health::Ok {
+                    health.report(poll_health, read_at);
+                }
             }
-        } else {
-            if status == UserNotificationListenerAccessStatus::Denied
-                && last_health != Some(Health::AccessDenied)
-            {
-                last_health = Some(Health::AccessDenied);
-                publish_update(window, publish, Update::Health(Health::AccessDenied));
+            Err(failure) => {
+                health.report(failure, Instant::now());
+                if matches!(failure, Health::AccessDenied | Health::AccessUnspecified) {
+                    known.clear();
+                    seeded = false;
+                }
             }
-            known.clear();
-            seeded = false;
         }
         match inbox.recv_timeout(CHECK_EVERY) {
             Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => break,
@@ -200,6 +328,17 @@ fn run(
         let _ = listener.RemoveNotificationChanged(token);
     }
     Ok(())
+}
+
+fn validate_notification_read<T>(
+    access: UserNotificationListenerAccessStatus,
+    list: Option<T>,
+) -> std::result::Result<T, Health> {
+    match access {
+        UserNotificationListenerAccessStatus::Allowed => list.ok_or(Health::ReadFailed),
+        UserNotificationListenerAccessStatus::Denied => Err(Health::AccessDenied),
+        _ => Err(Health::AccessUnspecified),
+    }
 }
 
 /// Hybrid Windows Do Not Disturb check:
@@ -259,35 +398,63 @@ fn publish_update(window: isize, sender: &Sender<Update>, update: Update) {
     }
 }
 
-fn read_notice(item: &UserNotification) -> Option<Notice> {
-    let app_info = item.AppInfo().ok()?;
+fn list_health(size: u32) -> Health {
+    if size as usize > MAX_CACHED_NOTICES {
+        Health::ReadFailed
+    } else {
+        Health::Ok
+    }
+}
+
+fn read_notices(
+    list: &IVectorView<UserNotification>,
+    size: u32,
+    known: &HashMap<u32, Notice>,
+) -> Result<HashMap<u32, Notice>> {
+    let mut current = HashMap::new();
+    for index in 0..size {
+        if current.len() >= MAX_CACHED_NOTICES {
+            break;
+        }
+        let item = list.GetAt(index)?;
+        let id = item.Id()?;
+        let notice = match known.get(&id) {
+            Some(notice) => notice.clone(),
+            None => read_notice(&item, id)?,
+        };
+        current.insert(id, notice);
+    }
+    Ok(current)
+}
+
+fn read_notice(item: &UserNotification, id: u32) -> Result<Notice> {
+    let app_info = item.AppInfo()?;
     let display = app_info.DisplayInfo().ok();
-    let visual = item.Notification().ok()?.Visual().ok()?;
-    let generic = KnownNotificationBindings::ToastGeneric()
-        .ok()
-        .and_then(|name| visual.GetBinding(&name).ok())
-        .and_then(|binding| binding_texts(&binding));
-    let texts = generic
-        .filter(|texts| !texts.is_empty())
-        .or_else(|| {
-            visual
-                .Bindings()
-                .ok()?
-                .into_iter()
-                .filter_map(|binding| binding_texts(&binding))
-                .find(|texts| !texts.is_empty())
-        })
-        .unwrap_or_default();
+    let visual = item.Notification()?.Visual()?;
+    let mut texts = match visual.GetBinding(&KnownNotificationBindings::ToastGeneric()?) {
+        Ok(binding) => binding_texts(&binding)?,
+        // WinRT returns null for a missing binding. windows-rs projects null as Err(S_OK).
+        Err(error) if error.code() == S_OK => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    if texts.is_empty() {
+        let bindings = visual.Bindings()?;
+        for index in 0..bindings.Size()? {
+            texts = binding_texts(&bindings.GetAt(index)?)?;
+            if !texts.is_empty() {
+                break;
+            }
+        }
+    }
     let app = display
         .as_ref()
         .and_then(|display| display.DisplayName().ok())
         .map_or_else(|| "Windows".to_owned(), |name| name.to_string());
-    Some(Notice {
-        id: item.Id().ok()?,
+    Ok(Notice {
+        id,
         app_id: app_info
             .AppUserModelId()
-            .or_else(|_| app_info.Id())
-            .ok()?
+            .or_else(|_| app_info.Id())?
             .to_string(),
         app,
         title: texts.first().cloned().unwrap_or_default(),
@@ -300,16 +467,16 @@ fn read_notice(item: &UserNotification) -> Option<Notice> {
     })
 }
 
-fn binding_texts(binding: &NotificationBinding) -> Option<Vec<String>> {
-    Some(
-        binding
-            .GetTextElements()
-            .ok()?
-            .into_iter()
-            .filter_map(|text| text.Text().ok().map(|value| value.to_string()))
-            .filter(|text| !text.trim().is_empty())
-            .collect(),
-    )
+fn binding_texts(binding: &NotificationBinding) -> Result<Vec<String>> {
+    let elements = binding.GetTextElements()?;
+    let mut texts = Vec::new();
+    for index in 0..elements.Size()? {
+        let text = elements.GetAt(index)?.Text()?.to_string();
+        if !text.trim().is_empty() {
+            texts.push(text);
+        }
+    }
+    Ok(texts)
 }
 
 fn read_logo(display: &windows::ApplicationModel::AppDisplayInfo) -> Option<Arc<[u8]>> {
@@ -329,4 +496,105 @@ fn read_logo(display: &windows::ApplicationModel::AppDisplayInfo) -> Option<Arc<
     let mut bytes = vec![0; size as usize];
     reader.ReadBytes(&mut bytes).ok()?;
     Some(bytes.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_fail_open_truncated_list_does_not_open_the_gate() {
+        let gate = ReaderHealth::default();
+        let now = Instant::now();
+        let limit = MAX_CACHED_NOTICES as u32;
+
+        gate.report(list_health(limit + 1), now);
+        assert!(gate.fresh_generation().is_none());
+
+        gate.report(list_health(limit), now);
+        assert!(gate.fresh_generation().is_some());
+
+        gate.report(list_health(limit + 1), now);
+        assert!(gate.fresh_generation().is_none());
+    }
+
+    #[test]
+    fn toast_fail_open_unreadable_item_fails_the_list_read() {
+        let unreadable = IVectorView::<UserNotification>::from(vec![None]);
+        let empty = IVectorView::<UserNotification>::from(Vec::new());
+        let known = HashMap::new();
+
+        assert!(read_notices(&unreadable, 1, &known).is_err());
+        assert!(read_notices(&empty, 0, &known).unwrap().is_empty());
+    }
+
+    #[test]
+    fn toast_fail_open_read_with_revoked_access_closes_the_gate() {
+        for (access, failure) in [
+            (
+                UserNotificationListenerAccessStatus::Denied,
+                Health::AccessDenied,
+            ),
+            (
+                UserNotificationListenerAccessStatus::Unspecified,
+                Health::AccessUnspecified,
+            ),
+        ] {
+            let now = Instant::now();
+            let reader = ReaderHealth::default();
+            assert!(reader.report(Health::Ok, now).is_some());
+            assert!(reader.fresh_generation().is_some());
+
+            let read = validate_notification_read(access, Some(Vec::<u32>::new()));
+            assert_eq!(read, Err(failure));
+            assert!(reader.report(read.unwrap_err(), now).is_some());
+            assert!(reader.fresh_generation().is_none());
+        }
+    }
+
+    #[test]
+    fn toast_fail_open_stale_reader_closes_the_gate() {
+        let health = ReaderHealth::default();
+        let now = Instant::now();
+        let mut state = health.0.lock().unwrap();
+        state.status = ReaderStatus::Allowed { last_read: now };
+        assert_eq!(state.fresh_generation(now), Some(0));
+        assert_eq!(
+            state.fresh_generation(now + READER_FRESH_FOR - Duration::from_millis(1)),
+            Some(0)
+        );
+        assert_eq!(state.fresh_generation(now + READER_FRESH_FOR), None);
+
+        state.status = ReaderStatus::Allowed {
+            last_read: now - READER_FRESH_FOR,
+        };
+        drop(state);
+        assert_eq!(health.report(Health::Ok, Instant::now()), Some(1));
+        assert_eq!(health.fresh_generation(), Some(1));
+    }
+
+    #[test]
+    fn toast_fail_open_reader_health_requires_a_successful_list_read() {
+        let health = ReaderHealth::default();
+        assert!(health.fresh_generation().is_none());
+
+        for failure in [
+            Health::AccessUnspecified,
+            Health::AccessDenied,
+            Health::ReadFailed,
+        ] {
+            assert!(health.report(failure, Instant::now()).is_some());
+            assert!(health.fresh_generation().is_none());
+            assert!(health.report(Health::Ok, Instant::now()).is_some());
+            assert!(health.fresh_generation().is_some());
+            assert!(health.report(failure, Instant::now()).is_some());
+            assert!(health.fresh_generation().is_none());
+        }
+
+        assert!(health.report(Health::Ok, Instant::now()).is_some());
+        assert!(health.stop());
+        assert!(health.fresh_generation().is_none());
+        assert!(health.report(Health::Ok, Instant::now()).is_none());
+        assert!(health.fresh_generation().is_none());
+    }
 }
