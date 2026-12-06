@@ -374,7 +374,7 @@ struct Device {
 
 impl Device {
     fn battery_indicator(self, names: &HashMap<String, Known>, percent: u8) -> Option<Indicator> {
-        is_current(names, &self.id, self.generation).then(|| Indicator::BluetoothBattery {
+        is_current(names, &self.id, self.generation).then_some(Indicator::BluetoothBattery {
             name: self.name,
             percent,
         })
