@@ -4,7 +4,7 @@
 //! package identity (MSIX). For an unpackaged `.exe`, a 5-second bounded poll
 //! stays active while Windows notifications are enabled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use windows::UI::Notifications::Management::{
 use windows::UI::Notifications::{
     KnownNotificationBindings, NotificationBinding, NotificationKinds, UserNotification,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, NTSTATUS, S_OK, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, NTSTATUS, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::Shell::{
@@ -269,42 +269,27 @@ fn run(
                 .GetNotificationsAsync(NotificationKinds::Toast)?
                 .join();
             let read_at = Instant::now();
+            let poll = list.and_then(|list| {
+                let size = list.Size()?;
+                if list_health(size) == Health::ReadFailed {
+                    health.report(Health::ReadFailed, read_at);
+                }
+                Ok(read_notices(&list, size, &known, || {
+                    health.report(Health::ReadFailed, read_at);
+                }))
+            });
             // A revoked listener can return an empty list without a read error.
             status = listener.GetAccessStatus()?;
-            list.ok().map(|list| (list, read_at))
+            poll.ok().map(|poll| (poll, read_at))
         } else {
             None
         };
-        let read = validate_notification_read(status, read).and_then(|(list, read_at)| {
-            let size = list.Size().map_err(|_| Health::ReadFailed)?;
-            let poll_health = list_health(size);
-            if poll_health != Health::Ok {
-                health.report(poll_health, read_at);
-            }
-            read_notices(&list, size, &known)
-                .map(|current| (current, read_at, poll_health))
-                .map_err(|_| Health::ReadFailed)
-        });
-        match read {
-            Ok((current, read_at, poll_health)) => {
-                if !seeded {
-                    publish_update(
-                        window,
-                        publish,
-                        Update::Seed(current.keys().copied().collect()),
-                    );
-                    seeded = true;
-                } else {
-                    for notice in added_in_order(&current, &known) {
-                        publish_update(window, publish, Update::Added(notice));
-                    }
-                    for id in known.keys() {
-                        if !current.contains_key(id) {
-                            publish_update(window, publish, Update::Removed(*id));
-                        }
-                    }
-                }
-                known = current;
+        match validate_notification_read(status, read) {
+            Ok((poll, read_at)) => {
+                let poll_health = poll.health();
+                poll.apply(&mut known, &mut seeded, |update| {
+                    publish_update(window, publish, update);
+                });
                 if poll_health == Health::Ok {
                     health.report(poll_health, read_at);
                 }
@@ -415,46 +400,137 @@ fn list_health(size: u32) -> Health {
     }
 }
 
+struct NoticePoll {
+    readable: HashMap<u32, Notice>,
+    seen_ids: HashSet<u32>,
+    all_ids_read: bool,
+    complete: bool,
+}
+
+impl NoticePoll {
+    fn health(&self) -> Health {
+        if self.complete {
+            Health::Ok
+        } else {
+            Health::ReadFailed
+        }
+    }
+
+    fn apply(
+        self,
+        known: &mut HashMap<u32, Notice>,
+        seeded: &mut bool,
+        mut publish: impl FnMut(Update),
+    ) {
+        if *seeded {
+            for notice in added_in_order(&self.readable, known) {
+                publish(Update::Added(notice));
+            }
+            // An unreadable ID can account for a missing cached ID.
+            if self.all_ids_read {
+                known.retain(|id, _| {
+                    let present = self.seen_ids.contains(id);
+                    if !present {
+                        publish(Update::Removed(*id));
+                    }
+                    present
+                });
+            }
+        } else {
+            publish(Update::Seed(self.readable.keys().copied().collect()));
+            *seeded = true;
+        }
+        known.extend(self.readable);
+        if !self.all_ids_read && known.len() > MAX_CACHED_NOTICES {
+            let excess = known.len() - MAX_CACHED_NOTICES;
+            let mut unseen_ids: Vec<_> = known
+                .keys()
+                .copied()
+                .filter(|id| !self.seen_ids.contains(id))
+                .collect();
+            unseen_ids.sort_unstable();
+            for id in unseen_ids.into_iter().take(excess) {
+                known.remove(&id);
+            }
+        }
+    }
+}
+
+fn collect_notices<T>(
+    size: u32,
+    mut read_item: impl FnMut(u32) -> Option<(u32, T)>,
+    mut read_content: impl FnMut(u32, T) -> Option<Notice>,
+    mut report_item_failure: impl FnMut(),
+) -> NoticePoll {
+    let mut poll = NoticePoll {
+        readable: HashMap::new(),
+        seen_ids: HashSet::new(),
+        all_ids_read: true,
+        complete: true,
+    };
+    for index in 0..size {
+        match read_item(index) {
+            Some((id, item)) => {
+                poll.seen_ids.insert(id);
+                if poll.readable.len() >= MAX_CACHED_NOTICES {
+                    continue;
+                }
+                if let Some(notice) = read_content(id, item) {
+                    poll.readable.insert(id, notice);
+                    continue;
+                }
+            }
+            None => poll.all_ids_read = false,
+        }
+        if poll.complete {
+            poll.complete = false;
+            report_item_failure();
+        }
+    }
+    poll.complete &= list_health(size) == Health::Ok;
+    poll
+}
+
 fn read_notices(
     list: &IVectorView<UserNotification>,
     size: u32,
     known: &HashMap<u32, Notice>,
-) -> Result<HashMap<u32, Notice>> {
-    let mut current = HashMap::new();
-    for index in 0..size {
-        if current.len() >= MAX_CACHED_NOTICES {
-            break;
-        }
-        let item = list.GetAt(index)?;
-        let id = item.Id()?;
-        let notice = match known.get(&id) {
-            Some(notice) => notice.clone(),
-            None => read_notice(&item, id)?,
-        };
-        current.insert(id, notice);
-    }
-    Ok(current)
+    report_item_failure: impl FnMut(),
+) -> NoticePoll {
+    collect_notices(
+        size,
+        |index| {
+            let item = list.GetAt(index).ok()?;
+            Some((item.Id().ok()?, item))
+        },
+        |id, item| {
+            known
+                .get(&id)
+                .cloned()
+                .or_else(|| read_notice(&item, id).ok())
+        },
+        report_item_failure,
+    )
 }
 
 fn read_notice(item: &UserNotification, id: u32) -> Result<Notice> {
     let app_info = item.AppInfo()?;
     let display = app_info.DisplayInfo().ok();
     let visual = item.Notification()?.Visual()?;
-    let mut texts = match visual.GetBinding(&KnownNotificationBindings::ToastGeneric()?) {
-        Ok(binding) => binding_texts(&binding)?,
-        // WinRT returns null for a missing binding. windows-rs projects null as Err(S_OK).
-        Err(error) if error.code() == S_OK => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    if texts.is_empty() {
-        let bindings = visual.Bindings()?;
-        for index in 0..bindings.Size()? {
-            texts = binding_texts(&bindings.GetAt(index)?)?;
-            if !texts.is_empty() {
-                break;
-            }
-        }
-    }
+    let generic = KnownNotificationBindings::ToastGeneric()
+        .ok()
+        .and_then(|name| visual.GetBinding(&name).ok())
+        .and_then(|binding| binding_texts(&binding));
+    let (title, body) = notice_content(
+        generic,
+        || {
+            let bindings = visual.Bindings().ok()?;
+            (0..bindings.Size().ok()?)
+                .filter_map(|index| binding_texts(&bindings.GetAt(index).ok()?))
+                .find(|texts| !texts.is_empty())
+        },
+        crate::i18n::t("New notification", "Yeni bildirim"),
+    );
     let app = display
         .as_ref()
         .and_then(|display| display.DisplayName().ok())
@@ -466,26 +542,38 @@ fn read_notice(item: &UserNotification, id: u32) -> Result<Notice> {
             .or_else(|_| app_info.Id())?
             .to_string(),
         app,
-        title: texts.first().cloned().unwrap_or_default(),
-        body: if texts.len() > 1 {
-            texts[1..].join(" · ")
-        } else {
-            "Yeni bildirim".into()
-        },
+        title,
+        body,
         logo: display.as_ref().and_then(read_logo),
     })
 }
 
-fn binding_texts(binding: &NotificationBinding) -> Result<Vec<String>> {
-    let elements = binding.GetTextElements()?;
-    let mut texts = Vec::new();
-    for index in 0..elements.Size()? {
-        let text = elements.GetAt(index)?.Text()?.to_string();
-        if !text.trim().is_empty() {
-            texts.push(text);
-        }
-    }
-    Ok(texts)
+fn notice_content(
+    generic: Option<Vec<String>>,
+    fallback: impl FnOnce() -> Option<Vec<String>>,
+    default_body: &str,
+) -> (String, String) {
+    let texts = generic
+        .filter(|texts| !texts.is_empty())
+        .or_else(fallback)
+        .unwrap_or_default();
+    let title = texts.first().cloned().unwrap_or_default();
+    let body = if texts.len() > 1 {
+        texts[1..].join(" \u{b7} ")
+    } else {
+        default_body.into()
+    };
+    (title, body)
+}
+
+fn binding_texts(binding: &NotificationBinding) -> Option<Vec<String>> {
+    let elements = binding.GetTextElements().ok()?;
+    Some(
+        (0..elements.Size().ok()?)
+            .filter_map(|index| Some(elements.GetAt(index).ok()?.Text().ok()?.to_string()))
+            .filter(|text| !text.trim().is_empty())
+            .collect(),
+    )
 }
 
 fn read_logo(display: &windows::ApplicationModel::AppDisplayInfo) -> Option<Arc<[u8]>> {
@@ -555,14 +643,217 @@ mod tests {
         assert!(gate.fresh_generation().is_none());
     }
 
-    #[test]
-    fn toast_fail_open_unreadable_item_fails_the_list_read() {
-        let unreadable = IVectorView::<UserNotification>::from(vec![None]);
-        let empty = IVectorView::<UserNotification>::from(Vec::new());
-        let known = HashMap::new();
+    fn chrome_notice(id: u32) -> Notice {
+        Notice {
+            id,
+            app_id: "chrome".into(),
+            app: "Google Chrome".into(),
+            title: "WhatsApp".into(),
+            body: "New message".into(),
+            logo: None,
+        }
+    }
 
-        assert!(read_notices(&unreadable, 1, &known).is_err());
-        assert!(read_notices(&empty, 0, &known).unwrap().is_empty());
+    #[test]
+    fn partial_poll_publishes_readable_notices_and_closes_toast_gate() {
+        let gate = ReaderHealth::default();
+        let now = Instant::now();
+        let mut known = HashMap::new();
+        let mut seeded = false;
+        let mut updates = Vec::new();
+
+        let initial = collect_notices(
+            1,
+            |_| Some((1, ())),
+            |id, ()| Some(chrome_notice(id)),
+            || {
+                panic!("the seed poll should be complete");
+            },
+        );
+        initial.apply(&mut known, &mut seeded, |update| updates.push(update));
+        assert!(matches!(updates.as_slice(), [Update::Seed(ids)] if ids == &[1]));
+        gate.report(Health::Ok, now);
+        assert!(gate.fresh_generation().is_some());
+        updates.clear();
+
+        let partial = collect_notices(
+            3,
+            |index| {
+                if index == 2 {
+                    assert!(gate.fresh_generation().is_none());
+                }
+                Some((index + 1, ()))
+            },
+            |id, ()| (id != 2).then(|| chrome_notice(id)),
+            || {
+                gate.report(Health::ReadFailed, now);
+            },
+        );
+        assert_eq!(partial.health(), Health::ReadFailed);
+        partial.apply(&mut known, &mut seeded, |update| updates.push(update));
+        assert!(matches!(updates.as_slice(), [Update::Added(notice)] if notice.id == 3));
+        assert_eq!(known.len(), 2);
+        assert_eq!(known[&3].app, "Google Chrome");
+        assert!(gate.fresh_generation().is_none());
+        updates.clear();
+
+        let complete = collect_notices(
+            2,
+            |index| Some(([1, 3][index as usize], ())),
+            |id, ()| Some(chrome_notice(id)),
+            || panic!("the recovery poll should be complete"),
+        );
+        assert_eq!(complete.health(), Health::Ok);
+        complete.apply(&mut known, &mut seeded, |update| updates.push(update));
+        gate.report(Health::Ok, now);
+        assert!(updates.is_empty());
+        assert!(gate.fresh_generation().is_some());
+    }
+
+    #[test]
+    fn unreadable_id_skips_removals_until_all_ids_are_read() {
+        let mut known = HashMap::from([(1, chrome_notice(1)), (2, chrome_notice(2))]);
+        let mut seeded = true;
+        let mut updates = Vec::new();
+
+        let failures = std::cell::Cell::new(0);
+        let unknown_id = collect_notices(
+            2,
+            |index| (index == 1).then_some((3, ())),
+            |id, ()| {
+                assert_eq!(failures.get(), 1);
+                Some(chrome_notice(id))
+            },
+            || failures.set(failures.get() + 1),
+        );
+        assert_eq!(failures.get(), 1);
+        unknown_id.apply(&mut known, &mut seeded, |update| updates.push(update));
+        assert!(matches!(updates.as_slice(), [Update::Added(notice)] if notice.id == 3));
+        assert_eq!(known.len(), 3);
+        updates.clear();
+
+        let known_ids = collect_notices(
+            2,
+            |index| Some(([1, 3][index as usize], ())),
+            |id, ()| (id == 3).then(|| chrome_notice(id)),
+            || {},
+        );
+        known_ids.apply(&mut known, &mut seeded, |update| updates.push(update));
+        assert!(matches!(updates.as_slice(), [Update::Removed(2)]));
+        assert!(known.contains_key(&1));
+        assert!(!known.contains_key(&2));
+    }
+
+    #[test]
+    fn unreadable_id_silently_evicts_lowest_unseen_ids_over_capacity() {
+        let limit = MAX_CACHED_NOTICES as u32;
+        let mut known: HashMap<_, _> = (1..=limit).map(|id| (id, chrome_notice(id))).collect();
+        let mut seeded = true;
+        let mut updates = Vec::new();
+
+        let poll = collect_notices(
+            4,
+            |index| match index {
+                0 => Some((1, ())),
+                1 => None,
+                2 => Some((limit + 1, ())),
+                _ => Some((limit + 2, ())),
+            },
+            |id, ()| Some(chrome_notice(id)),
+            || {},
+        );
+        poll.apply(&mut known, &mut seeded, |update| updates.push(update));
+
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Added(first), Update::Added(second)]
+                if first.id == limit + 1 && second.id == limit + 2
+        ));
+        assert_eq!(known.len(), MAX_CACHED_NOTICES);
+        assert!(known.contains_key(&1));
+        assert!(!known.contains_key(&2));
+        assert!(!known.contains_key(&3));
+        assert!(known.contains_key(&4));
+        assert!(known.contains_key(&(limit + 1)));
+        assert!(known.contains_key(&(limit + 2)));
+    }
+
+    #[test]
+    fn ids_beyond_content_cap_still_drive_removals() {
+        let limit = MAX_CACHED_NOTICES as u32;
+        let past_cap = limit + 1;
+        let absent = limit + 2;
+        let mut known: HashMap<_, _> = (1..limit)
+            .chain([past_cap, absent])
+            .map(|id| (id, chrome_notice(id)))
+            .collect();
+        let mut seeded = true;
+        let mut updates = Vec::new();
+        let mut ids_read = 0;
+        let mut content_reads = 0;
+
+        let poll = collect_notices(
+            past_cap,
+            |index| {
+                ids_read += 1;
+                Some((index + 1, ()))
+            },
+            |id, ()| {
+                content_reads += 1;
+                Some(chrome_notice(id))
+            },
+            || panic!("readable items should not report an item error"),
+        );
+        assert_eq!(ids_read, past_cap);
+        assert_eq!(content_reads, limit);
+        assert_eq!(poll.health(), Health::ReadFailed);
+
+        let known_count = known.len();
+        poll.apply(&mut known, &mut seeded, |update| updates.push(update));
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Added(notice), Update::Removed(id)] if notice.id == limit && *id == absent
+        ));
+        assert!(known.contains_key(&past_cap));
+        assert!(!known.contains_key(&absent));
+        assert_eq!(known.len(), known_count);
+    }
+
+    #[test]
+    fn content_failure_leaves_room_for_readable_notice_at_end_of_list() {
+        let limit = MAX_CACHED_NOTICES as u32;
+        let last = limit + 1;
+        let mut known: HashMap<_, _> = (2..last).map(|id| (id, chrome_notice(id))).collect();
+        let mut seeded = true;
+        let mut updates = Vec::new();
+
+        let poll = collect_notices(
+            last,
+            |index| Some((index + 1, ())),
+            |id, ()| (id != 1).then(|| chrome_notice(id)),
+            || {},
+        );
+        assert_eq!(poll.health(), Health::ReadFailed);
+        poll.apply(&mut known, &mut seeded, |update| updates.push(update));
+        assert!(matches!(updates.as_slice(), [Update::Added(notice)] if notice.id == last));
+        assert_eq!(known.len(), MAX_CACHED_NOTICES);
+        assert!(known.contains_key(&last));
+    }
+
+    #[test]
+    fn content_read_error_uses_fallback_text() {
+        let default_body = "New notification";
+        let (title, body) = notice_content(
+            None,
+            || Some(vec!["WhatsApp".into(), "New message".into()]),
+            default_body,
+        );
+        assert_eq!(title, "WhatsApp");
+        assert_eq!(body, "New message");
+
+        let (title, body) = notice_content(None, || None, default_body);
+        assert!(title.is_empty());
+        assert_eq!(body, default_body);
     }
 
     #[test]
