@@ -694,6 +694,7 @@ pub struct Renderer {
     geometry: CompositionRoundedRectangleGeometry,
     surfaces: Surfaces,
     material: Material,
+    material_dirty: bool,
     /// Left and right curve of a notch.
     shoulders: [SpriteVisual; 2],
     /// Carries everything drawn on the pill, so it can slide with it.
@@ -852,6 +853,7 @@ impl Renderer {
             geometry,
             surfaces,
             material: Material::Black,
+            material_dirty: false,
             shoulders,
             moving,
             bubble,
@@ -880,17 +882,35 @@ impl Renderer {
         self.window_width = window_width;
         self.fitted = None;
         self.scene = None;
-        self.dress_surfaces()?;
+        self.dress_surfaces(self.material)?;
         self.snap_to_hidden()
     }
 
     /// Windows only blurs behind a window that asks, and it costs the compositor
     /// work for as long as it does, so black leaves the request off.
     pub fn set_material(&mut self, material: Material) -> Result<()> {
-        if material == self.material {
+        if material == self.material && !self.material_dirty {
             return Ok(());
         }
+        self.set_host_backdrop(material)?;
+        if let Err(error) = self.dress_surfaces(material) {
+            let backdrop = self.set_host_backdrop(self.material);
+            let surfaces = self.dress_surfaces(self.material);
+            let restored = backdrop.and(surfaces);
+            self.material_dirty = restored.is_err();
+            if let Err(restore_error) = restored {
+                self.scene = None;
+                eprintln!("material restore failed: {restore_error}");
+            }
+            return Err(error);
+        }
         self.material = material;
+        self.material_dirty = false;
+        self.scene = None;
+        Ok(())
+    }
+
+    fn set_host_backdrop(&self, material: Material) -> Result<()> {
         let glass = i32::from(material == Material::Glass);
         unsafe {
             DwmSetWindowAttribute(
@@ -898,13 +918,12 @@ impl Renderer {
                 DWMWA_USE_HOSTBACKDROPBRUSH,
                 (&raw const glass).cast(),
                 size_of::<i32>() as u32,
-            )?;
+            )
         }
-        self.dress_surfaces()
     }
 
-    fn dress_surfaces(&self) -> Result<()> {
-        let glass = self.material == Material::Glass;
+    fn dress_surfaces(&self, material: Material) -> Result<()> {
+        let glass = material == Material::Glass;
         let surfaces = &self.surfaces;
         for visual in &surfaces.frost {
             visual.SetIsVisible(glass)?;
@@ -980,7 +999,7 @@ impl Renderer {
     pub fn set_style(&mut self, style: IslandStyle) -> Result<()> {
         self.style = style;
         self.scene = None;
-        self.dress_surfaces()?;
+        self.dress_surfaces(self.material)?;
         self.snap_to_hidden()
     }
 
@@ -1605,6 +1624,7 @@ impl Renderer {
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
+            self.material,
         );
         match &self.layers[self.front].surface {
             Some(surface) => self.painter.draw(surface, &painting),
@@ -1618,6 +1638,7 @@ impl Renderer {
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
+            self.material,
         );
         let surface = self.painter.create_surface(pill.width, pill.height)?;
         self.painter.draw(&surface, &painting)?;

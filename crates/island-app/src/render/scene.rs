@@ -14,11 +14,11 @@ use island_core::drop::{
 };
 use island_core::layout::{
     COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, EVENT_HIDE_HEIGHT, EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE,
-    HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y, MODE_TAB_HEIGHT, MODE_TAB_Y, MediaButton,
-    PRESET_HEIGHT, PRESET_WIDTH, PRESET_Y, PROGRESS_HEIGHT, PROGRESS_WIDTH, PROGRESS_X, PROGRESS_Y,
-    QUICK_SHORTCUT, SETTINGS_SHORTCUT_SIZE, SETTINGS_SHORTCUT_X, SETTINGS_SHORTCUT_Y, STRIP_HEIGHT,
-    StartMode, TIMER_BUTTON_SIZE, TIMER_PRESETS, TIMER_RING_RADIUS, TIMER_RING_WIDTH, TIMER_RING_X,
-    TIMER_RING_Y, TimerButton, preset_center_x,
+    HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y, MODE_TAB_HEIGHT, MODE_TAB_Y, Material,
+    MediaButton, PRESET_HEIGHT, PRESET_WIDTH, PRESET_Y, PROGRESS_HEIGHT, PROGRESS_WIDTH,
+    PROGRESS_X, PROGRESS_Y, QUICK_SHORTCUT, SETTINGS_SHORTCUT_SIZE, SETTINGS_SHORTCUT_X,
+    SETTINGS_SHORTCUT_Y, STRIP_HEIGHT, StartMode, TIMER_BUTTON_SIZE, TIMER_PRESETS,
+    TIMER_RING_RADIUS, TIMER_RING_WIDTH, TIMER_RING_X, TIMER_RING_Y, TimerButton, preset_center_x,
 };
 use island_core::media::{RepeatMode, Sides, format_time};
 use island_core::quick_controls::{
@@ -589,7 +589,16 @@ impl Scene {
 
     /// `corner` is how round the pill's corners look, in DIPs.
     /// `notch` says the top edge joins the screen's.
-    pub fn painting(&self, pill: Pill, scale: f32, corner: f32, notch: bool) -> Painting<'_> {
+    /// `material` is the effective material used by the compositor.
+    pub fn painting(
+        &self,
+        pill: Pill,
+        scale: f32,
+        corner: f32,
+        notch: bool,
+        material: Material,
+    ) -> Painting<'_> {
+        let glass = material == Material::Glass;
         let canvas = Canvas {
             scale,
             width: pill.width / scale,
@@ -616,7 +625,7 @@ impl Scene {
                 PanelView::Shelf(view) => shelf_panel(view, &canvas),
                 PanelView::Convert(view) => convert_panel(view, &canvas),
                 PanelView::QuickControls(view) => {
-                    quick_controls_panel(view, &canvas, i18n::current())
+                    quick_controls_panel(view, &canvas, i18n::current(), glass)
                 }
             };
         }
@@ -627,7 +636,7 @@ impl Scene {
             return self.expanded_transfer(transfer, &canvas);
         }
         if let (Presentation::Expanded, Some(timer)) = (self.presentation, self.timer) {
-            return self.expanded_timer(timer, &canvas);
+            return self.expanded_timer(timer, &canvas, glass);
         }
         if self.presentation == Presentation::Alert && self.indicator_alert {
             return self.level_bar(&canvas);
@@ -1384,14 +1393,16 @@ impl Scene {
         painting
     }
 
-    fn expanded_timer(&self, timer: TimerView, canvas: &Canvas) -> Painting<'_> {
+    fn expanded_timer(&self, timer: TimerView, canvas: &Canvas, glass: bool) -> Painting<'_> {
         let mut painting = Painting::default();
-        painting.shapes.push(ShapeRun {
-            bounds: canvas.bounds(0.0, 0.0, canvas.width, canvas.height),
-            radius: canvas.corner * canvas.scale,
-            fill: TIMER_BACKGROUND,
-            border: None,
-        });
+        if let Some(fill) = panel_background(glass, true) {
+            painting.shapes.push(ShapeRun {
+                bounds: canvas.bounds(0.0, 0.0, canvas.width, canvas.height),
+                radius: canvas.corner * canvas.scale,
+                fill,
+                border: None,
+            });
+        }
         let disc_radius = TIMER_RING_RADIUS - TIMER_RING_WIDTH / 2.0 - 5.0;
         painting.shapes.push(ShapeRun {
             bounds: canvas.bounds(
@@ -2054,22 +2065,31 @@ fn start_mode_label(mode: StartMode, lang: Language) -> &'static str {
     tf(lang, en, mode.label())
 }
 
+fn panel_background(glass: bool, timer_page: bool) -> Option<[f32; 4]> {
+    if glass {
+        None
+    } else if timer_page {
+        Some(TIMER_BACKGROUND)
+    } else {
+        Some([0.0, 0.0, 0.0, 1.0])
+    }
+}
+
 fn quick_controls_panel<'a>(
     view: &'a QuickControlsView,
     canvas: &Canvas,
     lang: Language,
+    glass: bool,
 ) -> Painting<'a> {
     let mut painting = Painting::default();
-    painting.shapes.push(ShapeRun {
-        bounds: canvas.bounds(0.0, 0.0, canvas.width, canvas.height),
-        radius: canvas.corner * canvas.scale,
-        fill: if view.page == QuickPage::Timer {
-            TIMER_BACKGROUND
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
-        },
-        border: None,
-    });
+    if let Some(fill) = panel_background(glass, view.page == QuickPage::Timer) {
+        painting.shapes.push(ShapeRun {
+            bounds: canvas.bounds(0.0, 0.0, canvas.width, canvas.height),
+            radius: canvas.corner * canvas.scale,
+            fill,
+            border: None,
+        });
+    }
     let title = match view.page {
         QuickPage::Main => tf(lang, "Quick Controls", "H\u{131}zl\u{131} Kontroller"),
         QuickPage::Timer => tf(lang, "Timer", "Zamanlay\u{131}c\u{131}"),
@@ -2855,6 +2875,70 @@ mod tests {
     }
 
     #[test]
+    fn g1_panel_background_follows_material() {
+        assert_eq!(panel_background(true, false), None);
+        assert_eq!(panel_background(true, true), None);
+        assert_eq!(panel_background(false, false), Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(panel_background(false, true), Some(TIMER_BACKGROUND));
+    }
+
+    #[test]
+    fn g1_glass_painting_has_no_full_canvas_opaque_shape() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.media = None;
+        scene.icon = Some(Icon::Timer);
+        scene.title = "05:00".into();
+        scene.timer = Some(TimerView {
+            running: true,
+            has_controls: true,
+            left: Some(500),
+        });
+
+        let pill = Pill::EXPANDED;
+        let covers_canvas = |shape: &ShapeRun| {
+            let bounds = shape.bounds;
+            shape.fill[3] == 1.0
+                && bounds.x <= 0.0
+                && bounds.y <= 0.0
+                && bounds.x + bounds.width >= pill.width
+                && bounds.y + bounds.height >= pill.height
+        };
+        for page in [
+            Some(QuickPage::Main),
+            Some(QuickPage::Timer),
+            Some(QuickPage::Calendar),
+            Some(QuickPage::Volume),
+            Some(QuickPage::Brightness),
+            None,
+        ] {
+            scene.panel = page.map(|page| {
+                PanelView::QuickControls(QuickControlsView {
+                    page,
+                    focused: None,
+                    calendar: island_core::scheduler::QuickCalendarView {
+                        state: CalendarState::NotSet,
+                        coming: Vec::new(),
+                    },
+                    presets: TIMER_PRESETS,
+                    mode: StartMode::Timer,
+                    modes_offered: true,
+                    volume: Some((42, false)),
+                    brightness: Some(75),
+                    wifi: RadioState::Unknown,
+                    bluetooth: RadioState::Unknown,
+                    privacy: false,
+                })
+            });
+            let black = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+            let glass = scene.painting(pill, 1.0, pill.radius, false, Material::Glass);
+            assert!(covers_canvas(&black.shapes[0]), "{page:?}");
+            assert!(!glass.shapes.iter().any(covers_canvas), "{page:?}");
+            assert_eq!(black.shapes.len(), glass.shapes.len() + 1, "{page:?}");
+        }
+    }
+
+    #[test]
     fn quick_timer_controls_fit_at_supported_scales_and_keep_focus() {
         let mut view = QuickControlsView {
             page: QuickPage::Timer,
@@ -2880,7 +2964,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
             };
-            let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
+            let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.owned_colored_labels.len(), 4);
             assert_eq!(painting.owned_colored_labels[3].0, "720 dk");
             assert_eq!(painting.outlines.len(), 1);
@@ -2914,7 +2998,7 @@ mod tests {
             corner: 42.0,
             notch: false,
         };
-        let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
+        let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
         assert_eq!(painting.owned_colored_labels.len(), 4);
         assert!(
             !painting
@@ -2944,6 +3028,7 @@ mod tests {
                         scale,
                         Pill::EXPANDED.radius,
                         false,
+                        Material::Black,
                     );
                     assert_eq!(painting.rings.len(), 1);
                     assert!(
@@ -3002,7 +3087,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
             };
-            let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
+            let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.shapes.len(), 7);
             assert_eq!(painting.texts.len(), 17);
             for shape in painting.shapes.iter().skip(1) {
@@ -3050,7 +3135,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
             };
-            let painting = quick_controls_panel(&view, &canvas, Language::Turkish);
+            let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.outlines.len(), 1);
             assert_eq!(painting.owned_texts.len(), 2);
             for (_, bounds, size, bold, opacity, _) in &painting.owned_texts {
@@ -3102,7 +3187,7 @@ mod tests {
 
     fn text_geometry(scene: &Scene, pill: Pill) -> Vec<(String, u32, u32, u32, u32)> {
         scene
-            .painting(pill, 1.0, pill.radius, false)
+            .painting(pill, 1.0, pill.radius, false, Material::Black)
             .texts
             .iter()
             .map(|run| {
@@ -3190,7 +3275,13 @@ mod tests {
                 scene.title = "Track".into();
                 scene.detail = "Artist".into();
                 scene.media.as_mut().unwrap().playing = playing;
-                let compact = scene.painting(Pill::COMPACT, 1.0, Pill::COMPACT.radius, false);
+                let compact = scene.painting(
+                    Pill::COMPACT,
+                    1.0,
+                    Pill::COMPACT.radius,
+                    false,
+                    Material::Black,
+                );
                 assert_eq!(
                     compact.texts.iter().any(|run| run.text == "Artist"),
                     layout != MediaLayout::Compact
@@ -3198,7 +3289,13 @@ mod tests {
                 assert!(compact.images.is_empty()); // Missing art uses the existing music glyph.
                 assert_eq!(scene.shows_wave(), playing);
                 scene.presentation = Presentation::Expanded;
-                let expanded = scene.painting(Pill::EXPANDED, 1.0, Pill::EXPANDED.radius, false);
+                let expanded = scene.painting(
+                    Pill::EXPANDED,
+                    1.0,
+                    Pill::EXPANDED.radius,
+                    false,
+                    Material::Black,
+                );
                 assert_eq!(
                     expanded.texts.iter().any(|run| run.text == "Artist"),
                     layout != MediaLayout::Compact
@@ -3217,7 +3314,13 @@ mod tests {
                         .any(|run| run.text == if playing { ICON_PAUSE } else { ICON_PLAY })
                 );
                 scene.detail.clear();
-                let expanded = scene.painting(Pill::EXPANDED, 1.0, Pill::EXPANDED.radius, false);
+                let expanded = scene.painting(
+                    Pill::EXPANDED,
+                    1.0,
+                    Pill::EXPANDED.radius,
+                    false,
+                    Material::Black,
+                );
                 assert!(!expanded.texts.iter().any(|run| run.text == "Artist"));
             }
         }
@@ -3265,7 +3368,7 @@ mod tests {
                 } else {
                     Pill::EXPANDED
                 };
-                let painting = scene.painting(pill, 1.0, pill.radius, false);
+                let painting = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
                 assert!(painting.texts.iter().any(|run| run.text == "Media"));
                 assert!(painting.images.is_empty());
             }
@@ -3282,7 +3385,7 @@ mod tests {
         for style in IndicatorStyle::ALL {
             scene.preferences.indicator_style = style;
             let pill = style.level_layout().pill;
-            let painting = scene.painting(pill, 1.0, pill.radius, false);
+            let painting = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
             assert!(painting.rings.is_empty());
             assert!(!painting.texts.iter().any(|run| run.text.contains('%')));
         }
@@ -3293,10 +3396,22 @@ mod tests {
         let mut music = playing_music(false);
         music.detail = "Artist".into();
         music.preferences.media_layout = MediaLayout::Compact;
-        let compact = music.painting(Pill::COMPACT, 1.0, Pill::COMPACT.radius, false);
+        let compact = music.painting(
+            Pill::COMPACT,
+            1.0,
+            Pill::COMPACT.radius,
+            false,
+            Material::Black,
+        );
         assert!(!compact.texts.iter().any(|text| text.text == "Artist"));
         music.preferences.media_layout = MediaLayout::Informative;
-        let detailed = music.painting(Pill::COMPACT, 1.0, Pill::COMPACT.radius, false);
+        let detailed = music.painting(
+            Pill::COMPACT,
+            1.0,
+            Pill::COMPACT.radius,
+            false,
+            Material::Black,
+        );
         assert!(detailed.texts.iter().any(|text| text.text == "Artist"));
 
         music.presentation = Presentation::Expanded;
@@ -3308,7 +3423,13 @@ mod tests {
         });
         music.title = "05:00".into();
         music.icon = Some(Icon::Timer);
-        let painting = music.painting(Pill::EXPANDED, 1.0, Pill::EXPANDED.radius, false);
+        let painting = music.painting(
+            Pill::EXPANDED,
+            1.0,
+            Pill::EXPANDED.radius,
+            false,
+            Material::Black,
+        );
         assert!(
             painting
                 .colored
@@ -3342,7 +3463,8 @@ mod tests {
                         ..Pill::COMPACT
                     }
                     .scaled(scale);
-                    let painting = scene.painting(pill, scale, Pill::COMPACT.radius, false);
+                    let painting =
+                        scene.painting(pill, scale, Pill::COMPACT.radius, false, Material::Black);
                     assert!(scene.shows_wave());
                     let title_run = painting.texts.iter().find(|run| run.text == title).unwrap();
                     assert!(title_run.bounds.x >= COMPACT_ART_TEXT_X * scale);
@@ -3363,7 +3485,8 @@ mod tests {
                         ..Pill::COMPACT
                     }
                     .scaled(scale);
-                    let painting = scene.painting(pill, scale, Pill::COMPACT.radius, false);
+                    let painting =
+                        scene.painting(pill, scale, Pill::COMPACT.radius, false, Material::Black);
                     let title_run = painting.texts.iter().find(|run| run.text == title).unwrap();
                     assert!(
                         title_run.bounds.x + title_run.bounds.width
@@ -3421,7 +3544,7 @@ mod tests {
         for density in IndicatorStyle::ALL {
             scene.preferences.indicator_style = density;
             let pill = density.level_layout().pill;
-            let painting = scene.painting(pill, 1.0, pill.radius, false);
+            let painting = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
             assert!(painting.texts.iter().any(|text| text.text == "42%"));
             assert_eq!(
                 painting.texts.iter().any(|text| text.text == "Volume"),
@@ -3461,7 +3584,8 @@ mod tests {
                 for scale in [1.0, 1.25, 1.5, 2.0] {
                     let layout = density.level_layout();
                     let pill = layout.pill.scaled(scale);
-                    let painting = scene.painting(pill, scale, layout.pill.radius, false);
+                    let painting =
+                        scene.painting(pill, scale, layout.pill.radius, false, Material::Black);
                     if density == IndicatorStyle::Ring {
                         assert_eq!(painting.rings.len(), 1);
                         assert_eq!(
@@ -3512,7 +3636,7 @@ mod tests {
         let layout = IndicatorStyle::Context.level_layout();
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let pill = layout.pill.scaled(scale);
-            let painting = scene.painting(pill, scale, layout.pill.radius, false);
+            let painting = scene.painting(pill, scale, layout.pill.radius, false, Material::Black);
             let subtitle = painting
                 .texts
                 .iter()
@@ -3721,7 +3845,12 @@ mod tests {
                 }
             }
 
-            let content_paint = scene.painting(pill, scale, corner, notch);
+            let material = if glass {
+                Material::Glass
+            } else {
+                Material::Black
+            };
+            let content_paint = scene.painting(pill, scale, corner, notch, material);
             let mut bubble_paint = Painting::default();
             let (bx, by) = if let Some(b) = bubble {
                 let bx = pill_x + pill.width + gap;
