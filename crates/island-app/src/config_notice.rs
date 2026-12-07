@@ -2,6 +2,7 @@
 
 use crate::platform::config_migrate::{FallbackReason, MigrationReport};
 use island_core::config_state::RuntimeMode;
+use island_core::settings::HealthState;
 use island_core::{Activity, Icon, Kind, Millis};
 
 pub(crate) const STARTUP_NOTICE_MS: Millis = 6_000;
@@ -76,6 +77,21 @@ pub(crate) fn status(
         (RuntimeMode::LegacyCompatible, _, _) => Some(ConfigStatus::Legacy),
         (RuntimeMode::Normal, _, false) => Some(ConfigStatus::RestartNeeded),
         (RuntimeMode::Normal, _, true) => None,
+    }
+}
+
+/// What Settings > Genel shows next to "Durum". A store that cannot write
+/// right now (`RestartNeeded`) is not read-only: Reload can fix it.
+pub(crate) fn health(status: Option<ConfigStatus>, writes_allowed: bool) -> HealthState {
+    match status {
+        Some(ConfigStatus::Recovery | ConfigStatus::MigrationFailed) => {
+            HealthState::RecoveryRequired
+        }
+        Some(ConfigStatus::ReadOnly) => HealthState::ReadOnly,
+        Some(ConfigStatus::RestartNeeded) => HealthState::NotReady,
+        Some(ConfigStatus::Legacy) => HealthState::Limited,
+        None if writes_allowed => HealthState::Healthy,
+        None => HealthState::NotReady,
     }
 }
 
@@ -275,6 +291,34 @@ mod tests {
                 expected,
                 "{mode:?} {report:?}"
             );
+        }
+    }
+
+    #[test]
+    fn health_table() {
+        let table = [
+            (None, true, HealthState::Healthy),
+            (None, false, HealthState::NotReady),
+            (Some(ConfigStatus::Legacy), true, HealthState::Limited),
+            (Some(ConfigStatus::ReadOnly), false, HealthState::ReadOnly),
+            (
+                Some(ConfigStatus::RestartNeeded),
+                false,
+                HealthState::NotReady,
+            ),
+            (
+                Some(ConfigStatus::Recovery),
+                false,
+                HealthState::RecoveryRequired,
+            ),
+            (
+                Some(ConfigStatus::MigrationFailed),
+                true,
+                HealthState::RecoveryRequired,
+            ),
+        ];
+        for (status, writes, expected) in table {
+            assert_eq!(health(status, writes), expected, "{status:?} {writes}");
         }
     }
 
