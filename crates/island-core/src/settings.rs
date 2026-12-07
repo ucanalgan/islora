@@ -69,6 +69,9 @@ pub enum HealthState {
     Healthy,
     Limited,
     ReadOnly,
+    /// The file is fine but the settings store is not ready to write, for
+    /// example while another process holds the writer lock. Reload retries.
+    NotReady,
     RecoveryRequired,
 }
 
@@ -78,6 +81,7 @@ impl HealthState {
             Self::Healthy => "Sağlıklı",
             Self::Limited => "Kısıtlı",
             Self::ReadOnly => "Salt okunur",
+            Self::NotReady => "Hazır değil",
             Self::RecoveryRequired => "Kurtarma gerekli",
         }
     }

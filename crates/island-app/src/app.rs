@@ -2405,25 +2405,16 @@ impl App {
     }
 
     fn health_state(&self) -> island_core::settings::HealthState {
-        use crate::config_notice::ConfigStatus;
         use island_core::settings::HealthState;
         let Some(snapshot) = config_store::snapshot() else {
-            return HealthState::ReadOnly;
+            return HealthState::NotReady;
         };
         let status = config_notice::status(
             self.migration_report.as_ref(),
             snapshot.mode(),
             snapshot.writes_allowed(),
         );
-        match status {
-            Some(ConfigStatus::Recovery | ConfigStatus::MigrationFailed) => {
-                HealthState::RecoveryRequired
-            }
-            Some(ConfigStatus::ReadOnly | ConfigStatus::RestartNeeded) => HealthState::ReadOnly,
-            Some(ConfigStatus::Legacy) => HealthState::Limited,
-            None if snapshot.writes_allowed() => HealthState::Healthy,
-            None => HealthState::ReadOnly,
-        }
+        config_notice::health(status, snapshot.writes_allowed())
     }
 
     fn on_settings_search_changed(&mut self) {

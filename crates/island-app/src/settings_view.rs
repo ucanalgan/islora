@@ -1603,6 +1603,7 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
         HealthState::Healthy => tf(lang, "Healthy", "Sağlıklı"),
         HealthState::Limited => tf(lang, "Limited", "Kısıtlı"),
         HealthState::ReadOnly => tf(lang, "Read-only", "Salt okunur"),
+        HealthState::NotReady => tf(lang, "Not ready", "Hazır değil"),
         HealthState::RecoveryRequired => tf(lang, "Recovery required", "Kurtarma gerekli"),
     };
     view.caption_in(
