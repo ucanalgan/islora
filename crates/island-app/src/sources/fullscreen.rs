@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use island_core::fullscreen::{ScreenRect, is_desktop_class, scan_step};
+use island_core::fullscreen::{ScreenRect, is_desktop_class, maximized_as_a_window, scan_step};
 use windows::Win32::Foundation::{FALSE, HANDLE, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -28,11 +28,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GWL_EXSTYLE, GetClassNameW,
+    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
     GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, PBT_POWERSETTINGCHANGE,
-    PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Result};
 
@@ -232,7 +232,12 @@ unsafe extern "system" fn front_of_island(hwnd: HWND, data: LPARAM) -> BOOL {
     if !rect.intersects(search.spot) {
         return TRUE;
     }
-    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let maximized = maximized_as_a_window(
+        unsafe { IsZoomed(hwnd) }.as_bool(),
+        style & WS_CAPTION.0 == WS_CAPTION.0,
+        style & WS_THICKFRAME.0 != 0,
+    );
     match scan_step(rect, search.screen, maximized) {
         ControlFlow::Continue(()) => TRUE,
         ControlFlow::Break(covered) => {
