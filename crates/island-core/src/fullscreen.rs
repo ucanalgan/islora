@@ -75,6 +75,13 @@ pub fn scan_step(window: ScreenRect, screen: ScreenRect, maximized: bool) -> Con
     }
 }
 
+/// Whether a window Windows calls maximized is still shown as a window, with a
+/// title bar or a resize frame. A browser going full screen from a maximized
+/// window drops both but stays maximized to Windows.
+pub fn maximized_as_a_window(zoomed: bool, has_caption: bool, has_resize_frame: bool) -> bool {
+    zoomed && (has_caption || has_resize_frame)
+}
+
 /// The windows of the desktop and the taskbar, which Windows wrongly counts as
 /// full screen. They are looked past for the window in front of the island.
 pub fn is_desktop_class(name: &str) -> bool {
@@ -87,6 +94,26 @@ pub fn is_desktop_class(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_going_full_screen_while_maximized_counts_as_full_screen() {
+        // Measured with Chrome playing a full screen video: Windows still
+        // calls it maximized, but it has neither a title bar nor a frame.
+        let maximized = maximized_as_a_window(true, false, false);
+        assert_eq!(
+            scan_step(PRIMARY, PRIMARY, maximized),
+            ControlFlow::Break(true)
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_a_title_bar_or_a_frame() {
+        // An app drawing its own title bar still has the resize frame.
+        assert!(maximized_as_a_window(true, false, true));
+        assert!(maximized_as_a_window(true, true, true));
+        assert!(maximized_as_a_window(true, true, false));
+        assert!(!maximized_as_a_window(false, true, true));
+    }
 
     const PRIMARY: ScreenRect = ScreenRect {
         left: 0,
