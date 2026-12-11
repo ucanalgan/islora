@@ -210,6 +210,8 @@ pub struct SettingsWindow {
     search_label: HWND,
     address_font: HFONT,
     address_font_scale: f32,
+    /// The monitor's DPI, which sizes the title bar and borders.
+    dpi: u32,
     field_brush: HBRUSH,
     scale: f32,
     text_scale: f32,
@@ -311,7 +313,15 @@ impl SettingsWindow {
                 size_of::<i32>() as u32,
             );
             let dpi = GetDpiForWindow(hwnd);
-            let scale = dpi as f32 / 96.0;
+            // The point (0, 0) is on the primary monitor.
+            let (at_x, at_y) = match initial_bounds {
+                Some(saved) if !hidden_away => {
+                    (saved.x + saved.width / 2, saved.y + saved.height / 2)
+                }
+                _ => (0, 0),
+            };
+            let work = work_area_for(at_x, at_y)?;
+            let scale = scale_for(dpi, work)?;
             let (default_w, default_h) = client_size(WINDOW_WIDTH, WINDOW_HEIGHT, scale);
             let (frame_default_w, frame_default_h) = frame_size(default_w, default_h, dpi)?;
             let (min_w_px, min_h_px) = client_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, scale);
@@ -324,16 +334,9 @@ impl SettingsWindow {
                     height: frame_default_h,
                 }
             } else if let Some(saved) = initial_bounds {
-                let work = work_area_for(saved.x + saved.width / 2, saved.y + saved.height / 2)?;
                 saved.clamp_to_work_area(work, min_frame_w, min_frame_h)
             } else {
-                let (x, y) = centered(frame_default_w, frame_default_h)?;
-                WindowBounds {
-                    x,
-                    y,
-                    width: frame_default_w,
-                    height: frame_default_h,
-                }
+                centered_in(work, frame_default_w, frame_default_h)
             };
             SetWindowPos(
                 hwnd,
@@ -372,6 +375,7 @@ impl SettingsWindow {
                 address_font: HFONT::default(),
                 address_font_scale: 0.0,
                 field_brush,
+                dpi,
                 scale,
                 text_scale: accessibility::text_scale_factor(),
                 client_width,
@@ -569,9 +573,8 @@ impl SettingsWindow {
     }
 
     pub fn on_get_min_max_info(&self, info: &mut MINMAXINFO) {
-        let dpi = (self.scale * 96.0).round().max(96.0) as u32;
         let (min_w, min_h) = client_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, self.scale);
-        if let Ok((fw, fh)) = frame_size(min_w, min_h, dpi) {
+        if let Ok((fw, fh)) = frame_size(min_w, min_h, self.dpi) {
             info.ptMinTrackSize.x = fw;
             info.ptMinTrackSize.y = fh;
         }
@@ -878,15 +881,32 @@ impl SettingsWindow {
     }
 
     pub fn on_dpi_changed(&mut self, dpi: u32, suggested: &RECT) {
+        self.dpi = dpi;
         self.scale = dpi as f32 / 96.0;
+        let mut bounds = WindowBounds {
+            x: suggested.left,
+            y: suggested.top,
+            width: suggested.right - suggested.left,
+            height: suggested.bottom - suggested.top,
+        };
+        // If Windows cannot say, the suggested rectangle is used as it is.
+        if let Ok(work) = work_area_for(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+            && let Ok(scale) = scale_for(dpi, work)
+        {
+            self.scale = scale;
+            let (min_w, min_h) = client_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, scale);
+            if let Ok((min_w, min_h)) = frame_size(min_w, min_h, dpi) {
+                bounds = bounds.clamp_to_work_area(work, min_w, min_h);
+            }
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             let mut client = RECT::default();
@@ -1622,19 +1642,33 @@ fn work_area_for(x: i32, y: i32) -> Result<WindowBounds> {
     })
 }
 
-fn centered(width: i32, height: i32) -> Result<(i32, i32)> {
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let primary = MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY);
-        GetMonitorInfoW(primary, &mut monitor).ok()?;
+/// A window of this size in the middle of the work area, and no larger than it.
+fn centered_in(work: WindowBounds, width: i32, height: i32) -> WindowBounds {
+    let width = width.min(work.width);
+    let height = height.min(work.height);
+    WindowBounds {
+        x: work.x + (work.width - width) / 2,
+        y: work.y + (work.height - height) / 2,
+        width,
+        height,
     }
-    let area = monitor.rcWork;
-    Ok((
-        area.left + (area.right - area.left - width) / 2,
-        area.top + (area.bottom - area.top - height) / 2,
+}
+
+/// The scale to draw at: the monitor's own, or less where even the smallest
+/// window would not fit the work area. The pages do not scroll, so drawing
+/// smaller is what keeps all of them reachable.
+fn fit_scale(monitor_scale: f32, room_width: i32, room_height: i32) -> f32 {
+    let fit = (room_width as f32 / MIN_WINDOW_WIDTH).min(room_height as f32 / MIN_WINDOW_HEIGHT);
+    monitor_scale.min(fit.max(0.5))
+}
+
+fn scale_for(dpi: u32, work: WindowBounds) -> Result<f32> {
+    // An empty client area leaves just the title bar and borders.
+    let (border_width, border_height) = frame_size(0, 0, dpi)?;
+    Ok(fit_scale(
+        dpi as f32 / 96.0,
+        work.width - border_width,
+        work.height - border_height,
     ))
 }
 
@@ -2255,6 +2289,33 @@ mod screenshot_tests {
     use island_core::layout::{StartMode, WavePattern, WaveShape, WaveStyle};
     use island_core::presentation::PresentationPreferences;
     use island_core::settings::HealthState;
+
+    #[test]
+    fn scale_shrinks_only_when_the_smallest_window_would_not_fit() {
+        // 1920 x 1080 at 150%: there is room, so the monitor's scale stays.
+        assert_eq!(fit_scale(1.5, 1904, 949), 1.5);
+        // The same screen at 200% has room for less than 540 units of height.
+        let scale = fit_scale(2.0, 1888, 906);
+        assert!(scale < 2.0);
+        assert!(MIN_WINDOW_HEIGHT * scale <= 906.5);
+        // A narrow work area limits the width the same way.
+        assert!(MIN_WINDOW_WIDTH * fit_scale(2.0, 700, 2000) <= 700.5);
+        // A nonsense work area never gives a zero or negative scale.
+        assert_eq!(fit_scale(1.0, -10, -10), 0.5);
+    }
+
+    #[test]
+    fn centered_window_stays_inside_the_work_area() {
+        let work = WindowBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 984,
+        };
+        let placed = centered_in(work, 1696, 1278);
+        assert_eq!((placed.x, placed.y), (112, 0));
+        assert_eq!((placed.width, placed.height), (1696, 984));
+    }
 
     #[test]
     #[ignore]
