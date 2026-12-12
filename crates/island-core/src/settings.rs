@@ -5,6 +5,7 @@ use crate::layout::{
     WaveShape, WaveStyle,
 };
 use crate::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
+use crate::update::Version;
 
 /// Theme for the Settings window, separate from the Island's own material.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -217,6 +218,11 @@ pub struct General {
     pub autostart: Option<bool>,
     pub monitor: Option<String>,
     pub language: Option<Language>,
+    pub update_check: Option<bool>,
+    /// Unix seconds of the last finished automatic check.
+    pub update_last_check: Option<u64>,
+    /// The version the island has already announced.
+    pub update_notified: Option<Version>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -321,6 +327,12 @@ impl Settings {
                 language: config::read_value(text, "language")
                     .as_deref()
                     .and_then(Language::parse),
+                update_check: boolean(text, "update_check"),
+                update_last_check: config::read_value(text, "update_last_check")
+                    .and_then(|v| v.parse().ok()),
+                update_notified: config::read_value(text, "update_notified")
+                    .as_deref()
+                    .and_then(Version::parse),
             },
             legacy_presentation: config::read_presentation_preferences(&config::remove_settings(
                 text,
@@ -420,6 +432,10 @@ impl General {
 
     pub fn language_or(&self, system: Language) -> Language {
         self.language.unwrap_or(system)
+    }
+
+    pub fn update_check(&self) -> bool {
+        self.update_check.unwrap_or(true)
     }
 }
 /// Why a preference is temporarily constrained. The preference itself remains unchanged.
@@ -571,7 +587,7 @@ impl Feature {
                 "private_apps",
             ],
             Self::QuickControls => &["quick_controls_timeout"],
-            Self::General => &["autostart", "monitor", "language"],
+            Self::General => &["autostart", "monitor", "language", "update_check"],
         }
     }
 }
@@ -611,6 +627,24 @@ mod tests {
         let reset = reset_feature(saved, Feature::General);
         assert!(config::read_value(&reset, "language").is_none());
         assert_eq!(Settings::read(&reset).general.language_or(system), system);
+    }
+
+    #[test]
+    fn update_check_is_on_unless_turned_off() {
+        let general = |text: &str| Settings::read(text).general;
+        assert!(general("").update_check());
+        assert!(general("update_check = \"maybe\"\n").update_check());
+        assert!(!general("update_check = \"off\"\n").update_check());
+
+        let saved = "update_check = \"off\"\nupdate_last_check = \"1700000000\"\n\
+                     update_notified = \"1.2.3\"\n";
+        assert_eq!(general(saved).update_last_check, Some(1_700_000_000));
+        assert_eq!(general(saved).update_notified, Version::parse("1.2.3"));
+
+        let reset = reset_feature(saved, Feature::General);
+        assert!(general(&reset).update_check());
+        assert_eq!(general(&reset).update_last_check, Some(1_700_000_000));
+        assert_eq!(general(&reset).update_notified, Version::parse("1.2.3"));
     }
 
     #[test]

@@ -2358,6 +2358,8 @@ mod screenshot_tests {
             demo_running: false,
             calendar_note: None,
             config_status: None,
+            update_check: true,
+            update: island_core::update::UpdateStatus::Idle,
             search_query: String::new(),
             overrides: OverrideBadges::default(),
             confirm_action: None,

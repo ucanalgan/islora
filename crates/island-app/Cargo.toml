@@ -48,6 +48,8 @@ features = [
     "UI_Notifications",
     "UI_Notifications_Management",
     "Web_Http",
+    "Web_Http_Filters",
+    "Web_Http_Headers",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Devices_Display",
     "Win32_Foundation",

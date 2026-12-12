@@ -10,31 +10,73 @@
 
 - Primary distribution for v1.0 is a standalone, statically CRT-linked 64-bit
   Windows 11 executable (`islora.exe`) published on GitHub Releases alongside a
-  `SHA256SUMS.txt` manifest.
+  `SHA256SUMS.txt` manifest. From v1.1.0 a release also carries `update.txt`
+  (version, exe size, exe SHA-256) and `update.sig` (its ECDSA P-256 / SHA-256
+  signature), which the in-app updater reads.
 - Release builds are produced with `--locked` using the pinned toolchain in
   `rust-toolchain.toml` and `--remap-path-prefix` so build-machine paths are
   not embedded in the binary.
 - Before any release binary is uploaded, `scripts/release.ps1` verifies that no
   personal strings (`USERPROFILE`, `USERNAME`) appear in UTF-8 or UTF-16LE
-  encodings inside the executable and generates `SHA256SUMS.txt`.
+  encodings inside the executable and generates `SHA256SUMS.txt` and
+  `update.txt` in `target\release-stage`.
 - Users can verify a download in PowerShell:
   ```powershell
   Get-FileHash -Algorithm SHA256 .\islora.exe
   ```
   and compare the output against `SHA256SUMS.txt`.
 
-## Update Strategy (No Silent Auto-Update)
+## Update Strategy (Checked Daily, Installed Only on Click)
 
-- Islora **never** performs silent background update checks, silent downloads,
-  or silent self-replacement.
-- Because Islora is designed with zero telemetry and makes no unsolicited
-  network requests (the only periodic network call is the user-configured
-  calendar feed), updates remain strictly user-initiated:
-  - Users download new releases manually from GitHub Releases and replace
-    `islora.exe`.
-  - Any future in-app "Check for updates" button must remain explicitly
-    opt-in (triggered only on click) and must open the release page rather than
-    silently executing downloaded binaries.
+- Islora looks for a newer release at most once a day while it runs. The check
+  is on by default, can be turned off under **Ayarlar > Genel**, and sends
+  nothing about the user; the only identifying header is
+  `User-Agent: Islora/<version>`.
+- Islora **never** downloads the new exe or replaces itself on its own. That
+  happens only when the user presses **Güncelle**.
+- No file is installed or run unless the signature of `update.txt` verifies
+  against the public key built into the app, its version is newer than the
+  running one, and the downloaded exe matches its size and SHA-256. Requests are
+  HTTPS only.
+- The running exe is renamed to `.old` before the new one takes its name. If the
+  swap or the start of the new exe fails, the old one is put back.
+- Second copies (`--second-copy`) and debug builds do not use the real release
+  address.
+- Users of 1.0.x have no updater and download v1.1.0 by hand once.
+
+## Publishing a Release
+
+The updater reads `releases/latest/download/`, so a release must never be
+"latest" without its signature: it stays a draft until it is signed.
+
+1. With the version set in `Cargo.toml`, run `.\scripts\release.ps1`.
+2. Create a **draft** release `v<version>` with `islora.exe` and
+   `SHA256SUMS.txt` from `target\release-stage`.
+3. The key owner runs `.\scripts\sign-update.ps1 <version>` and types the key
+   password when `openssl` asks. The script checks that the release is a draft,
+   that `update.txt` describes the staged exe and that the uploaded `islora.exe`
+   is that same file, signs, verifies the signature against the key in the
+   source, uploads `update.txt` and `update.sig`, and publishes the draft as
+   latest.
+
+Do not rebuild between steps 1 and 3: the script refuses an exe that differs
+from the uploaded one.
+
+## Signing Key
+
+- Created once with `.\scripts\new-signing-key.ps1`: ECDSA P-256, encrypted
+  with AES-256, by default at `%USERPROFILE%\.islora\update-key.pem`. `openssl`
+  asks for the password itself, and an existing key is never overwritten.
+- The public half is `RELEASE_PUBLIC_KEY` in
+  `crates/island-app/src/platform/update_verify.rs`.
+- The private key file is **never** committed to the repository. Keep a backup
+  of it, and remember the password.
+- If the key or its password is lost, installed copies can no longer be updated
+  from inside the app: a release signed with a new key fails their check. A new
+  key has to be built into a new release, which every user downloads by hand
+  once. There is no key rotation mechanism.
+- If someone gets both the key and its password, and also control of the GitHub
+  releases, they can offer a false update.
 
 ## Installer Strategy
 

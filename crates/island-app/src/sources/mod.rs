@@ -21,6 +21,7 @@ pub mod quick_radios;
 mod registry;
 pub mod screenshots;
 pub mod sharing;
+pub mod update;
 
 use std::sync::mpsc::{self, Receiver, Sender};
 

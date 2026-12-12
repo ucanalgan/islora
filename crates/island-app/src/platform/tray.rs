@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::mem::size_of;
 
+use island_core::update::Version;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -301,6 +302,21 @@ pub fn show_menu(
             _ => None,
         }
     }
+}
+
+/// Opens the release page of `version` in the browser, for a newer release.
+pub fn open_release_page(version: Version) {
+    std::thread::spawn(move || unsafe {
+        let url = format!("https://github.com/ucanalgan/islora/releases/tag/v{version}");
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    });
 }
 
 /// Opens this version's notes in the browser. The app itself fetches nothing.
