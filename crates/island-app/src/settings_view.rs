@@ -9,6 +9,9 @@ use island_core::layout::{
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 use island_core::settings::{Feature, HealthState, Language, PreferenceSource, SettingsTheme};
 use island_core::settings_search::{Section, search};
+use island_core::update::UpdateStatus;
+#[cfg(test)]
+use island_core::update::Version;
 
 pub const WINDOW_WIDTH: f32 = 840.0;
 pub const WINDOW_HEIGHT: f32 = 600.0;
@@ -221,12 +224,16 @@ pub enum Action {
     Style(IslandStyle),
     Layout(TaskLayout),
     Progress(ProgressStyle),
-    MonitorStep { next: bool },
+    MonitorStep {
+        next: bool,
+    },
     SoundWave,
     AirPodsEarPause,
     ReducedMotion,
     VisibleIdle,
-    QuickTimeout { next: bool },
+    QuickTimeout {
+        next: bool,
+    },
     WaveStyle(WaveStyle),
     WaveShape(WaveShape),
     WavePattern(WavePattern),
@@ -235,7 +242,10 @@ pub enum Action {
     SuppressNativeToast,
     FocusHidesNotifications,
     ClearMutedApps,
-    Preset { index: usize, longer: bool },
+    Preset {
+        index: usize,
+        longer: bool,
+    },
     Mode(StartMode),
     SaveCalendar,
     Autostart,
@@ -247,7 +257,15 @@ pub enum Action {
     ImportBackup,
     ConfirmImport,
     CancelImport,
-    SearchJump { section: Section, key: &'static str },
+    /// The switch for the daily check.
+    UpdateCheck,
+    CheckForUpdate,
+    InstallUpdate,
+    UpdateNotes,
+    SearchJump {
+        section: Section,
+        key: &'static str,
+    },
     ClearSearch,
     ResetFeature(Feature),
     ResetAll,
@@ -347,6 +365,9 @@ pub struct SettingsState {
     pub import_preview: Option<String>,
     /// What is wrong with the settings file and what to do, two lines; None while settings work normally.
     pub config_status: Option<(&'static str, &'static str)>,
+    /// Whether new versions are looked for and announced.
+    pub update_check: bool,
+    pub update: UpdateStatus,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1670,6 +1691,16 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
         view.caption_in(note.clone(), m.left, io_y + 42.0, m.width);
     }
 
+    // Below whatever the backup rows are showing, and clear of the status lines.
+    let below_backup = if state.import_preview.is_some() {
+        102.0
+    } else if state.backup_note.is_some() {
+        68.0
+    } else {
+        46.0
+    };
+    updates(view, state, m, io_y + below_backup);
+
     let version_y = m.height - 34.0;
     if let Some((what, todo)) = state.config_status {
         let status_y1 = version_y - 44.0;
@@ -1712,6 +1743,80 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
         version_y,
         m.width,
     );
+}
+
+/// The switch and where the update stands, then what can be done about it.
+fn updates(view: &mut View, state: &SettingsState, m: Metrics, y: f32) {
+    let lang = state.language;
+    let half = (m.width - GAP) / 2.0;
+    let row = |x, y| Rect {
+        x,
+        y,
+        width: half,
+        height: 30.0,
+    };
+    let right_x = m.left + half + GAP;
+    view.control(
+        Action::UpdateCheck,
+        Look::Switch {
+            on: state.update_check,
+        },
+        row(m.left, y),
+        tf(
+            lang,
+            "Tell me about new versions",
+            "Yeni sürümleri haber ver",
+        ),
+    );
+
+    let (caption, newer) = match state.update {
+        UpdateStatus::Idle => (None, false),
+        UpdateStatus::Checking => (
+            Some(tf(lang, "Checking…", "Denetleniyor…").to_owned()),
+            false,
+        ),
+        UpdateStatus::UpToDate => (Some(tf(lang, "Up to date", "Güncelsin").to_owned()), false),
+        UpdateStatus::Available(version) => (
+            Some(match lang {
+                Language::English => format!("{version} is available"),
+                Language::Turkish => format!("{version} hazır"),
+            }),
+            true,
+        ),
+        UpdateStatus::Downloading(_) => (
+            Some(tf(lang, "Downloading…", "İndiriliyor…").to_owned()),
+            true,
+        ),
+        UpdateStatus::Failed => (
+            Some(tf(lang, "Could not check", "Denetlenemedi").to_owned()),
+            false,
+        ),
+        UpdateStatus::NotWritable(_) => (
+            Some(tf(lang, "The folder is not writable", "Klasöre yazılamıyor").to_owned()),
+            true,
+        ),
+    };
+    if let Some(caption) = caption {
+        view.caption_in(caption, right_x, y + 6.0, half);
+    }
+
+    let (action, label) = if matches!(state.update, UpdateStatus::Available(_)) {
+        (Action::InstallUpdate, tf(lang, "Update", "Güncelle"))
+    } else {
+        (
+            Action::CheckForUpdate,
+            tf(lang, "Check for updates", "Güncellemeleri denetle"),
+        )
+    };
+    view.control(action, Look::Button, row(m.left, y + 34.0), label);
+    if newer {
+        view.control(
+            Action::UpdateNotes,
+            Look::Button,
+            row(right_x, y + 34.0),
+            tf(lang, "Release notes", "Sürüm notları"),
+        );
+    }
 }
 
 /// The next duration in that direction, always on a whole step.
@@ -1787,6 +1892,168 @@ mod tests {
             backup_note: None,
             import_preview: Some("3 eklenecek, 1 değişecek, 2 aynı".to_owned()),
             config_status: Some(("Durum", "Öneri")),
+            update_check: true,
+            update: UpdateStatus::Idle,
+        }
+    }
+
+    const NEWER: Version = Version {
+        major: 9,
+        minor: 8,
+        patch: 7,
+    };
+
+    const EVERY_UPDATE_STATUS: [UpdateStatus; 7] = [
+        UpdateStatus::Idle,
+        UpdateStatus::Checking,
+        UpdateStatus::UpToDate,
+        UpdateStatus::Available(NEWER),
+        UpdateStatus::Downloading(NEWER),
+        UpdateStatus::Failed,
+        UpdateStatus::NotWritable(NEWER),
+    ];
+
+    #[test]
+    fn general_shows_the_update_controls_for_each_status() {
+        use Action::{CheckForUpdate, InstallUpdate};
+        for (status, button, caption, notes) in [
+            (UpdateStatus::Idle, CheckForUpdate, None, false),
+            (
+                UpdateStatus::Checking,
+                CheckForUpdate,
+                Some("Denetleniyor…"),
+                false,
+            ),
+            (
+                UpdateStatus::UpToDate,
+                CheckForUpdate,
+                Some("Güncelsin"),
+                false,
+            ),
+            (
+                UpdateStatus::Available(NEWER),
+                InstallUpdate,
+                Some("9.8.7 hazır"),
+                true,
+            ),
+            (
+                UpdateStatus::Downloading(NEWER),
+                CheckForUpdate,
+                Some("İndiriliyor…"),
+                true,
+            ),
+            (
+                UpdateStatus::Failed,
+                CheckForUpdate,
+                Some("Denetlenemedi"),
+                false,
+            ),
+            (
+                UpdateStatus::NotWritable(NEWER),
+                CheckForUpdate,
+                Some("Klasöre yazılamıyor"),
+                true,
+            ),
+        ] {
+            let mut current = state(Page::General);
+            current.update = status;
+            let view = view(&current);
+            let label_of = |action| {
+                view.controls
+                    .iter()
+                    .find(|control| control.action == action)
+                    .map(|control| control.label.as_str())
+            };
+            let other = if button == InstallUpdate {
+                CheckForUpdate
+            } else {
+                InstallUpdate
+            };
+            let expected = if button == InstallUpdate {
+                "Güncelle"
+            } else {
+                "Güncellemeleri denetle"
+            };
+            assert_eq!(label_of(button), Some(expected), "{status:?}");
+            assert_eq!(label_of(other), None, "{status:?}");
+            assert_eq!(
+                label_of(Action::UpdateNotes),
+                notes.then_some("Sürüm notları"),
+                "{status:?}"
+            );
+            let texts: Vec<&str> = [
+                "Denetleniyor…",
+                "Güncelsin",
+                "9.8.7 hazır",
+                "İndiriliyor…",
+                "Denetlenemedi",
+                "Klasöre yazılamıyor",
+            ]
+            .into_iter()
+            .filter(|text| view.labels.iter().any(|label| label.text == *text))
+            .collect();
+            assert_eq!(texts, Vec::from_iter(caption), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_update_switch_reflects_the_setting_in_both_languages() {
+        for (on, language, text) in [
+            (true, Language::Turkish, "Yeni sürümleri haber ver"),
+            (false, Language::English, "Tell me about new versions"),
+        ] {
+            let mut current = state(Page::General);
+            current.update_check = on;
+            current.language = language;
+            let view = view(&current);
+            let switch = view
+                .controls
+                .iter()
+                .find(|control| control.action == Action::UpdateCheck)
+                .unwrap();
+            assert_eq!(switch.look, Look::Switch { on });
+            assert_eq!(switch.label, text);
+        }
+    }
+
+    #[test]
+    fn general_fits_the_smallest_window_with_the_longest_status_lines() {
+        use crate::config_notice::ConfigStatus;
+        let longest = [
+            ConfigStatus::MigrationFailed,
+            ConfigStatus::Legacy,
+            ConfigStatus::Recovery,
+            ConfigStatus::ReadOnly,
+            ConfigStatus::RestartNeeded,
+        ]
+        .map(|status| status.lines());
+        for lines in longest {
+            for update in EVERY_UPDATE_STATUS {
+                for (preview, note) in [(true, false), (false, true), (false, false)] {
+                    let mut current = state(Page::General);
+                    current.config_status = Some(lines);
+                    current.update = update;
+                    current.import_preview = preview.then(|| "3 eklenecek".to_owned());
+                    current.backup_note = note.then(|| "Yedek içe aktarıldı.".to_owned());
+                    let view = view_in(&current, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+                    let mut rects: Vec<Rect> =
+                        view.controls.iter().map(|control| control.bounds).collect();
+                    rects.extend(view.labels.iter().map(|label| label.bounds));
+                    for (index, rect) in rects.iter().enumerate() {
+                        assert!(
+                            rect.x >= 0.0 && rect.x + rect.width <= MIN_WINDOW_WIDTH,
+                            "{update:?} {rect:?}"
+                        );
+                        assert!(
+                            rect.y >= 0.0 && rect.y + rect.height <= MIN_WINDOW_HEIGHT,
+                            "{update:?} {rect:?}"
+                        );
+                        for other in &rects[index + 1..] {
+                            assert!(!overlaps(*rect, *other), "{update:?} {rect:?} {other:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 

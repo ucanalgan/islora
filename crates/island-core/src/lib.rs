@@ -34,6 +34,7 @@ pub mod settings_search;
 pub mod shelf;
 pub mod timer;
 pub mod transfer;
+pub mod update;
 
 pub use activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
 pub use fullscreen::FullscreenWatch;

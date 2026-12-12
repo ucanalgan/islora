@@ -1,11 +1,14 @@
 //! Maps the startup migration report and config mode to what the user sees (2C-4).
 
+use crate::i18n::tf;
 use crate::platform::config_migrate::{FallbackReason, MigrationReport};
 use island_core::config_state::RuntimeMode;
-use island_core::settings::HealthState;
+use island_core::settings::{HealthState, Language};
+use island_core::update::Version;
 use island_core::{Activity, Icon, Kind, Millis};
 
 pub(crate) const STARTUP_NOTICE_MS: Millis = 6_000;
+const UPDATE_NOTICE_MS: Millis = 6_000;
 
 pub(crate) fn startup_activity(notice: StartupNotice, now: Millis) -> Activity {
     let (title, detail) = notice.text();
@@ -14,6 +17,23 @@ pub(crate) fn startup_activity(notice: StartupNotice, now: Millis) -> Activity {
         detail: detail.to_owned(),
         icon: Some(Icon::Warning),
         expires_at: Some(now + STARTUP_NOTICE_MS),
+        ..Activity::new(Kind::Notification)
+    }
+}
+
+/// Announces a newer release; a click on it leads to the update button.
+pub(crate) fn update_activity(language: Language, version: Version, now: Millis) -> Activity {
+    Activity {
+        title: tf(
+            language,
+            "A new version is ready",
+            "Yeni s\u{fc}r\u{fc}m haz\u{131}r",
+        )
+        .to_owned(),
+        detail: version.to_string(),
+        icon: Some(Icon::Check),
+        opens_update: true,
+        expires_at: Some(now + UPDATE_NOTICE_MS),
         ..Activity::new(Kind::Notification)
     }
 }
@@ -161,6 +181,22 @@ mod tests {
             assert_eq!(activity.title, title);
             assert_eq!(activity.detail, detail);
             assert_eq!(activity.expires_at, Some(7_000));
+        }
+    }
+
+    #[test]
+    fn the_update_notice_names_the_version_and_opens_the_update_page() {
+        let version = Version::parse("1.2.0").unwrap();
+        for (language, title) in [
+            (Language::English, "A new version is ready"),
+            (Language::Turkish, "Yeni s\u{fc}r\u{fc}m haz\u{131}r"),
+        ] {
+            let activity = update_activity(language, version, 1_000);
+            assert_eq!(activity.title, title);
+            assert_eq!(activity.detail, "1.2.0");
+            assert_eq!(activity.kind, Kind::Notification);
+            assert_eq!(activity.expires_at, Some(7_000));
+            assert!(activity.opens_update);
         }
     }
 

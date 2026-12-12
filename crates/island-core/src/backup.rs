@@ -40,6 +40,7 @@ const PORTABLE_KEYS: &[&str] = &[
     "suppress_native_toast",
     "task_layout",
     "timer_presets",
+    "update_check",
     "visible_idle",
     "wave_pattern",
     "wave_shape",
@@ -546,6 +547,19 @@ wave_shape = \"pulse_dots\"
         assert_eq!(
             parsed.settings.get("wave_shape").map(String::as_str),
             Some("pulse_dots")
+        );
+    }
+
+    #[test]
+    fn a_backup_carries_the_update_preference_but_not_the_update_history() {
+        let config = "update_check = \"off\"\nupdate_last_check = \"1700000000\"\n\
+                      update_notified = \"1.2.3\"\n";
+        let backup = parse_and_verify(export_json(config).as_bytes()).unwrap();
+        assert_eq!(backup.settings.keys().collect::<Vec<_>>(), ["update_check"]);
+        let restored = apply_merge("", &backup);
+        assert_eq!(
+            config::read_value(&restored, "update_check").as_deref(),
+            Some("off")
         );
     }
 

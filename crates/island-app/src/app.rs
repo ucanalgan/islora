@@ -1,8 +1,9 @@
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::i18n::{t, tf};
 use crate::settings_view::{
@@ -31,6 +32,7 @@ use island_core::quick_controls::{
 };
 use island_core::settings::Language;
 use island_core::transfer::{NUDGE_MS, Stage, Transfer, WAIT_MS};
+use island_core::update::{UpdateStatus, Version};
 use island_core::{
     Activity, CalendarState, FocusView, Frame, FullscreenWatch, Icon, Indicator, Island,
     IslandStyle, Kind, LoadTracker, Material, MediaButton, MediaSnapshot, Millis, PanelView, Pill,
@@ -38,7 +40,8 @@ use island_core::{
     Upcoming,
 };
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, HDC, ScreenToClient};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -56,7 +59,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::config_notice;
 use crate::platform::config_migrate::MigrationReport;
@@ -66,6 +69,7 @@ use crate::platform::settings_window::{
 };
 use crate::platform::tray::{self, Command, MSG_TRAY, Tray};
 use crate::platform::uia::{self, A11yNode, A11yRole, MSG_UIA_INVOKE, UiaHost};
+use crate::platform::update_install::{self, InstallError};
 use crate::platform::window::{self, Placement};
 use crate::platform::{
     accessibility, autostart, drop_target, hotkey, native_osd, native_toast, settings, shell,
@@ -84,7 +88,7 @@ use crate::sources::imaging::{Imaging, MSG_IMAGING, Made};
 use crate::sources::keys::KeyEvent;
 use crate::sources::media::{MSG_MEDIA, MediaEvent, MediaSource};
 use crate::sources::notifications::{
-    Health as NotificationHealth, MSG_NOTIFICATIONS, NotificationSource,
+    self, Health as NotificationHealth, MSG_NOTIFICATIONS, NotificationSource,
     Update as NotificationUpdate,
 };
 use crate::sources::power::{self, PowerEvent, PowerWatch};
@@ -92,6 +96,7 @@ use crate::sources::privacy::{CameraWatch, MSG_CAMERA};
 use crate::sources::quick_brightness::{MSG_QUICK_BRIGHTNESS, QuickBrightness};
 use crate::sources::quick_radios::{MSG_QUICK_RADIOS, QuickRadios, RadioTarget, RadioUpdate};
 use crate::sources::sharing::{self, MSG_SHARING, SharedFile, Sharing, SharingEvent};
+use crate::sources::update;
 use crate::sources::{
     EarEvent, IndicatorSink, MSG_EAR_CHANGED, MSG_INDICATOR, MSG_NETWORK_CHANGED, clipboard, keys,
     network, screenshots,
@@ -117,6 +122,14 @@ const TIMER_DRAG_LEAVE: usize = 13;
 const TIMER_SCREEN_CLIP: usize = 14;
 const TIMER_RAISE: usize = 15;
 const TIMER_LOAD: usize = 16;
+const TIMER_UPDATE_CHECK: usize = 17;
+/// Looks again for a result that arrived while the app was busy.
+const TIMER_UPDATE_RESULT: usize = 18;
+/// The first look for a new version waits for startup to settle.
+const UPDATE_FIRST_CHECK_MS: u32 = 30_000;
+/// How often it is asked whether the daily check is due.
+const UPDATE_CHECK_MS: u32 = 60 * 60_000;
+const UPDATE_RETRY_MS: u32 = 500;
 
 /// When the pill looks settled. The compositor's own completion event only
 /// fires about 1.2 s after an animation starts, long after it visibly stopped.
@@ -410,6 +423,9 @@ struct App {
     alert_file: Option<String>,
     /// Whether that click shows the file in its folder instead.
     alert_reveals: bool,
+    /// Whether a click on the alert on screen leads to the update button.
+    alert_opens_update: bool,
+    update: update::Flow,
     /// Pictures just converted, which "show" selects in their folder.
     converted: Vec<String>,
     /// What is being dragged over the island, read when it arrived.
@@ -446,11 +462,42 @@ struct App {
     indicator_demo_step: Option<usize>,
 }
 
+/// How long a copy started by an update waits, all told, for the one it
+/// replaces to let go of the single-instance mutex.
+const AFTER_UPDATE_WAIT: Duration = Duration::from_secs(60);
+
+/// Creates the single-instance mutex, trying again until `deadline` while
+/// another process has it. Returns the handle, and whether it is still taken.
+fn claim_single_instance(name: PCWSTR, deadline: Instant) -> Result<(HANDLE, bool)> {
+    loop {
+        let handle = unsafe { CreateMutexW(None, true, name)? };
+        let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if !taken || Instant::now() >= deadline {
+            return Ok((handle, taken));
+        }
+        // Our own handle would keep the mutex alive.
+        unsafe { CloseHandle(handle)? };
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub fn run() -> Result<()> {
-    let _single_instance = unsafe { CreateMutexW(None, true, w!("Local\\Islora"))? };
+    let start = Instant::now();
     // A look at a new build, beside the copy the user keeps running.
     let second_copy = std::env::args().any(|a| a == "--second-copy");
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && !second_copy {
+    // After an update the old copy is on its way out, and still holds the mutex.
+    let after_update = argument_after("--after-update");
+    if let Some(pid) = after_update.as_ref().and_then(|pid| pid.parse().ok()) {
+        update_install::wait_for_exit(pid);
+    }
+    // A second copy runs beside the holder, so it has nothing to wait for.
+    let deadline = if after_update.is_some() && !second_copy {
+        start + AFTER_UPDATE_WAIT
+    } else {
+        start
+    };
+    let (_single_instance, taken) = claim_single_instance(w!("Local\\Islora"), deadline)?;
+    if taken && !second_copy {
         // Opening the app again is how most people will look for its settings.
         // Tests start it with arguments, and expect nothing but a quick exit.
         if std::env::args().len() == 1 {
@@ -681,6 +728,8 @@ pub fn run() -> Result<()> {
         shown_bubble: false,
         seekable_ms: None,
         alert_file: None,
+        alert_opens_update: false,
+        update: update::Flow::default(),
         shown_media: None,
         alert_reveals: false,
         converted: Vec::new(),
@@ -777,7 +826,14 @@ pub fn run() -> Result<()> {
         app.set_timer(TIMER_INDICATOR_DEMO, INDICATOR_DEMO_STEP_MS);
     }
     app.restart_ear();
+    if update::source().is_some() {
+        app.set_timer(TIMER_UPDATE_CHECK, UPDATE_FIRST_CHECK_MS);
+    }
     APP.with(|cell| *cell.borrow_mut() = Some(app));
+    // The copy an update replaced is gone by now.
+    if let Ok(exe) = std::env::current_exe() {
+        update_install::remove_old(&exe);
+    }
 
     // The island hides when idle, so nothing else would show that the app started.
     let welcome = settings::first_run() && std::env::args().len() == 1;
@@ -808,6 +864,7 @@ pub fn run() -> Result<()> {
             DispatchMessageW(&message);
         }
     }
+    update_install::close_for_exit();
 
     hotkey::unregister(island_window);
     APP.with(|cell| cell.borrow_mut().take());
@@ -959,6 +1016,10 @@ impl App {
             .activity
             .as_ref()
             .and_then(|activity| activity.file.clone());
+        self.alert_opens_update = frame
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.opens_update);
         self.shown_notification = frame
             .activity
             .as_ref()
@@ -1116,6 +1177,11 @@ impl App {
                 self.apply_fullscreen();
             }
             TIMER_LOAD => self.sample_system_load(),
+            TIMER_UPDATE_CHECK => self.on_update_timer(),
+            TIMER_UPDATE_RESULT => {
+                self.cancel_timer(TIMER_UPDATE_RESULT);
+                self.on_update();
+            }
             _ => {}
         }
     }
@@ -1252,6 +1318,12 @@ impl App {
                 clear_external_notification(&mut self.island, &mut self.active_notification);
                 self.refresh();
             }
+            return;
+        }
+        if std::mem::take(&mut self.alert_opens_update) {
+            self.island.remove(Kind::Notification);
+            self.open_settings_on(Page::General);
+            self.refresh();
             return;
         }
         if let Some(file) = self.alert_file.take() {
@@ -2287,6 +2359,18 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        self.show_settings(None);
+    }
+
+    /// Brings up the settings on `page`, whether or not they are open.
+    fn open_settings_on(&mut self, page: Page) {
+        if self.settings.is_some() {
+            self.on_settings_action(Action::Open(page));
+        }
+        self.show_settings(Some(page));
+    }
+
+    fn show_settings(&mut self, wanted: Option<Page>) {
         if let Some(window) = &self.settings {
             window.bring_to_front();
             return;
@@ -2302,10 +2386,12 @@ impl App {
             }
             self.last_settings_bounds = saved_bounds;
         }
-        let page = argument_after("--settings-page")
-            .and_then(|page| page.parse::<usize>().ok())
-            .and_then(|page| Page::ALL.get(page).copied())
-            .unwrap_or(self.last_settings_page);
+        let page = wanted.unwrap_or_else(|| {
+            argument_after("--settings-page")
+                .and_then(|page| page.parse::<usize>().ok())
+                .and_then(|page| Page::ALL.get(page).copied())
+                .unwrap_or(self.last_settings_page)
+        });
         let state = self.settings_state(page);
         match SettingsWindow::open(
             self.island_window,
@@ -2371,6 +2457,8 @@ impl App {
                     )
                 })
                 .map(config_notice::ConfigStatus::lines),
+            update_check: stored_update_check(),
+            update: self.update.status,
         }
     }
 
@@ -3185,6 +3273,20 @@ impl App {
                     )
                 }));
             }
+            Action::UpdateCheck => {
+                let value = if stored_update_check() { "off" } else { "on" };
+                settings::persist_or_rollback("update_check", value, || true);
+            }
+            Action::CheckForUpdate => self.start_update_check(false),
+            Action::InstallUpdate => self.start_update_install(),
+            Action::UpdateNotes => {
+                if let UpdateStatus::Available(version)
+                | UpdateStatus::Downloading(version)
+                | UpdateStatus::NotWritable(version) = self.update.status
+                {
+                    tray::open_release_page(version);
+                }
+            }
             Action::Demo => self.toggle_demo(),
             Action::Reload => self.reload(),
             Action::EditFile => settings::open_in_editor(),
@@ -3272,9 +3374,7 @@ impl App {
                 }
             }
             Action::Quit => {
-                unsafe {
-                    let _ = DestroyWindow(self.island_window);
-                }
+                self.quit();
                 return;
             }
         }
@@ -3288,6 +3388,180 @@ impl App {
         if let Some(window) = &mut self.settings {
             window.update(state);
         }
+    }
+
+    fn quit(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.island_window);
+        }
+    }
+
+    fn on_update_timer(&mut self) {
+        self.set_timer(TIMER_UPDATE_CHECK, UPDATE_CHECK_MS);
+        self.on_update();
+        let general = stored_general();
+        if update::auto_check_due(
+            automatic_checks_allowed(config_store::text().as_deref()),
+            update::source().is_some(),
+            update::unix_seconds(),
+            general.update_last_check,
+            self.update.checked_at,
+        ) {
+            self.start_update_check(true);
+            self.sync_settings_window();
+        }
+    }
+
+    /// Looks for a newer release on a worker thread, unless one is busy.
+    fn start_update_check(&mut self, automatic: bool) {
+        if self.update.job.is_some() {
+            return;
+        }
+        let (Some(source), Some(current)) =
+            (update::source(), Version::parse(env!("CARGO_PKG_VERSION")))
+        else {
+            self.update.status = UpdateStatus::Failed;
+            return;
+        };
+        self.update.status = update::status_while_checking(self.update.status, automatic);
+        self.update.job = Some(update::start(
+            self.island_window,
+            automatic,
+            None,
+            update::Done::Checked(update::CheckResult::Failed),
+            move || update::Done::Checked(update::check(&source, current)),
+        ));
+    }
+
+    /// Downloads the found release and puts it in this exe's place.
+    fn start_update_install(&mut self) {
+        let UpdateStatus::Available(version) = self.update.status else {
+            return;
+        };
+        if self.update.job.is_some() {
+            return;
+        }
+        let (Some(source), Some(manifest), Ok(exe)) = (
+            update::source(),
+            self.update.manifest,
+            std::env::current_exe(),
+        ) else {
+            self.update.status = UpdateStatus::Failed;
+            return;
+        };
+        self.update.status = UpdateStatus::Downloading(version);
+        let target = exe.clone();
+        self.update.job = Some(update::start(
+            self.island_window,
+            false,
+            Some(exe),
+            update::Done::Installed(Err(InstallError::Failed)),
+            move || update::Done::Installed(update::install(&source, &manifest, &target)),
+        ));
+    }
+
+    fn on_update(&mut self) {
+        let Some(done) = self.update.job.as_ref().and_then(update::Job::take) else {
+            return;
+        };
+        let Some(job) = self.update.job.take() else {
+            return;
+        };
+        match done {
+            update::Done::Checked(result) => self.finish_update_check(result, job.automatic),
+            update::Done::Installed(outcome) => {
+                if let Some(exe) = job.exe
+                    && self.finish_update_install(outcome, &exe)
+                {
+                    // Leaving: the windows are gone, so there is nothing to repaint.
+                    return;
+                }
+            }
+        }
+        self.sync_settings_window();
+    }
+
+    fn finish_update_check(&mut self, result: update::CheckResult, automatic: bool) {
+        self.update.status = update::status_after_check(self.update.status, result);
+        match result {
+            update::CheckResult::Available(manifest) => self.update.manifest = Some(manifest),
+            update::CheckResult::UpToDate => self.update.manifest = None,
+            update::CheckResult::Failed => {}
+        }
+        if !automatic {
+            return;
+        }
+        let checked_at = update::unix_seconds();
+        self.update.checked_at = Some(checked_at);
+        // Unsaved, these are only forgotten at the next start: nothing to report.
+        let _ = settings::try_remember("update_last_check", &checked_at.to_string());
+        let update::CheckResult::Available(manifest) = result else {
+            return;
+        };
+        let general = stored_general();
+        if general.update_check()
+            && update::should_notify(
+                manifest.version,
+                general.update_notified,
+                self.update.notified,
+            )
+            && !self.holds_back_update_notice()
+        {
+            self.update.notified = Some(manifest.version);
+            let _ = settings::try_remember("update_notified", &manifest.version.to_string());
+            self.announce_update(manifest.version);
+        }
+    }
+
+    /// Do not disturb and focus hold it back as they do Windows notifications;
+    /// it is then announced after a later check.
+    fn holds_back_update_notice(&self) -> bool {
+        self.focus_hides_notifications
+            && (notifications::is_windows_dnd()
+                || matches!(
+                    self.focus_state.status(),
+                    FocusStatus::Running { .. } | FocusStatus::Open
+                ))
+    }
+
+    fn announce_update(&mut self, version: Version) {
+        let now = self.now();
+        let activity = config_notice::update_activity(self.language, version, now);
+        let announcement = format!("{}. {}", activity.title, activity.detail);
+        self.island.upsert_at(activity, now);
+        self.island_uia
+            .announce("islora.notice", &announcement, false);
+        self.refresh();
+    }
+
+    /// Starts the new exe and leaves; if it will not start, the old one goes
+    /// back. Whether the app is leaving.
+    fn finish_update_install(
+        &mut self,
+        outcome: std::result::Result<(), InstallError>,
+        exe: &Path,
+    ) -> bool {
+        let UpdateStatus::Downloading(version) = self.update.status else {
+            return false;
+        };
+        match outcome {
+            Ok(()) => {
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                let args = update_install::relaunch_args(&args, std::process::id());
+                if update_install::launch(exe, &args) {
+                    self.quit();
+                    return true;
+                }
+                update_install::restore(exe);
+                self.update.status = UpdateStatus::Failed;
+            }
+            Err(InstallError::NotWritable) => {
+                self.update.status = UpdateStatus::NotWritable(version);
+                tray::open_release_page(version);
+            }
+            Err(InstallError::Failed) => self.update.status = UpdateStatus::Failed,
+        }
+        false
     }
 
     fn choose_start_mode(&mut self, mode: StartMode) {
@@ -5922,6 +6196,27 @@ fn stored_quick_timeout() -> u64 {
     })
 }
 
+fn stored_general() -> island_core::settings::General {
+    config_store::text().map_or_else(Default::default, |text| {
+        island_core::settings::Settings::read(&text).general
+    })
+}
+
+/// Without the settings text an `update_check = "off"` cannot be seen, so then
+/// nothing is checked. A new install has the text: it is written at first start,
+/// and on by default.
+fn automatic_checks_allowed(text: Option<&str>) -> bool {
+    text.is_some_and(|text| {
+        island_core::settings::Settings::read(text)
+            .general
+            .update_check()
+    })
+}
+
+fn stored_update_check() -> bool {
+    stored_general().update_check()
+}
+
 fn stored_wave_style() -> WaveStyle {
     config_store::text().map_or(WaveStyle::Normal, |text| {
         island_core::settings::Settings::read(&text)
@@ -6491,6 +6786,12 @@ unsafe extern "system" fn island_proc(
         MSG_MEDIA => {
             with_app(App::on_media);
         }
+        update::MSG_UPDATE => {
+            // A result must not be lost, or the settings stay on "Checking".
+            if with_app(App::on_update).is_none() {
+                unsafe { SetTimer(Some(hwnd), TIMER_UPDATE_RESULT, UPDATE_RETRY_MS, None) };
+            }
+        }
         MSG_NOTIFICATIONS => {
             with_app(App::on_notifications);
         }
@@ -6613,6 +6914,9 @@ unsafe extern "system" fn island_proc(
         uia::MSG_UIA_SET_VALUE => {
             with_app(|app| app.on_island_uia_set_value(wparam.0 as i32, lparam.0));
         }
+        // The session is ending: the process may go as soon as this returns,
+        // without the message loop ever finishing.
+        WM_ENDSESSION if wparam.0 != 0 => update_install::close_for_exit(),
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
         }
@@ -7461,5 +7765,39 @@ mod tests {
             300
         ));
         assert_eq!(active.as_ref().map(|n| n.id), Some(3));
+    }
+
+    #[test]
+    fn nothing_is_checked_without_the_settings_text_or_when_turned_off() {
+        assert!(!automatic_checks_allowed(None));
+        assert!(!automatic_checks_allowed(Some("update_check = \"off\"\n")));
+        // The text a new install starts with says nothing, which means on.
+        assert!(automatic_checks_allowed(Some("config_version = \"2\"\n")));
+    }
+
+    #[test]
+    fn a_restarted_copy_takes_the_mutex_only_once_it_is_free() {
+        let name = HSTRING::from(format!("Local\\IsloraTest-{}", std::process::id()));
+        let name = PCWSTR(name.as_ptr());
+        let now = Instant::now;
+        let (first, taken) = claim_single_instance(name, now()).unwrap();
+        assert!(!taken);
+        // Held for the whole wait: a second copy never gets it.
+        let start = now();
+        let (other, taken) =
+            claim_single_instance(name, start + Duration::from_millis(250)).unwrap();
+        assert!(taken && start.elapsed() >= Duration::from_millis(250));
+        unsafe { CloseHandle(other).unwrap() };
+        // Let go while waiting: it is taken then, long before the deadline.
+        let held = first.0 as isize;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            unsafe { CloseHandle(HANDLE(held as *mut _)).unwrap() };
+        });
+        let start = now();
+        let (own, taken) = claim_single_instance(name, start + Duration::from_secs(30)).unwrap();
+        release.join().unwrap();
+        assert!(!taken && start.elapsed() < Duration::from_secs(10));
+        unsafe { CloseHandle(own).unwrap() };
     }
 }

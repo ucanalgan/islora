@@ -341,6 +341,20 @@ pub const ENTRIES: &[SearchEntry] = &[
         description: "Adanın görüneceği monitörü seçin",
     },
     SearchEntry {
+        key: "update_check",
+        section: Section::General,
+        name: "Güncellemeler",
+        aliases: &[
+            "güncelle",
+            "güncelleme",
+            "update",
+            "sürüm",
+            "version",
+            "yeni sürüm",
+        ],
+        description: "Yeni sürümleri denetle, haber ver ve yükle",
+    },
+    SearchEntry {
         key: "backup_restore",
         section: Section::General,
         name: "Yedekleme ve Kurtarma",
@@ -442,6 +456,17 @@ mod tests {
         let alias_hits = search("json");
         assert_eq!(alias_hits[0].entry.key, "backup_restore");
         assert_eq!(alias_hits[0].rank, MatchRank::Alias);
+    }
+
+    #[test]
+    fn search_finds_the_update_setting_in_both_languages() {
+        for query in ["güncelle", "update", "sürüm"] {
+            let hits = search(query);
+            assert!(
+                hits.iter().any(|hit| hit.entry.key == "update_check"),
+                "{query}"
+            );
+        }
     }
 
     #[test]

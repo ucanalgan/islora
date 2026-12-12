@@ -162,6 +162,8 @@ pub struct Activity {
     pub file: Option<String>,
     /// Shows `file` in its folder on a click, instead of opening it.
     pub reveal: bool,
+    /// A click opens the settings page with the update button.
+    pub opens_update: bool,
     /// Files on their way to a phone.
     pub transfer: Option<TransferView>,
     /// A small confirmation, which uses the compact pill instead of an alert.
@@ -189,6 +191,7 @@ impl Activity {
             preview: None,
             file: None,
             reveal: false,
+            opens_update: false,
             transfer: None,
             brief: false,
         }

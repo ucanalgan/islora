@@ -6,20 +6,16 @@
 use std::fs::File;
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::platform::http_get;
 use island_core::ics::{self, Event};
 use windows::Foundation::Uri;
-use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
-use windows::Web::Http::{HttpClient, HttpCompletionOption, HttpMethod, HttpRequestMessage};
-use windows::Win32::Foundation::{E_ABORT, E_FAIL, E_INVALIDARG, HWND, LPARAM, WPARAM};
+use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND, LPARAM, WPARAM};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{Error, HSTRING, Result};
-use windows_future::{
-    AsyncOperationWithProgressCompletedHandler, AsyncStatus, IAsyncOperationWithProgress,
-};
 
 pub const MSG_CALENDAR: u32 = WM_APP + 7;
 
@@ -35,7 +31,6 @@ const LOOK_AHEAD_MS: i64 = 14 * 86_400_000;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Hard upper bound on downloaded or local iCalendar payload size (2 MiB).
 const MAX_CALENDAR_BYTES: usize = 2 * 1024 * 1024;
-const READ_CHUNK_BYTES: u32 = 64 * 1024;
 
 pub fn unix_now() -> i64 {
     SystemTime::now()
@@ -226,55 +221,6 @@ fn download(address: &str) -> Result<String> {
     download_with_limits(address, DOWNLOAD_TIMEOUT, MAX_CALENDAR_BYTES)
 }
 
-fn wait_with_progress<T, P>(op: &IAsyncOperationWithProgress<T, P>, deadline: Instant) -> Result<T>
-where
-    T: windows_core::RuntimeType + 'static,
-    P: windows_core::RuntimeType + 'static,
-{
-    let state = Arc::new((Mutex::new(false), Condvar::new()));
-    let signal = state.clone();
-    let handler = AsyncOperationWithProgressCompletedHandler::new(move |_, _| {
-        let (lock, cvar) = &*signal;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_all();
-        }
-        Ok(())
-    });
-    op.SetCompleted(&handler)?;
-
-    let (lock, cvar) = &*state;
-    let mut done = lock
-        .lock()
-        .map_err(|_| Error::new(E_FAIL, "calendar wait lock poisoned"))?;
-    while !*done {
-        if op.Status()? != AsyncStatus::Started {
-            break;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            drop(done);
-            let _ = op.Cancel();
-            return Err(Error::new(E_ABORT, "calendar download timed out"));
-        };
-        if remaining.is_zero() {
-            drop(done);
-            let _ = op.Cancel();
-            return Err(Error::new(E_ABORT, "calendar download timed out"));
-        }
-        let (guard, result) = cvar
-            .wait_timeout(done, remaining)
-            .map_err(|_| Error::new(E_FAIL, "calendar wait lock poisoned"))?;
-        done = guard;
-        if result.timed_out() && !*done && op.Status()? == AsyncStatus::Started {
-            drop(done);
-            let _ = op.Cancel();
-            return Err(Error::new(E_ABORT, "calendar download timed out"));
-        }
-    }
-    drop(done);
-    op.GetResults()
-}
-
 fn download_with_limits(address: &str, timeout: Duration, max_bytes: usize) -> Result<String> {
     let normalized =
         validate_calendar_url(address).ok_or_else(|| Error::new(E_INVALIDARG, "invalid scheme"))?;
@@ -282,38 +228,13 @@ fn download_with_limits(address: &str, timeout: Duration, max_bytes: usize) -> R
     let uri = Uri::CreateUri(&HSTRING::from(&normalized))?;
     let client = HttpClient::new()?;
     let request = HttpRequestMessage::Create(&HttpMethod::Get()?, &uri)?;
-    let send_op =
-        client.SendRequestWithOptionAsync(&request, HttpCompletionOption::ResponseHeadersRead)?;
-    let response = wait_with_progress(&send_op, deadline)?;
+    let response = http_get::send(&client, &request, deadline)?;
     if !response.IsSuccessStatusCode()? {
         return Err(Error::new(E_FAIL, "calendar http status error"));
     }
-    let content = response.Content()?;
-    let mut known_len = 0_u64;
-    if content.TryComputeLength(&mut known_len).unwrap_or(false) && known_len > max_bytes as u64 {
-        return Err(Error::new(E_FAIL, "calendar payload exceeds size limit"));
-    }
-
-    let stream_op = content.ReadAsInputStreamAsync()?;
-    let stream = wait_with_progress(&stream_op, deadline)?;
-    let mut bytes = Vec::new();
-    let buffer = Buffer::Create(READ_CHUNK_BYTES)?;
-    loop {
-        let read_op = stream.ReadAsync(&buffer, READ_CHUNK_BYTES, InputStreamOptions::Partial)?;
-        let filled = wait_with_progress(&read_op, deadline)?;
-        let len = filled.Length()? as usize;
-        if len == 0 {
-            break;
-        }
-        if bytes.len().saturating_add(len) > max_bytes {
-            return Err(Error::new(E_FAIL, "calendar payload exceeds size limit"));
-        }
-        let reader = DataReader::FromBuffer(&filled)?;
-        let mut chunk = vec![0_u8; len];
-        reader.ReadBytes(&mut chunk)?;
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(decode_calendar(bytes))
+    Ok(decode_calendar(http_get::read_body(
+        &response, deadline, max_bytes,
+    )?))
 }
 
 #[cfg(test)]

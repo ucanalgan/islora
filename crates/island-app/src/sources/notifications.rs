@@ -352,7 +352,7 @@ fn validate_notification_read<T>(
 /// 2. Official `SHQueryUserNotificationState` for presentation/quiet states.
 ///
 /// Fails open (`false`) if either API is unavailable.
-fn is_windows_dnd() -> bool {
+pub(crate) fn is_windows_dnd() -> bool {
     if query_wnf_dnd().unwrap_or(false) {
         return true;
     }

@@ -26,11 +26,11 @@ A live island for Windows 11. Islora shows what your PC is doing in a small blac
 </table>
 
 > [!NOTE]
-> The interface is in Turkish only, and Islora targets 64-bit Windows 11.
+> The interface is in English and Turkish: it follows the Windows display language (Turkish, otherwise English) and can be changed under Settings > General. Islora targets 64-bit Windows 11.
 
 ## Download
 
-Get `islora.exe` and `SHA256SUMS.txt` from the [latest release](https://github.com/ucanalgan/islora/releases/latest), put `islora.exe` in any folder and run it. There is no installer and **no silent auto-update** (see [release policy](docs/RELEASE_POLICY.md)).
+Get `islora.exe` and `SHA256SUMS.txt` from the [latest release](https://github.com/ucanalgan/islora/releases/latest), put `islora.exe` in any folder and run it. There is no installer, and **nothing is installed without your click** (see [Updates](#updates)).
 
 Verify the download in PowerShell before running:
 
@@ -38,7 +38,17 @@ Verify the download in PowerShell before running:
 Get-FileHash -Algorithm SHA256 .\islora.exe
 ```
 
-The file is not signed, so SmartScreen may warn you the first time. Choose **More info**, then **Run anyway**.
+The exe has no Windows code signature, so SmartScreen may warn you the first time. Choose **More info**, then **Run anyway**.
+
+## Updates
+
+From 1.1.0 on, Islora can update itself with one click. If you use 1.0.x, download 1.1.0 by hand once.
+
+While it runs, Islora asks GitHub once a day whether there is a newer version, and says so on the island once per version; click that notice to open **Ayarlar > Genel**. There, press **Güncelle**: Islora downloads the new exe, puts it where the old one was and restarts. **Güncellemeleri denetle** on the same page looks right away.
+
+Nothing is installed without that click. A release is accepted only if its description carries a valid signature from the Islora release key and its version is newer than yours, and the downloaded exe only if its size and SHA-256 match that description. If Islora cannot write to its folder, it says so and opens the release page instead.
+
+To stop the daily check, turn off **Yeni sürümleri haber ver** on the Genel page. Islora then asks GitHub only when you press **Güncellemeleri denetle** (see [release policy](docs/RELEASE_POLICY.md)).
 
 ## What it shows
 
@@ -101,10 +111,16 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `settings_theme` | Settings window theme: `system`, `dark`, or `light` (overridden automatically when Windows High Contrast is active). | `system` |
 | `airpods_ear_pause` | `on` pauses media when a supported wireless earbud is removed and resumes when put back. Also available under **Müzik Çalar**. | `on` |
 | `autostart` | `on` starts Islora with Windows. A new copy turns it on by itself until you turn it off on the Genel page. | `on` |
+| `update_check` | `off` stops the daily look for a new version and its notice. Also available under **Genel** as **Yeni sürümleri haber ver**. Islora keeps the time of the last check and the version it announced in the same file. | `on` |
 
 ## Privacy
 
-Islora has no account and no telemetry. On its own it makes one kind of network request: it downloads the calendar address you set, every 15 minutes.
+Islora has no account and no telemetry. On its own it makes two kinds of network request:
+
+- It downloads the calendar address you set, every 15 minutes.
+- Once a day it downloads two small files, the description of the latest release and its signature, from Islora's releases on GitHub. This is on by default. The only thing Islora says about itself is its name and version (`User-Agent: Islora/<version>`); it sends no cookies and nothing about you or your computer, though GitHub sees your IP address as with any download. Turn off **Yeni sürümleri haber ver** on the Genel page to stop it.
+
+The new exe itself is downloaded only when you press **Güncelle**.
 
 While you send files to a phone, and only then, Islora runs a small web server on your computer that only devices on the same network can reach. It answers only at an address with a one-time code in it, which the QR code carries, offers only the files you dropped, and stops once they are downloaded or after 5 minutes without a download. The files go straight from your computer to the phone and never through the internet. With **Doğrudan bağlan**, Islora also opens a Wi-Fi network of its own for the same time, with a new random password each time that only the code carries. The computer's internet is not shared over it, and the computer stays on its own network meanwhile. To tell whether a phone can get through, Islora reads Windows' firewall settings and the rules that name it. It never changes the firewall.
 
