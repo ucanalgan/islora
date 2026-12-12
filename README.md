@@ -26,7 +26,7 @@ A live island for Windows 11. Islora shows what your PC is doing in a small blac
 </table>
 
 > [!NOTE]
-> The interface is in Turkish only, and Islora targets 64-bit Windows 11.
+> The interface is in English and Turkish: it follows the Windows display language (Turkish, otherwise English) and can be changed under Settings > General. Islora targets 64-bit Windows 11.
 
 ## Download
 
