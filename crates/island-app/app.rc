@@ -2,3 +2,6 @@
 1 ICON "../../assets/app.ico"
 2 ICON "../../assets/tray-white.ico"
 3 ICON "../../assets/tray-black.ico"
+
+// RT_MANIFEST (24), id 1: the manifest Windows reads for an .exe.
+1 24 "islora.manifest"

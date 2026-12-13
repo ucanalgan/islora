@@ -2288,6 +2288,18 @@ mod screenshot_tests {
     use crate::settings_view::{OverrideBadges, SettingsState};
     use island_core::layout::{StartMode, WavePattern, WaveShape, WaveStyle};
     use island_core::presentation::PresentationPreferences;
+
+    /// The search box's hint (`EM_SETCUEBANNER`) needs common controls 6, which
+    /// only the exe's manifest can ask for. DPI awareness stays with the code.
+    #[test]
+    fn manifest_asks_for_common_controls_6_and_leaves_dpi_to_the_code() {
+        let manifest = include_str!("../../islora.manifest");
+        assert!(manifest.contains(r#"name="Microsoft.Windows.Common-Controls""#));
+        assert!(manifest.contains(r#"version="6.0.0.0""#));
+        assert!(!manifest.contains("dpiAware"));
+        let rc = include_str!("../../app.rc");
+        assert!(rc.contains(r#"1 24 "islora.manifest""#));
+    }
     use island_core::settings::HealthState;
 
     #[test]
