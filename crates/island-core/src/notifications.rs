@@ -213,6 +213,9 @@ impl NotificationQueue {
         self.manual_privacy
     }
 
+    /// The island stays hidden while the session is locked, so what arrives
+    /// meanwhile waits and shows in full once it is unlocked. The lock only
+    /// redacts a notice shown while locked, which the hiding should prevent.
     pub fn set_session_locked(&mut self, locked: bool) {
         self.session_locked = locked;
     }
@@ -652,5 +655,18 @@ mod tests {
         queue.set_session_locked(false);
         queue.add_at(notice(4, "chat"), 300, false);
         assert!(!queue.pop_at(300, false).unwrap().redacted);
+    }
+
+    /// What arrives during the lock is shown only after unlocking, to the
+    /// person who unlocked, so it shows in full.
+    #[test]
+    fn a_notice_that_waited_out_the_lock_shows_in_full() {
+        let mut queue = NotificationQueue::default();
+        queue.set_session_locked(true);
+        queue.add_at(notice(1, "chat"), 0, true);
+        queue.set_session_locked(false);
+        let popped = queue.pop_at(100, false).unwrap();
+        assert!(!popped.redacted);
+        assert_ne!(popped.activity(100).detail, "Yeni bildirim");
     }
 }
