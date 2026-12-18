@@ -61,6 +61,7 @@ use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
+use crate::artwork_accent::ArtworkAccentState;
 use crate::config_notice;
 use crate::platform::config_migrate::MigrationReport;
 use crate::platform::config_store;
@@ -334,6 +335,7 @@ struct App {
     material: Material,
     preferences: island_core::presentation::PresentationPreferences,
     sound_wave: bool,
+    album_artwork_color: bool,
     /// Whether music pauses when an AirPods earbud comes out.
     airpods_ear_pause: bool,
     reduced_motion: bool,
@@ -448,6 +450,9 @@ struct App {
     /// The files of the send under way, which the own network serves again.
     shared_files: Vec<DroppedFile>,
     imaging: Imaging,
+    media_session: Option<u64>,
+    media_snapshot: Option<MediaSnapshot>,
+    artwork_accent: ArtworkAccentState,
     progress_style: ProgressStyle,
     task_layout: TaskLayout,
     /// What the open music view shows, for buttons that depend on the player.
@@ -532,6 +537,7 @@ pub fn run() -> Result<()> {
         selected_monitor.as_deref(),
     )?;
     let sound_wave = stored_sound_wave();
+    let album_artwork_color = stored_album_artwork_color();
     let airpods_ear_pause = stored_airpods_ear_pause();
     let reduced_motion = stored_reduced_motion();
     let visible_idle = stored_visible_idle();
@@ -648,6 +654,7 @@ pub fn run() -> Result<()> {
         material: stored_material(),
         preferences,
         sound_wave,
+        album_artwork_color,
         airpods_ear_pause,
         reduced_motion,
         visible_idle,
@@ -744,6 +751,9 @@ pub fn run() -> Result<()> {
         firewall_ticket: 0,
         shared_files: Vec::new(),
         imaging: Imaging::new(island_window),
+        media_session: None,
+        media_snapshot: None,
+        artwork_accent: ArtworkAccentState::default(),
         progress_style: stored_progress_style(),
         task_layout: stored_task_layout(),
         offers_shuffle: false,
@@ -1080,9 +1090,16 @@ impl App {
             }
             self.window_visible = true;
         }
-        let resized = self
-            .renderer
-            .present(frame, &clock_text(), now, self.scrub, None, false)?;
+        let instant_accent =
+            !self.album_artwork_color || self.reduced_motion || accessibility::is_high_contrast();
+        let resized = self.renderer.present(
+            frame,
+            &clock_text(),
+            now,
+            self.scrub,
+            self.artwork_accent.current(),
+            instant_accent,
+        )?;
         let with_bubble = frame.secondary.is_some();
         if resized || presentation != self.shown || with_bubble != self.shown_bubble {
             let previous_bottom = self
@@ -2319,6 +2336,8 @@ impl App {
         self.sync_load_timer();
         self.calendar.set_address(calendar_address());
         self.sound_wave = stored_sound_wave();
+        self.album_artwork_color = stored_album_artwork_color();
+        self.sync_artwork_accent();
         let ear_pause = stored_airpods_ear_pause();
         if ear_pause != self.airpods_ear_pause {
             self.airpods_ear_pause = ear_pause;
@@ -4067,7 +4086,7 @@ impl App {
                     playing,
                 } => {
                     let (wanted, changed) = self.feed_ear_media(session, &snapshot, playing);
-                    latest = Some(snapshot);
+                    latest = Some((session, snapshot));
                     (wanted, changed || playing == Some(true), session)
                 }
                 // The pause did not work, so the stop that a resume was
@@ -4107,13 +4126,16 @@ impl App {
             }
         }
         self.run_ear_action(action);
-        let Some(update) = latest else {
+        let Some((session, update)) = latest else {
             return;
         };
         // The demo shows a made-up track, which real updates would wipe out.
         if self.demo_step.is_some() {
             return;
         }
+        self.media_session = session;
+        self.media_snapshot = update.clone();
+        self.sync_artwork_accent();
         match update {
             Some(snapshot) => self.island.upsert_media(snapshot, self.now()),
             None => self.island.remove(Kind::Media),
@@ -4703,11 +4725,31 @@ impl App {
         self.refresh();
     }
 
+    fn sync_artwork_accent(&mut self) {
+        let (session, media) = if self.demo_step.is_some() {
+            (None, None)
+        } else {
+            (self.media_session, self.media_snapshot.as_ref())
+        };
+        if let Some(request) = self
+            .artwork_accent
+            .update(self.album_artwork_color, session, media)
+            && !self.imaging.request_accent(request.clone())
+        {
+            self.artwork_accent.complete(&request, None);
+        }
+    }
+
     fn on_imaging(&mut self) {
+        let mut changed = false;
         for made in self.imaging.results() {
             match made {
-                Made::Thumbnail { path, picture } => self.island.set_thumbnail(&path, picture),
+                Made::Thumbnail { path, picture } => {
+                    self.island.set_thumbnail(&path, picture);
+                    changed = true;
+                }
                 Made::Converted(done) => {
+                    changed = true;
                     self.island.set_converting(false);
                     self.island.close_views();
                     let now = self.now();
@@ -4753,9 +4795,16 @@ impl App {
                         }
                     }
                 }
+                Made::ArtworkAccent { request, color } => {
+                    if self.artwork_accent.complete(&request, color) {
+                        changed = true;
+                    }
+                }
             }
         }
-        self.refresh();
+        if changed {
+            self.refresh();
+        }
     }
 
     fn notify_conversion_failed(&mut self, reason: Option<&str>) {
@@ -6063,6 +6112,14 @@ fn stored_sound_wave() -> bool {
         island_core::settings::Settings::read(&text)
             .music
             .sound_wave()
+    })
+}
+
+fn stored_album_artwork_color() -> bool {
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .music
+            .album_artwork_color()
     })
 }
 
