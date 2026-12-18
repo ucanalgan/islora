@@ -185,6 +185,7 @@ pub struct ClockText {
 #[derive(Clone, PartialEq)]
 pub struct MediaScene {
     pub artwork: Option<Arc<[u8]>>,
+    pub artwork_accent: Option<[u8; 3]>,
     pub playing: bool,
     pub shuffle: Option<bool>,
     pub repeat: Option<RepeatMode>,
@@ -281,6 +282,7 @@ fn compact_media_end(media: &MediaScene, companion: Option<&Companion>, wave_vis
 fn media_scene(media: &MediaSnapshot, timing: Option<Timing>) -> MediaScene {
     MediaScene {
         artwork: media.artwork.clone(),
+        artwork_accent: None,
         playing: media.playing,
         shuffle: media.shuffle,
         repeat: media.repeat,
@@ -926,6 +928,7 @@ impl Scene {
             painting.bars.push(BarRun {
                 bounds,
                 opacity: 0.16,
+                rgb: None,
             });
             painting.texts.push(canvas.text(
                 t("Show", "G\u{f6}ster"),
@@ -1211,6 +1214,7 @@ impl Scene {
                     painting.bars.push(BarRun {
                         bounds: other,
                         opacity: if transfer.nudge { 0.3 } else { 0.14 },
+                        rgb: None,
                     });
                     painting.texts.push(canvas.text(
                         t("Connect directly", "Do\u{11f}rudan ba\u{11f}lan"),
@@ -1333,6 +1337,7 @@ impl Scene {
             painting.bars.push(BarRun {
                 bounds: stop,
                 opacity: 0.14,
+                rgb: None,
             });
             painting.texts.push(canvas.text(
                 t("Stop", "Durdur"),
@@ -1380,6 +1385,7 @@ impl Scene {
             painting.bars.push(BarRun {
                 bounds,
                 opacity: 0.14,
+                rgb: None,
             });
             painting.texts.push(canvas.text(
                 t("Hide", "Gizle"),
@@ -1683,6 +1689,7 @@ impl Scene {
                     painting.bars.push(BarRun {
                         bounds,
                         opacity: 0.16,
+                        rgb: None,
                     });
                 }
                 let opacity = if chosen { 1.0 } else { 0.6 };
@@ -1717,6 +1724,7 @@ impl Scene {
             painting.bars.push(BarRun {
                 bounds,
                 opacity: 0.14,
+                rgb: None,
             });
             painting
                 .owned_labels
@@ -1734,6 +1742,7 @@ impl Scene {
         painting.bars.push(BarRun {
             bounds: quick,
             opacity: 0.16,
+            rgb: None,
         });
         painting.texts.push(canvas.text(
             crate::i18n::t("Quick Controls", "Hızlı Kontroller"),
@@ -1794,13 +1803,20 @@ impl Scene {
             };
             let top = PROGRESS_Y + (PROGRESS_HEIGHT - height) / 2.0;
             let filled = PROGRESS_WIDTH * timing.permille as f32 / 1000.0;
+            let accent = if media.is_music {
+                media.artwork_accent
+            } else {
+                None
+            };
             painting.bars.push(BarRun {
                 bounds: canvas.bounds(PROGRESS_X, top, PROGRESS_WIDTH, height),
                 opacity: 0.2,
+                rgb: None,
             });
             painting.bars.push(BarRun {
                 bounds: canvas.bounds(PROGRESS_X, top, filled.max(height), height),
                 opacity: 1.0,
+                rgb: accent,
             });
             if timing.scrubbing {
                 let middle = PROGRESS_Y + PROGRESS_HEIGHT / 2.0;
@@ -1813,6 +1829,7 @@ impl Scene {
                 painting.bars.push(BarRun {
                     bounds,
                     opacity: 1.0,
+                    rgb: accent,
                 });
             }
 
@@ -1955,6 +1972,7 @@ fn music_strip<'a>(
     painting.bars.push(BarRun {
         bounds: canvas.bounds(24.0, top - 1.0, canvas.width - 48.0, 1.0),
         opacity: 0.12,
+        rgb: None,
     });
     let middle = top + (STRIP_HEIGHT - 4.0) / 2.0;
     canvas.artwork(painting, media, LEFT, middle - ART / 2.0, ART, 4.0);
@@ -2179,6 +2197,7 @@ fn quick_controls_panel<'a>(
                 painting.bars.push(BarRun {
                     bounds,
                     opacity: 0.18,
+                    rgb: None,
                 });
                 painting.texts.push(canvas.text(
                     tf(lang, "Set up calendar", "Takvim ayarla"),
@@ -2340,6 +2359,7 @@ fn quick_controls_panel<'a>(
             painting.bars.push(BarRun {
                 bounds,
                 opacity: 0.18,
+                rgb: None,
             });
             let fallback = if view.page == QuickPage::Volume {
                 tf(
@@ -2365,6 +2385,7 @@ fn quick_controls_panel<'a>(
             painting.bars.push(BarRun {
                 bounds,
                 opacity: 0.16,
+                rgb: None,
             });
             painting.texts.push(canvas.text(
                 if muted {
@@ -2585,6 +2606,7 @@ fn shelf_panel<'a>(view: &'a ShelfView, canvas: &Canvas) -> Painting<'a> {
     painting.bars.push(BarRun {
         bounds: clear,
         opacity: 0.14,
+        rgb: None,
     });
     painting
         .texts
@@ -2795,6 +2817,7 @@ impl Canvas {
             painting.bars.push(BarRun {
                 bounds,
                 opacity: 1.0,
+                rgb: None,
             });
         }
     }
@@ -3160,6 +3183,7 @@ mod tests {
             detail: String::new(),
             media: Some(MediaScene {
                 artwork: None,
+                artwork_accent: None,
                 playing: true,
                 shuffle: None,
                 repeat: None,
@@ -3200,6 +3224,120 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn expanded_music_accent_colors_fill_and_scrub_knob_only() {
+        let accent = Some([180, 90, 45]);
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = Some(true);
+        media.artwork_accent = accent;
+        media.timing = Some(Timing {
+            elapsed: "1:00".into(),
+            remaining: "-2:00".into(),
+            permille: 333,
+            scrubbing: true,
+        });
+
+        let bars = |scene: &Scene, pill: Pill| {
+            scene
+                .painting(pill, 1.0, pill.radius, false, Material::Black)
+                .bars
+                .iter()
+                .map(|bar| (bar.rgb, bar.opacity))
+                .collect::<Vec<_>>()
+        };
+        let scrubbed = vec![(None, 0.2), (accent, 1.0), (accent, 1.0), (None, 1.0)];
+        assert_eq!(bars(&scene, Pill::EXPANDED), scrubbed);
+
+        scene.media.as_mut().unwrap().playing = false;
+        assert_eq!(bars(&scene, Pill::EXPANDED), scrubbed);
+
+        scene.media.as_mut().unwrap().is_music = false;
+        assert_eq!(
+            bars(&scene, Pill::EXPANDED),
+            vec![(None, 0.2), (None, 1.0), (None, 1.0), (None, 1.0)]
+        );
+
+        let media = scene.media.as_mut().unwrap();
+        media.is_music = true;
+        let timing = media.timing.as_mut().unwrap();
+        timing.scrubbing = false;
+        timing.permille = 0;
+        assert_eq!(
+            bars(&scene, Pill::EXPANDED),
+            vec![(None, 0.2), (accent, 1.0), (None, 1.0)]
+        );
+
+        scene.media.as_mut().unwrap().artwork_accent = None;
+        assert_eq!(
+            bars(&scene, Pill::EXPANDED),
+            vec![(None, 0.2), (None, 1.0), (None, 1.0)]
+        );
+
+        let media = scene.media.as_mut().unwrap();
+        media.artwork_accent = accent;
+        media.timing = None;
+        assert_eq!(bars(&scene, Pill::EXPANDED), vec![(None, 1.0)]);
+        scene.presentation = Presentation::Compact;
+        assert!(
+            bars(&scene, Pill::COMPACT)
+                .iter()
+                .all(|bar| bar.0.is_none())
+        );
+
+        let canvas = Canvas {
+            scale: 1.0,
+            width: Pill::EXPANDED.width,
+            height: Pill::EXPANDED.height + STRIP_HEIGHT,
+            corner: Pill::EXPANDED.radius,
+            notch: false,
+        };
+        let mut strip = Painting::default();
+        music_strip(&mut strip, scene.media.as_ref().unwrap(), "Track", &canvas);
+        assert_eq!(strip.bars.len(), 1);
+        assert_eq!(strip.bars[0].rgb, None);
+        assert_eq!(strip.bars[0].opacity, 0.12);
+
+        scene.presentation = Presentation::Expanded;
+        scene.media = None;
+        scene.hideable = true;
+        assert_eq!(bars(&scene, Pill::EXPANDED), vec![(None, 0.14)]);
+    }
+
+    #[test]
+    fn accent_changes_scene_equality_but_timing_stays_in_place() {
+        let mut before = playing_music(false);
+        before.presentation = Presentation::Expanded;
+        let media = before.media.as_mut().unwrap();
+        media.artwork_accent = Some([180, 90, 45]);
+        media.timing = Some(Timing {
+            elapsed: "1:00".into(),
+            remaining: "-2:00".into(),
+            permille: 333,
+            scrubbing: false,
+        });
+
+        let mut after = before.clone();
+        after
+            .media
+            .as_mut()
+            .unwrap()
+            .timing
+            .as_mut()
+            .unwrap()
+            .permille = 334;
+        assert!(before != after);
+        assert!(before.differs_only_in_value(&after));
+
+        let mut after = before.clone();
+        for accent in [None, Some([45, 90, 180])] {
+            after.media.as_mut().unwrap().artwork_accent = accent;
+            assert!(before != after);
+            assert!(!before.differs_only_in_value(&after));
+        }
     }
 
     #[test]

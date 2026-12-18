@@ -1501,6 +1501,7 @@ impl SettingsWindow {
                     painting.bars.push(BarRun {
                         bounds: place(spot.x, spot.y, spot.width, spot.height),
                         opacity: own * opacity,
+                        rgb: None,
                     });
                 }
                 Mark::Ring {
