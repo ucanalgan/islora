@@ -20,6 +20,7 @@ pub const MAX_BACKUP_BYTES: usize = 64 * 1024;
 /// Explicitly excludes `calendar_ics_url` (secret), `monitor` (device-specific),
 /// and `autostart` (machine-local startup registration).
 const PORTABLE_KEYS: &[&str] = &[
+    "album_artwork_color",
     "focus_hides_notifications",
     "high_priority_apps",
     "indicator_style",
@@ -548,6 +549,41 @@ wave_shape = \"pulse_dots\"
             parsed.settings.get("wave_shape").map(String::as_str),
             Some("pulse_dots")
         );
+    }
+
+    #[test]
+    fn album_artwork_color_survives_backup_roundtrip() {
+        let old_backup =
+            parse_and_verify(export_json("sound_wave = \"off\"\n").as_bytes()).unwrap();
+        assert!(!old_backup.settings.contains_key("album_artwork_color"));
+
+        for (value, previous) in [("on", "off"), ("off", "on")] {
+            let config = config::write_value("", "album_artwork_color", value);
+            let backup = parse_and_verify(export_json(&config).as_bytes()).unwrap();
+            assert_eq!(
+                backup
+                    .settings
+                    .get("album_artwork_color")
+                    .map(String::as_str),
+                Some(value)
+            );
+
+            let current = config::write_value("", "album_artwork_color", previous);
+            let restored = apply_merge(&current, &backup);
+            assert_eq!(
+                config::read_value(&restored, "album_artwork_color").as_deref(),
+                Some(value)
+            );
+            let restored_old = apply_merge(&restored, &old_backup);
+            assert_eq!(
+                config::read_value(&restored_old, "album_artwork_color").as_deref(),
+                Some(value)
+            );
+            assert_eq!(
+                config::read_value(&restored_old, "sound_wave").as_deref(),
+                Some("off")
+            );
+        }
     }
 
     #[test]

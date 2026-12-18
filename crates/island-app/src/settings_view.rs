@@ -176,6 +176,7 @@ pub struct OverrideBadges {
     pub settings_theme: PreferenceSource,
     pub indicator_style: PreferenceSource,
     pub media_layout: PreferenceSource,
+    pub album_artwork_color: PreferenceSource,
     pub sound_wave: PreferenceSource,
     pub wave_shape: PreferenceSource,
     pub wave_pattern: PreferenceSource,
@@ -193,6 +194,7 @@ impl Default for OverrideBadges {
             settings_theme: PreferenceSource::Default,
             indicator_style: PreferenceSource::Default,
             media_layout: PreferenceSource::Default,
+            album_artwork_color: PreferenceSource::Default,
             sound_wave: PreferenceSource::Default,
             wave_shape: PreferenceSource::Default,
             wave_pattern: PreferenceSource::Default,
@@ -228,6 +230,7 @@ pub enum Action {
         next: bool,
     },
     SoundWave,
+    AlbumArtworkColor,
     AirPodsEarPause,
     ReducedMotion,
     VisibleIdle,
@@ -327,6 +330,8 @@ pub struct SettingsState {
     pub progress: ProgressStyle,
     pub monitor_label: String,
     pub sound_wave: bool,
+    pub album_artwork_color: bool,
+    pub artwork_accent: Option<[u8; 3]>,
     pub airpods_ear_pause: bool,
     pub reduced_motion: bool,
     pub visible_idle: bool,
@@ -691,7 +696,19 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
     for (index, item) in matches.into_iter().take(max_rows).enumerate() {
         let y = TOP + index as f32 * 60.0;
         let sec = Page::from_section(item.entry.section).label_in(lang);
-        let label = format!("{}  ·  {}", item.entry.name, sec);
+        let (name, description) = if item.entry.key == "album_artwork_color" {
+            (
+                tf(lang, "Album artwork color", "Albüm kapağı rengi"),
+                tf(
+                    lang,
+                    "Matches the sound wave and progress bar to the album artwork.",
+                    "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
+                ),
+            )
+        } else {
+            (item.entry.name, item.entry.description)
+        };
+        let label = format!("{name}  ·  {sec}");
         view.control(
             Action::SearchJump {
                 section: item.entry.section,
@@ -706,7 +723,7 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
             },
             label,
         );
-        view.caption_in(item.entry.description, m.left, y + 38.0, m.width);
+        view.caption_in(description, m.left, y + 38.0, m.width);
     }
 }
 
@@ -944,7 +961,7 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
 
 fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let preview = m.preview_rect(96.0);
+    let preview = m.preview_rect(80.0);
     view.preview = Some(preview);
     view.caption_in(
         tf(
@@ -953,11 +970,11 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             "Müzik görünümü ve dekoratif ses dalgası ayarları",
         ),
         m.left,
-        preview.y + preview.height + 6.0,
+        preview.y + preview.height + 4.0,
         m.width,
     );
 
-    let y0 = preview.y + preview.height + 32.0;
+    let y0 = preview.y + preview.height + 26.0;
     view.caption_in(
         caption_with_source_in(
             tf(lang, "Music layout", "Müzik görünümü"),
@@ -970,9 +987,9 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     );
     view.choices_in(
         m.left,
-        y0 + 20.0,
+        y0 + 19.0,
         m.width,
-        CHOICE_HEIGHT,
+        36.0,
         MediaLayout::ALL.map(|layout| {
             let lbl = match layout {
                 MediaLayout::Compact => tf(lang, "Compact", "Kompakt"),
@@ -987,7 +1004,36 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
         }),
     );
 
-    let y1 = y0 + 68.0;
+    let y1 = y0 + 62.0;
+    view.control(
+        Action::AlbumArtworkColor,
+        Look::Switch {
+            on: state.album_artwork_color,
+        },
+        Rect {
+            x: m.left,
+            y: y1,
+            width: m.width,
+            height: 36.0,
+        },
+        caption_with_source_in(
+            tf(lang, "Album artwork color", "Albüm kapağı rengi"),
+            state.overrides.album_artwork_color,
+            lang,
+        ),
+    );
+    view.caption_in(
+        tf(
+            lang,
+            "Matches the sound wave and progress bar to the album artwork.",
+            "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
+        ),
+        m.left,
+        y1 + 38.0,
+        m.width,
+    );
+
+    let y2 = y1 + 62.0;
     view.control(
         Action::SoundWave,
         Look::Switch {
@@ -995,9 +1041,9 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
         },
         Rect {
             x: m.left,
-            y: y1,
+            y: y2,
             width: m.width,
-            height: 38.0,
+            height: 36.0,
         },
         caption_with_source_in(
             tf(lang, "Sound wave", "Ses dalgası"),
@@ -1012,11 +1058,11 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             "Dekoratif müzik göstergesi; ses analizi yapmaz",
         ),
         m.left,
-        y1 + 42.0,
+        y2 + 38.0,
         m.width,
     );
 
-    let y2 = y1 + 66.0;
+    let y3 = y2 + 62.0;
     view.caption_in(
         caption_with_source_in(
             tf(lang, "Wave shape", "Dalga şekli"),
@@ -1024,12 +1070,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             lang,
         ),
         m.left,
-        y2,
+        y3,
         m.width,
     );
     view.choices_in(
         m.left,
-        y2 + 20.0,
+        y3 + 19.0,
         m.width,
         36.0,
         WaveShape::ALL.map(|shape| {
@@ -1045,7 +1091,7 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
 
     let half = (m.width - GAP) / 2.0;
     let right_x = m.left + half + GAP;
-    let y3 = y2 + 66.0;
+    let y4 = y3 + 61.0;
     view.caption_in(
         caption_with_source_in(
             tf(lang, "Wave pattern", "Dalga deseni"),
@@ -1053,12 +1099,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             lang,
         ),
         m.left,
-        y3,
+        y4,
         half,
     );
     view.choices_in(
         m.left,
-        y3 + 20.0,
+        y4 + 19.0,
         half,
         36.0,
         WavePattern::ALL.map(|pattern| {
@@ -1081,12 +1127,12 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             lang,
         ),
         right_x,
-        y3,
+        y4,
         half,
     );
     view.choices_in(
         right_x,
-        y3 + 20.0,
+        y4 + 19.0,
         half,
         36.0,
         WaveStyle::ALL.map(|style| {
@@ -1098,7 +1144,7 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             (Action::WaveStyle(style), state.wave_style == style, lbl)
         }),
     );
-    let y4 = y3 + 66.0;
+    let y5 = y4 + 63.0;
     view.control(
         Action::AirPodsEarPause,
         Look::Switch {
@@ -1106,9 +1152,9 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
         },
         Rect {
             x: m.left,
-            y: y4,
+            y: y5,
             width: m.width,
-            height: 38.0,
+            height: 36.0,
         },
         tf(
             lang,
@@ -1863,6 +1909,8 @@ mod tests {
             progress: ProgressStyle::Ring,
             monitor_label: "Ekran 1 · Birincil".into(),
             sound_wave: true,
+            album_artwork_color: false,
+            artwork_accent: None,
             airpods_ear_pause: true,
             reduced_motion: false,
             visible_idle: false,
@@ -2567,6 +2615,89 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn music_settings_exposes_album_artwork_color_switch_in_both_languages() {
+        for (lang, expected_title, expected_desc, query) in [
+            (
+                Language::English,
+                "Album artwork color",
+                "Matches the sound wave and progress bar to the album artwork.",
+                "artwork",
+            ),
+            (
+                Language::Turkish,
+                "Albüm kapağı rengi",
+                "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
+                "kapak",
+            ),
+        ] {
+            let mut s = state(Page::MusicPlayer);
+            s.language = lang;
+            assert!(!s.album_artwork_color);
+            s.sound_wave = false;
+
+            for (width, height) in [
+                (WINDOW_WIDTH, WINDOW_HEIGHT),
+                (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            ] {
+                let v = view_in(&s, width, height);
+                let control = v
+                    .controls
+                    .iter()
+                    .find(|c| c.action == Action::AlbumArtworkColor)
+                    .expect("album artwork color switch must be present even when wave is off");
+                assert_eq!(control.label, expected_title);
+                assert_eq!(control.look, Look::Switch { on: false });
+                assert!(v.labels.iter().any(|l| l.text == expected_desc));
+
+                // Tab order places AlbumArtworkColor between MediaLayout and SoundWave.
+                let order = v.focus_order(Page::MusicPlayer);
+                let layout_pos = order
+                    .iter()
+                    .position(|f| matches!(f, Focus::Control(Action::MediaLayout(_))))
+                    .unwrap();
+                let color_pos = order
+                    .iter()
+                    .position(|f| *f == Focus::Control(Action::AlbumArtworkColor))
+                    .unwrap();
+                let wave_pos = order
+                    .iter()
+                    .position(|f| *f == Focus::Control(Action::SoundWave))
+                    .unwrap();
+                assert!(layout_pos < color_pos && color_pos < wave_pos);
+            }
+
+            // Toggle on reflects Look::Switch { on: true }.
+            s.album_artwork_color = true;
+            let on_view = view(&s);
+            let on_control = on_view
+                .controls
+                .iter()
+                .find(|c| c.action == Action::AlbumArtworkColor)
+                .unwrap();
+            assert_eq!(on_control.look, Look::Switch { on: true });
+
+            // Search finds the setting in MusicPlayer with localized title and description.
+            let mut search_state = state(Page::Appearance);
+            search_state.language = lang;
+            search_state.search_query = query.to_owned();
+            let sv = view(&search_state);
+            let hit = sv
+                .controls
+                .iter()
+                .find(|c| {
+                    c.action
+                        == Action::SearchJump {
+                            section: Section::MusicPlayer,
+                            key: "album_artwork_color",
+                        }
+                })
+                .expect("search must return album_artwork_color in MusicPlayer");
+            assert!(hit.label.starts_with(expected_title), "{}", hit.label);
+            assert!(sv.labels.iter().any(|l| l.text == expected_desc));
         }
     }
 }

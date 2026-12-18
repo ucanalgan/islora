@@ -1497,10 +1497,12 @@ impl SettingsWindow {
                 Mark::Bar {
                     at: spot,
                     opacity: own,
+                    rgb,
                 } => {
                     painting.bars.push(BarRun {
                         bounds: place(spot.x, spot.y, spot.width, spot.height),
                         opacity: own * opacity,
+                        rgb: *rgb,
                     });
                 }
                 Mark::Ring {
@@ -1859,6 +1861,7 @@ enum Mark {
     Bar {
         at: Rect,
         opacity: f32,
+        rgb: Option<[u8; 3]>,
     },
     Ring {
         x: f32,
@@ -1868,13 +1871,9 @@ enum Mark {
         fraction: f32,
     },
     /// Light along the edge of the shape, as far as the send got.
-    Edge {
-        fraction: f32,
-    },
+    Edge { fraction: f32 },
     /// The shape filled from the left, as far as the send got.
-    Fill {
-        fraction: f32,
-    },
+    Fill { fraction: f32 },
 }
 
 impl Mark {
@@ -2074,7 +2073,11 @@ fn music_marks(state: &SettingsState, task_beside: bool) -> Vec<Mark> {
             width: 3.0,
             height: bar,
         };
-        marks.push(Mark::Bar { at, opacity: 1.0 });
+        marks.push(Mark::Bar {
+            at,
+            opacity: 1.0,
+            rgb: state.artwork_accent,
+        });
     }
     marks
 }
@@ -2354,6 +2357,8 @@ mod screenshot_tests {
             focus_hides_notifications: true,
             muted_app_count: 0,
             sound_wave: true,
+            album_artwork_color: false,
+            artwork_accent: None,
             wave_style: WaveStyle::Normal,
             wave_shape: WaveShape::FluidWave,
             wave_pattern: WavePattern::Drift,
@@ -2654,5 +2659,81 @@ mod screenshot_tests {
             &out,
         )
         .expect("render settings screenshot");
+    }
+
+    #[test]
+    fn music_preview_uses_effective_accent_or_white() {
+        let mut state = SettingsState {
+            page: Page::MusicPlayer,
+            settings_theme: SettingsTheme::Dark,
+            material: Material::Black,
+            preferences: PresentationPreferences::default(),
+            style: IslandStyle::Island,
+            layout: TaskLayout::Bubble,
+            progress: ProgressStyle::Ring,
+            monitor_label: "Ana ekran".into(),
+            sound_wave: true,
+            album_artwork_color: false,
+            artwork_accent: None,
+            wave_style: WaveStyle::Normal,
+            wave_shape: WaveShape::FluidWave,
+            wave_pattern: WavePattern::Drift,
+            airpods_ear_pause: true,
+            reduced_motion: false,
+            visible_idle: false,
+            suppress_native_osd: false,
+            native_osd_status: None,
+            quick_timeout: 5,
+            battery_saver: false,
+            notices_off: Vec::new(),
+            windows_notifications: false,
+            suppress_native_toast: false,
+            focus_hides_notifications: false,
+            muted_app_count: 0,
+            presets: [5, 10, 15, 25],
+            mode: StartMode::Focus,
+            autostart: false,
+            language: island_core::settings::Language::Turkish,
+            demo_running: false,
+            calendar_note: None,
+            notification_note: None,
+            confirm_action: None,
+            overrides: OverrideBadges::default(),
+            search_query: String::new(),
+            health: HealthState::Healthy,
+            backup_note: None,
+            import_preview: None,
+            config_status: None,
+            update_check: true,
+            update: island_core::update::UpdateStatus::Idle,
+        };
+
+        let white_bars: Vec<_> = music_marks(&state, false)
+            .into_iter()
+            .filter_map(|mark| match mark {
+                Mark::Bar { rgb, .. } => Some(rgb),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(white_bars, vec![None, None, None, None]);
+
+        state.album_artwork_color = true;
+        state.artwork_accent = Some([220, 60, 40]);
+        let accented_bars: Vec<_> = music_marks(&state, false)
+            .into_iter()
+            .filter_map(|mark| match mark {
+                Mark::Bar { rgb, .. } => Some(rgb),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            accented_bars,
+            vec![
+                Some([220, 60, 40]),
+                Some([220, 60, 40]),
+                Some([220, 60, 40]),
+                Some([220, 60, 40]),
+            ]
+        );
     }
 }

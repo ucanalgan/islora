@@ -106,10 +106,12 @@ pub struct TextRun<'a> {
     pub even_digits: bool,
 }
 
-/// A white rounded bar, used for the progress track and its fill.
+/// A rounded bar, used for the progress track and its fill.
 pub struct BarRun {
     pub bounds: Bounds,
     pub opacity: f32,
+    /// White when no RGB colour is given.
+    pub rgb: Option<[u8; 3]>,
 }
 
 /// A coloured shape, drawn below everything else. Colours are red, green, blue
@@ -466,10 +468,11 @@ impl Painter {
             unsafe { self.draw_code(dc, code)? };
         }
         for bar in &painting.bars {
+            let [r, g, b] = bar.rgb.unwrap_or([255; 3]);
             let color = D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
+                r: f32::from(r) / 255.0,
+                g: f32::from(g) / 255.0,
+                b: f32::from(b) / 255.0,
                 a: bar.opacity,
             };
             let radius = bar.bounds.height / 2.0;

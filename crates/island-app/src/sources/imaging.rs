@@ -2,24 +2,27 @@
 //! shelf, and pictures saved in another format beside their original.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SendError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use island_core::artwork_color::extract_accent;
 use island_core::convert::{self, JPG_QUALITY, SMALLER_QUALITY, Target};
 use island_core::files::extension;
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    E_INVALIDARG, GENERIC_READ, GENERIC_WRITE, HWND, LPARAM, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
-    IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, IWICPixelFormatInfo2,
-    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeHighQualityCubic,
-    WICBitmapPaletteTypeMedianCut, WICBitmapTransformFlipHorizontal,
-    WICBitmapTransformFlipVertical, WICBitmapTransformOptions, WICBitmapTransformRotate0,
-    WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
-    WICBitmapUsePremultipliedAlpha, WICDecodeMetadataCacheOnDemand,
+    GUID_WICPixelFormat32bppRGBA, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
+    IWICPixelFormatInfo2, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeMedianCut,
+    WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+    WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+    WICBitmapTransformRotate270, WICBitmapUsePremultipliedAlpha, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
 use windows::Win32::System::Com::{
@@ -39,9 +42,27 @@ pub const MSG_IMAGING: u32 = WM_APP + 20;
 const HEIF_MISSING: &str = "HEIC için Windows'un HEIF uzantısı gerekli";
 const AV1_MISSING: &str = "AVIF için Windows'un AV1 uzantısı gerekli";
 
+const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ARTWORK_EDGE: u32 = 8_192;
+const MAX_ARTWORK_PIXELS: u64 = 32_000_000;
+const ARTWORK_SAMPLE_MAX_EDGE: u32 = 64;
+
+#[derive(Clone, Debug)]
+pub(crate) struct AccentRequest {
+    pub generation: u64,
+    pub artwork: Arc<[u8]>,
+}
+
 pub enum Made {
-    Thumbnail { path: String, picture: Arc<[u8]> },
+    Thumbnail {
+        path: String,
+        picture: Arc<[u8]>,
+    },
     Converted(Converted),
+    ArtworkAccent {
+        request: AccentRequest,
+        color: Option<[u8; 3]>,
+    },
 }
 
 pub struct Converted {
@@ -55,10 +76,12 @@ pub struct Converted {
 pub(crate) enum Job {
     Thumbnails { paths: Vec<String>, size: i32 },
     Convert { paths: Vec<String>, target: Target },
+    ArtworkAccent,
 }
 
 pub struct Imaging {
     jobs: Option<Sender<Job>>,
+    pending_accent: Arc<Mutex<Option<AccentRequest>>>,
     receiver: Receiver<Made>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -68,18 +91,29 @@ impl Imaging {
     pub fn new(window: HWND) -> Self {
         let (sender, receiver) = channel();
         let (jobs_tx, jobs_rx) = channel::<Job>();
+        let pending_accent = Arc::new(Mutex::new(None));
+        let worker_pending = Arc::clone(&pending_accent);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let window_raw = window.0 as isize;
         let worker = std::thread::Builder::new()
             .name("imaging".into())
             .spawn(move || {
-                run_worker(window_raw, jobs_rx, sender, worker_stop, create_wic);
+                run_worker(
+                    window_raw,
+                    jobs_rx,
+                    worker_pending,
+                    sender,
+                    worker_stop,
+                    create_wic,
+                );
             })
             .inspect_err(|error| eprintln!("imaging thread failed to start: {error}"))
             .ok();
+        let jobs = worker.is_some().then_some(jobs_tx);
         Self {
-            jobs: Some(jobs_tx),
+            jobs,
+            pending_accent,
             receiver,
             stop,
             worker,
@@ -109,11 +143,36 @@ impl Imaging {
             None => Err(SendError(job)),
         }
     }
+
+    /// Queues an album artwork accent extraction, replacing any unstarted request.
+    pub(crate) fn request_accent(&self, request: AccentRequest) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(jobs) = &self.jobs else {
+            return false;
+        };
+        let Ok(mut slot) = self.pending_accent.lock() else {
+            return false;
+        };
+        let was_empty = slot.replace(request).is_none();
+        drop(slot);
+        if was_empty && jobs.send(Job::ArtworkAccent).is_err() {
+            if let Ok(mut slot) = self.pending_accent.lock() {
+                *slot = None;
+            }
+            return false;
+        }
+        true
+    }
 }
 
 impl Drop for Imaging {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.pending_accent.lock() {
+            *slot = None;
+        }
         drop(self.jobs.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -121,9 +180,14 @@ impl Drop for Imaging {
     }
 }
 
+fn take_pending_accent(pending: &Mutex<Option<AccentRequest>>) -> Option<AccentRequest> {
+    pending.lock().ok().and_then(|mut slot| slot.take())
+}
+
 fn run_worker(
     window: isize,
     inbox: Receiver<Job>,
+    pending_accent: Arc<Mutex<Option<AccentRequest>>>,
     sender: Sender<Made>,
     stop: Arc<AtomicBool>,
     mut create_factory: impl FnMut() -> Result<IWICImagingFactory>,
@@ -159,6 +223,16 @@ fn run_worker(
                         send(&sender, window, Made::Converted(done));
                     }
                 }
+                Job::ArtworkAccent => {
+                    if let Some(request) = take_pending_accent(&pending_accent) {
+                        let color = sample_artwork_rgba(wic, &request.artwork)
+                            .ok()
+                            .and_then(|pixels| extract_accent(&pixels));
+                        if !stop.load(Ordering::Acquire) {
+                            send(&sender, window, Made::ArtworkAccent { request, color });
+                        }
+                    }
+                }
             }
             if stop.load(Ordering::Acquire) {
                 break;
@@ -173,6 +247,7 @@ fn run_worker(
             break;
         }
         let is_conversion = matches!(first, Job::Convert { .. });
+        let is_accent = matches!(first, Job::ArtworkAccent);
         let Err(error) = with_com(&mut create_factory, |wic| work(wic, first)) else {
             break;
         };
@@ -192,6 +267,18 @@ fn run_worker(
                     ),
                     preview: None,
                 }),
+            );
+        } else if is_accent
+            && !stop.load(Ordering::Acquire)
+            && let Some(request) = take_pending_accent(&pending_accent)
+        {
+            send(
+                &sender,
+                window,
+                Made::ArtworkAccent {
+                    request,
+                    color: None,
+                },
             );
         }
     }
@@ -592,9 +679,376 @@ fn preview(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> Result<Vec<u8
     }
 }
 
+fn sample_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || width > MAX_ARTWORK_EDGE || height > MAX_ARTWORK_EDGE {
+        return None;
+    }
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    if pixels > MAX_ARTWORK_PIXELS {
+        return None;
+    }
+    if width <= ARTWORK_SAMPLE_MAX_EDGE && height <= ARTWORK_SAMPLE_MAX_EDGE {
+        return Some((width, height));
+    }
+    let max_edge = u64::from(ARTWORK_SAMPLE_MAX_EDGE);
+    let (w, h) = if width >= height {
+        let scaled_h = (u64::from(height) * max_edge + u64::from(width) / 2) / u64::from(width);
+        (ARTWORK_SAMPLE_MAX_EDGE, scaled_h.clamp(1, max_edge) as u32)
+    } else {
+        let scaled_w = (u64::from(width) * max_edge + u64::from(height) / 2) / u64::from(height);
+        (scaled_w.clamp(1, max_edge) as u32, ARTWORK_SAMPLE_MAX_EDGE)
+    };
+    Some((w, h))
+}
+
+/// Decodes the first frame of `encoded` into straight sRGB RGBA pixels, scaled
+/// so its longest side is at most 64 pixels without upscaling smaller covers.
+pub(crate) fn sample_artwork_rgba(
+    wic: &IWICImagingFactory,
+    encoded: &[u8],
+) -> Result<Vec<[u8; 4]>> {
+    if encoded.is_empty() || encoded.len() > MAX_ARTWORK_BYTES {
+        return Err(E_INVALIDARG.into());
+    }
+    // SAFETY: `wic` is a valid STA WIC factory; `SHCreateMemStream` copies `encoded`;
+    // `stride` and `byte_len` are computed with checked arithmetic before `CopyPixels`.
+    unsafe {
+        let stream = SHCreateMemStream(Some(encoded)).ok_or_else(Error::empty)?;
+        let decoder =
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let mut source: IWICBitmapSource = frame.cast()?;
+        let (mut width, mut height) = (0, 0);
+        source.GetSize(&mut width, &mut height)?;
+        let (target_w, target_h) =
+            sample_dimensions(width, height).ok_or_else(|| Error::from(E_INVALIDARG))?;
+        if (target_w, target_h) != (width, height) {
+            let scaler = wic.CreateBitmapScaler()?;
+            scaler.Initialize(
+                &source,
+                target_w,
+                target_h,
+                WICBitmapInterpolationModeHighQualityCubic,
+            )?;
+            source = scaler.cast()?;
+        }
+        let rgba = converted_to(wic, &source, &GUID_WICPixelFormat32bppRGBA)?;
+        let stride = target_w
+            .checked_mul(4)
+            .ok_or_else(|| Error::from(E_INVALIDARG))?;
+        let byte_len = stride
+            .checked_mul(target_h)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| Error::from(E_INVALIDARG))?;
+        let mut bytes = vec![0_u8; byte_len];
+        rgba.CopyPixels(std::ptr::null(), stride, &mut bytes)?;
+        let pixels = bytes.as_chunks::<4>().0.to_vec();
+        Ok(pixels)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_test_image(
+        wic: &IWICImagingFactory,
+        width: u32,
+        height: u32,
+        rgba: &[[u8; 4]],
+        container: &windows::core::GUID,
+    ) -> Vec<u8> {
+        unsafe {
+            let raw: Vec<u8> = rgba.iter().flatten().copied().collect();
+            let source = wic
+                .CreateBitmapFromMemory(
+                    width,
+                    height,
+                    &GUID_WICPixelFormat32bppRGBA,
+                    width * 4,
+                    &raw,
+                )
+                .unwrap();
+            let stream = SHCreateMemStream(None).unwrap();
+            let encoder = wic.CreateEncoder(container, std::ptr::null()).unwrap();
+            encoder
+                .Initialize(&stream, WICBitmapEncoderNoCache)
+                .unwrap();
+            let mut frame = None;
+            encoder
+                .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                .unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.SetSize(width, height).unwrap();
+            let mut format = if *container == GUID_ContainerFormatPng {
+                GUID_WICPixelFormat32bppBGRA
+            } else {
+                GUID_WICPixelFormat24bppBGR
+            };
+            frame.SetPixelFormat(&mut format).unwrap();
+            let ready = converted_to(wic, &source.cast().unwrap(), &format).unwrap();
+            frame.WriteSource(&ready, std::ptr::null()).unwrap();
+            frame.Commit().unwrap();
+            encoder.Commit().unwrap();
+
+            let mut stat = STATSTG::default();
+            stream.Stat(&mut stat, STATFLAG_NONAME).unwrap();
+            stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+            let mut bytes = vec![0_u8; stat.cbSize as usize];
+            let mut read = 0;
+            stream
+                .Read(
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len() as u32,
+                    Some(&mut read),
+                )
+                .ok()
+                .unwrap();
+            bytes.truncate(read as usize);
+            bytes
+        }
+    }
+
+    #[test]
+    fn sample_artwork_scales_and_preserves_rgba() {
+        with_com(create_wic, |wic| {
+            // Large PNG (128x64 -> scaled to 64x32) with pure red and straight alpha.
+            let png_big = encode_test_image(
+                wic,
+                128,
+                64,
+                &[[220, 40, 20, 200]; 128 * 64],
+                &GUID_ContainerFormatPng,
+            );
+            let samples = sample_artwork_rgba(wic, &png_big).unwrap();
+            assert_eq!(samples.len(), 64 * 32);
+            let center = samples[16 * 64 + 32];
+            // Straight alpha preserves un-premultiplied RGB values (~220, 40, 20, 200).
+            assert!(
+                center[0] >= 210 && center[1] <= 50 && center[2] <= 30,
+                "{center:?}"
+            );
+            assert!((195..=205).contains(&center[3]), "{center:?}");
+
+            // Small PNG (16x8) is not upscaled.
+            let png_small = encode_test_image(
+                wic,
+                16,
+                8,
+                &[[10, 200, 30, 255]; 16 * 8],
+                &GUID_ContainerFormatPng,
+            );
+            let small_samples = sample_artwork_rgba(wic, &png_small).unwrap();
+            assert_eq!(small_samples.len(), 16 * 8);
+            assert_eq!(small_samples[0], [10, 200, 30, 255]);
+
+            // JPEG (96x96 -> scaled to 64x64) with blue tint and full alpha.
+            let jpeg = encode_test_image(
+                wic,
+                96,
+                96,
+                &[[20, 40, 230, 255]; 96 * 96],
+                &GUID_ContainerFormatJpeg,
+            );
+            let jpeg_samples = sample_artwork_rgba(wic, &jpeg).unwrap();
+            assert_eq!(jpeg_samples.len(), 64 * 64);
+            let px = jpeg_samples[32 * 64 + 32];
+            assert!(
+                px[2] > 200 && px[0] < 60 && px[1] < 80 && px[3] == 255,
+                "{px:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn sample_artwork_rejects_malformed_or_oversized() {
+        assert_eq!(sample_dimensions(0, 100), None);
+        assert_eq!(sample_dimensions(100, 0), None);
+        assert_eq!(sample_dimensions(MAX_ARTWORK_EDGE + 1, 64), None);
+        assert_eq!(sample_dimensions(64, MAX_ARTWORK_EDGE + 1), None);
+        assert_eq!(sample_dimensions(6_000, 6_000), None);
+        assert_eq!(sample_dimensions(8_192, 3_906), Some((64, 31)));
+        assert_eq!(sample_dimensions(32, 16), Some((32, 16)));
+        assert_eq!(sample_dimensions(1000, 1), Some((64, 1)));
+
+        with_com(create_wic, |wic| {
+            assert!(sample_artwork_rgba(wic, &[]).is_err());
+            assert!(sample_artwork_rgba(wic, b"not a valid image").is_err());
+            let oversized = vec![0_u8; MAX_ARTWORK_BYTES + 1];
+            assert!(sample_artwork_rgba(wic, &oversized).is_err());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn accent_mailbox_replaces_pending_requests() {
+        let mut red_png = Vec::new();
+        let mut green_png = Vec::new();
+        let mut blue_png = Vec::new();
+        with_com(create_wic, |wic| {
+            red_png = encode_test_image(
+                wic,
+                8,
+                8,
+                &[[240, 20, 20, 255]; 64],
+                &GUID_ContainerFormatPng,
+            );
+            green_png = encode_test_image(
+                wic,
+                8,
+                8,
+                &[[20, 220, 20, 255]; 64],
+                &GUID_ContainerFormatPng,
+            );
+            blue_png = encode_test_image(
+                wic,
+                8,
+                8,
+                &[[30, 80, 240, 255]; 64],
+                &GUID_ContainerFormatPng,
+            );
+        })
+        .unwrap();
+
+        let art_a: Arc<[u8]> = Arc::from(red_png);
+        let art_b: Arc<[u8]> = Arc::from(green_png);
+        let art_c: Arc<[u8]> = Arc::from(blue_png);
+
+        // Closed or missing worker rejects requests.
+        let (dead_tx, dead_rx) = channel();
+        drop(dead_rx);
+        let dead_imaging = Imaging {
+            jobs: Some(dead_tx),
+            pending_accent: Arc::new(Mutex::new(None)),
+            receiver: channel().1,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        assert!(!dead_imaging.request_accent(AccentRequest {
+            generation: 1,
+            artwork: Arc::clone(&art_a),
+        }));
+        assert!(dead_imaging.pending_accent.lock().unwrap().is_none());
+
+        let no_worker = Imaging {
+            jobs: None,
+            pending_accent: Arc::new(Mutex::new(None)),
+            receiver: channel().1,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        assert!(!no_worker.request_accent(AccentRequest {
+            generation: 1,
+            artwork: Arc::clone(&art_a),
+        }));
+
+        // COM/WIC setup failure emits a None result for the pending accent request.
+        {
+            let (jobs, inbox) = channel();
+            let pending = Arc::new(Mutex::new(Some(AccentRequest {
+                generation: 99,
+                artwork: Arc::clone(&art_a),
+            })));
+            let (sender, results) = channel();
+            jobs.send(Job::ArtworkAccent).unwrap();
+            drop(jobs);
+            run_worker(
+                0,
+                inbox,
+                Arc::clone(&pending),
+                sender,
+                Arc::new(AtomicBool::new(false)),
+                || Err(windows::Win32::Foundation::E_FAIL.into()),
+            );
+            let received: Vec<_> = results.into_iter().collect();
+            let [Made::ArtworkAccent { request, color }] = received.as_slice() else {
+                panic!("expected one failed accent result, got {}", received.len());
+            };
+            assert_eq!(request.generation, 99);
+            assert!(Arc::ptr_eq(&request.artwork, &art_a));
+            assert_eq!(*color, None);
+            assert!(pending.lock().unwrap().is_none());
+        }
+
+        // While A is blocked in COM setup, B is queued and replaced by C; only A and C run.
+        let (jobs_tx, jobs_rx) = channel();
+        let (res_tx, res_rx) = channel();
+        let pending = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let worker_pending = Arc::clone(&pending);
+        let worker_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            let mut first_call = true;
+            run_worker(0, jobs_rx, worker_pending, res_tx, worker_stop, || {
+                if first_call {
+                    first_call = false;
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                create_wic()
+            });
+        });
+
+        let imaging = Imaging {
+            jobs: Some(jobs_tx),
+            pending_accent: Arc::clone(&pending),
+            receiver: res_rx,
+            stop,
+            worker: Some(worker),
+        };
+
+        assert!(imaging.request_accent(AccentRequest {
+            generation: 1,
+            artwork: Arc::clone(&art_a),
+        }));
+        // Wait until worker has popped the first Job::ArtworkAccent and entered create_factory.
+        entered_rx.recv().unwrap();
+        // Wait until A is taken? Actually create_factory runs BEFORE take_pending_accent!
+        // So sending B then C now replaces A in the mailbox -> only C runs!
+        assert!(imaging.request_accent(AccentRequest {
+            generation: 2,
+            artwork: Arc::clone(&art_b),
+        }));
+        assert!(imaging.request_accent(AccentRequest {
+            generation: 3,
+            artwork: Arc::clone(&art_c),
+        }));
+        release_tx.send(()).unwrap();
+
+        let received = imaging.receiver.recv().unwrap();
+        let Made::ArtworkAccent { request, color } = received else {
+            panic!("expected ArtworkAccent result");
+        };
+        assert_eq!(request.generation, 3);
+        assert!(Arc::ptr_eq(&request.artwork, &art_c));
+        let rgb = color.expect("blue cover should produce an accent");
+        assert!(rgb[2] > rgb[0] && rgb[2] > rgb[1], "{rgb:?}");
+        assert!(imaging.results().is_empty());
+
+        // Sending a new request after the slot was drained wakes the worker again.
+        assert!(imaging.request_accent(AccentRequest {
+            generation: 4,
+            artwork: Arc::clone(&art_a),
+        }));
+        let received_d = imaging.receiver.recv().unwrap();
+        let Made::ArtworkAccent {
+            request: req_d,
+            color: color_d,
+        } = received_d
+        else {
+            panic!("expected second ArtworkAccent result");
+        };
+        assert_eq!(req_d.generation, 4);
+        assert!(Arc::ptr_eq(&req_d.artwork, &art_a));
+        let rgb_d = color_d.expect("red cover should produce an accent");
+        assert!(rgb_d[0] > rgb_d[1] && rgb_d[0] > rgb_d[2], "{rgb_d:?}");
+        assert!(imaging.results().is_empty());
+        drop(imaging);
+    }
 
     #[test]
     fn imaging_worker_retries_setup_after_a_failed_job() {
@@ -636,14 +1090,21 @@ mod tests {
         drop(jobs);
 
         let mut attempts = 0;
-        run_worker(0, inbox, sender, Arc::new(AtomicBool::new(false)), || {
-            attempts += 1;
-            if attempts <= 2 {
-                Err(windows::Win32::Foundation::E_FAIL.into())
-            } else {
-                create_wic()
-            }
-        });
+        run_worker(
+            0,
+            inbox,
+            Arc::new(Mutex::new(None)),
+            sender,
+            Arc::new(AtomicBool::new(false)),
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(windows::Win32::Foundation::E_FAIL.into())
+                } else {
+                    create_wic()
+                }
+            },
+        );
 
         let output = dir.join("source.png");
         let png = std::fs::read(&output);
@@ -674,6 +1135,7 @@ mod tests {
         drop(inbox);
         let imaging = Imaging {
             jobs: Some(jobs),
+            pending_accent: Arc::new(Mutex::new(None)),
             receiver: channel().1,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
