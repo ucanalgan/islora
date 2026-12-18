@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::sync::Arc;
 use std::time::Duration;
 
 use island_core::layout::{BUBBLE_GAP, NOTCH_SHOULDER, WavePattern, WaveShape, WaveStyle};
@@ -43,6 +44,7 @@ use super::text::Painter;
 const FADE_IN: Duration = Duration::from_millis(240);
 const FADE_OUT: Duration = Duration::from_millis(130);
 const FADE_IN_DELAY: Duration = Duration::from_millis(50);
+const ACCENT_FADE: Duration = Duration::from_millis(250);
 /// New content starts this much smaller and grows with the pill, from its top
 /// edge, instead of waiting inside it to be revealed.
 const CONTENT_START_SCALE: f32 = 0.92;
@@ -78,6 +80,211 @@ fn wave_origin(shape: WaveShape, pill: Pill, origin: Vector2, scale: f32) -> Vec
 #[cfg(test)]
 mod wave_geometry_tests {
     use super::*;
+
+    fn music_scene(artwork: &Arc<[u8]>, now: Millis, presentation: Presentation) -> Scene {
+        let media = island_core::MediaSnapshot {
+            new_position: true,
+            shuffle: None,
+            repeat: None,
+            title: "Track".into(),
+            artist: "Artist".into(),
+            playing: true,
+            position_ms: 1_000,
+            duration_ms: 60_000,
+            rate: 1.0,
+            sampled_at: 0,
+            can_seek: true,
+            is_music: true,
+            can_previous: true,
+            can_next: true,
+            artwork: Some(artwork.clone()),
+        };
+        let frame = Frame {
+            presentation,
+            activity: Some(media.into_activity(0)),
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: None,
+            chime: false,
+            wake_at: None,
+        };
+        let clock = ClockText {
+            time: String::new(),
+            date: String::new(),
+        };
+        Scene::new(&frame, &clock, now, None, true)
+    }
+
+    #[test]
+    fn wave_accent_transition_policy() {
+        let a = Some([120, 60, 30]);
+        let b = Some([30, 60, 120]);
+        let c = Some([60, 120, 30]);
+        let mut state = AccentState::default();
+        for (target, instant, expected) in [
+            (a, false, AccentAction::Animate),
+            (b, false, AccentAction::Animate),
+            (b, false, AccentAction::Keep),
+            (b, true, AccentAction::Snap),
+            (b, true, AccentAction::Keep),
+            (None, false, AccentAction::Snap),
+            (None, true, AccentAction::Keep),
+            (a, false, AccentAction::Animate),
+            (b, false, AccentAction::Animate),
+            (c, false, AccentAction::Animate),
+        ] {
+            let (next, action) = state.transition(target, instant);
+            assert_eq!(action, expected);
+            assert_eq!(next.target, target);
+            state = next;
+        }
+        assert_eq!(state.transition(c, false).1, AccentAction::Keep);
+        assert_eq!(
+            wave_color(None),
+            Color {
+                A: 220,
+                R: 255,
+                G: 255,
+                B: 255
+            }
+        );
+        assert_eq!(
+            wave_color(c),
+            Color {
+                A: 220,
+                R: 60,
+                G: 120,
+                B: 30
+            }
+        );
+    }
+
+    #[test]
+    fn accent_change_forces_update_when_scene_geometry_is_equal() {
+        let artwork: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let before = music_scene(&artwork, 0, Presentation::Expanded);
+        let mut after = before.clone();
+        let a = [120, 60, 30];
+        after.set_artwork_accent(&artwork, a);
+        assert_eq!(after.artwork_accent(), Some(a));
+        assert_eq!(
+            content_update(Some(&before), &after, false, false),
+            ContentUpdate::CrossFade
+        );
+        let mut tick = music_scene(&artwork, 1_000, Presentation::Expanded);
+        tick.set_artwork_accent(&artwork, a);
+        assert_eq!(
+            content_update(Some(&after), &tick, false, false),
+            ContentUpdate::Repaint
+        );
+    }
+
+    #[test]
+    fn compact_accent_updates_keep_the_content_surface() {
+        let artwork: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let before = music_scene(&artwork, 0, Presentation::Compact);
+        let mut colored = before.clone();
+        colored.set_artwork_accent(&artwork, [120, 60, 30]);
+        let mut recolored = colored.clone();
+        recolored.set_artwork_accent(&artwork, [30, 60, 120]);
+        for (shown, scene) in [
+            (&before, &colored),
+            (&colored, &recolored),
+            (&recolored, &before),
+        ] {
+            for instant in [false, true] {
+                let snap = snap_accent_surface(
+                    shown.artwork_accent(),
+                    scene.artwork_accent(),
+                    instant,
+                    false,
+                    compact_to_compact(Some(shown), scene),
+                );
+                assert!(!snap);
+                assert_eq!(
+                    content_update(Some(shown), scene, false, snap),
+                    ContentUpdate::Keep
+                );
+            }
+        }
+        assert_eq!(
+            content_update(Some(&before), &colored, true, false),
+            ContentUpdate::CrossFade
+        );
+        let mut changed = colored.clone();
+        changed.leading = "Another track".into();
+        assert_eq!(
+            content_update(Some(&before), &changed, false, false),
+            ContentUpdate::CrossFade
+        );
+        let other_artwork: Arc<[u8]> = Arc::from([4, 5, 6]);
+        let mut changed = music_scene(&other_artwork, 0, Presentation::Compact);
+        changed.set_artwork_accent(&other_artwork, [30, 60, 120]);
+        assert_eq!(
+            content_update(Some(&colored), &changed, false, false),
+            ContentUpdate::CrossFade
+        );
+        let mut changed = colored.clone();
+        changed.preferences.media_layout = island_core::presentation::MediaLayout::Informative;
+        assert_eq!(
+            content_update(Some(&before), &changed, false, false),
+            ContentUpdate::CrossFade
+        );
+        let expanded = music_scene(&artwork, 0, Presentation::Expanded);
+        assert_eq!(
+            content_update(Some(&expanded), &colored, true, false),
+            ContentUpdate::CrossFade
+        );
+    }
+
+    #[test]
+    fn accent_snap_replaces_outgoing_color_surface() {
+        let artwork: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let mut a = music_scene(&artwork, 0, Presentation::Expanded);
+        a.set_artwork_accent(&artwork, [120, 60, 30]);
+        let mut b = a.clone();
+        b.set_artwork_accent(&artwork, [30, 60, 120]);
+        for (resized, expected) in [
+            (false, ContentUpdate::SnapRepaint),
+            (true, ContentUpdate::SnapNew),
+        ] {
+            assert_eq!(content_update(Some(&a), &b, resized, true), expected);
+        }
+        assert!(snap_accent_surface(
+            b.artwork_accent(),
+            b.artwork_accent(),
+            true,
+            true,
+            false
+        ));
+        assert!(snap_accent_surface(
+            b.artwork_accent(),
+            b.artwork_accent(),
+            true,
+            true,
+            true
+        ));
+        assert_eq!(
+            content_update(Some(&b), &b, false, true),
+            ContentUpdate::SnapRepaint
+        );
+        assert!(snap_accent_surface(
+            b.artwork_accent(),
+            None,
+            false,
+            false,
+            false
+        ));
+        assert!(!snap_accent_surface(None, None, true, false, false));
+        assert!(!snap_accent_surface(
+            b.artwork_accent(),
+            b.artwork_accent(),
+            true,
+            false,
+            false
+        ));
+    }
 
     #[test]
     fn all_styles_stay_within_the_reserved_strip_at_each_scale() {
@@ -393,10 +600,57 @@ pub struct WaveConfig {
     pub pattern: WavePattern,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccentAction {
+    Keep,
+    Animate,
+    Snap,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AccentState {
+    target: Option<[u8; 3]>,
+    animated: bool,
+}
+
+impl AccentState {
+    fn transition(self, target: Option<[u8; 3]>, instant: bool) -> (Self, AccentAction) {
+        let action = if self.target == target {
+            if instant && self.animated {
+                AccentAction::Snap
+            } else {
+                return (self, AccentAction::Keep);
+            }
+        } else if instant || target.is_none() {
+            AccentAction::Snap
+        } else {
+            AccentAction::Animate
+        };
+        (
+            Self {
+                target,
+                animated: action == AccentAction::Animate,
+            },
+            action,
+        )
+    }
+}
+
+fn wave_color(rgb: Option<[u8; 3]>) -> Color {
+    let [r, g, b] = rgb.unwrap_or([255; 3]);
+    Color {
+        A: 220,
+        R: r,
+        G: g,
+        B: b,
+    }
+}
+
 /// Decorative, state-driven visual showing that music is playing (not audio analysis).
 struct Wave {
     container: ContainerVisual,
     brush: windows::UI::Composition::CompositionColorBrush,
+    accent: AccentState,
     bars: Vec<SpriteVisual>,
     bar_clips: Vec<CompositionRoundedRectangleGeometry>,
     visible: bool,
@@ -418,15 +672,11 @@ impl Wave {
         let container = compositor.CreateContainerVisual()?;
         container.SetOpacity(0.0)?;
         container.SetClip(&compositor.CreateInsetClip()?)?;
-        let brush = compositor.CreateColorBrushWithColor(Color {
-            A: 220,
-            R: 255,
-            G: 255,
-            B: 255,
-        })?;
+        let brush = compositor.CreateColorBrushWithColor(wave_color(None))?;
         let mut wave = Self {
             container,
             brush,
+            accent: AccentState::default(),
             bars: Vec::new(),
             bar_clips: Vec::new(),
             visible: false,
@@ -439,6 +689,31 @@ impl Wave {
         };
         wave.rebuild_elements(compositor)?;
         Ok(wave)
+    }
+
+    fn set_accent(
+        &mut self,
+        compositor: &Compositor,
+        rgb: Option<[u8; 3]>,
+        instant: bool,
+    ) -> Result<()> {
+        let (next, action) = self.accent.transition(rgb, instant);
+        match action {
+            AccentAction::Keep => return Ok(()),
+            AccentAction::Animate => {
+                let animation = compositor.CreateColorKeyFrameAnimation()?;
+                animation.InsertExpressionKeyFrame(0.0, h!("this.StartingValue"))?;
+                animation.InsertKeyFrame(1.0, wave_color(rgb))?;
+                animation.SetDuration(TimeSpan::from(ACCENT_FADE))?;
+                self.brush.StartAnimation(h!("Color"), &animation)?;
+            }
+            AccentAction::Snap => {
+                self.brush.StopAnimation(h!("Color"))?;
+                self.brush.SetColor(wave_color(rgb))?;
+            }
+        }
+        self.accent = next;
+        Ok(())
     }
 
     fn rebuild_elements(&mut self, compositor: &Compositor) -> Result<()> {
@@ -683,6 +958,71 @@ struct Surfaces {
     shoulder_tint: [SpriteVisual; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentUpdate {
+    Keep,
+    Repaint,
+    CrossFade,
+    SnapRepaint,
+    SnapNew,
+}
+
+fn compact_to_compact(shown: Option<&Scene>, scene: &Scene) -> bool {
+    scene.presentation == Presentation::Compact
+        && shown.is_some_and(|shown| shown.presentation == Presentation::Compact)
+}
+
+fn snap_accent_surface(
+    previous: Option<[u8; 3]>,
+    target: Option<[u8; 3]>,
+    instant: bool,
+    accent_fade: bool,
+    compact: bool,
+) -> bool {
+    (instant || target.is_none()) && (accent_fade || (!compact && previous != target))
+}
+
+fn content_update(
+    shown: Option<&Scene>,
+    scene: &Scene,
+    resized: bool,
+    snap: bool,
+) -> ContentUpdate {
+    if snap {
+        if resized || shown.is_none() {
+            ContentUpdate::SnapNew
+        } else {
+            ContentUpdate::SnapRepaint
+        }
+    } else if shown == Some(scene) {
+        ContentUpdate::Keep
+    } else if let Some(shown) = shown {
+        // Compact artwork and text are uncolored; only the GPU wave uses the accent.
+        let mut compact_scene;
+        let scene = if !resized
+            && compact_to_compact(Some(shown), scene)
+            && shown.artwork_accent() != scene.artwork_accent()
+        {
+            compact_scene = scene.clone();
+            if let Some(media) = &mut compact_scene.media {
+                media.artwork_accent = shown.artwork_accent();
+            }
+            &compact_scene
+        } else {
+            scene
+        };
+        if shown == scene {
+            ContentUpdate::Keep
+        } else if shown.differs_only_in_value(scene) {
+            ContentUpdate::Repaint
+        } else {
+            ContentUpdate::CrossFade
+        }
+    } else {
+        ContentUpdate::CrossFade
+    }
+}
+
 pub struct Renderer {
     preferences: island_core::presentation::PresentationPreferences,
     indicator_alert: bool,
@@ -702,6 +1042,8 @@ pub struct Renderer {
     bubble: BubbleShape,
     layers: [Layer; 2],
     front: usize,
+    /// The other layer is fading out with a different accent.
+    accent_fade: bool,
     wave: Wave,
     wave_motion: WaveMotion,
     painter: Painter,
@@ -859,6 +1201,7 @@ impl Renderer {
             bubble,
             layers,
             front: 0,
+            accent_fade: false,
             wave,
             wave_motion,
             painter,
@@ -969,7 +1312,7 @@ impl Renderer {
         self.wave_motion = motion;
         match self.scene.take() {
             Some(scene) => {
-                let updated = self.update_wave(&scene);
+                let updated = self.update_wave(&scene, false);
                 self.scene = Some(scene);
                 updated
             }
@@ -1257,6 +1600,8 @@ impl Renderer {
         clock: &ClockText,
         now: Millis,
         scrub: Option<f32>,
+        accent: Option<(&Arc<[u8]>, [u8; 3])>,
+        instant_accent: bool,
     ) -> Result<bool> {
         let hidden = frame.presentation == Presentation::Hidden;
         let mut scene = Scene::new(
@@ -1266,6 +1611,9 @@ impl Renderer {
             scrub,
             self.wave_motion != WaveMotion::Hidden,
         );
+        if let Some((artwork, rgb)) = accent {
+            scene.set_artwork_accent(artwork, rgb);
+        }
         if frame.presentation == Presentation::Level || scene.indicator_alert {
             scene.preferences.indicator_style = self.preferences.indicator_style;
         }
@@ -1279,6 +1627,20 @@ impl Renderer {
         self.strip = scene.has_strip();
         let pill = self.pill_for(frame.presentation);
         let resized = self.pill != Some(pill);
+        let previous_accent = self
+            .scene
+            .as_ref()
+            .map_or(self.wave.accent.target, Scene::artwork_accent);
+        let target_accent = scene.artwork_accent();
+        let compact = compact_to_compact(self.scene.as_ref(), &scene);
+        let snap_accent = snap_accent_surface(
+            previous_accent,
+            target_accent,
+            instant_accent,
+            self.accent_fade,
+            compact,
+        );
+        let content = content_update(self.scene.as_ref(), &scene, resized, snap_accent);
         let bubble = frame.secondary.as_ref().map(|activity| activity.bubble());
         let bubble_changed = self.bubble.shown.is_some() != bubble.is_some();
 
@@ -1339,6 +1701,15 @@ impl Renderer {
         if hidden {
             self.wave.set_moving(&self.compositor, false)?;
             self.wave.set_visible(&self.compositor, false)?;
+            self.wave
+                .set_accent(&self.compositor, None, instant_accent)?;
+            if snap_accent {
+                for layer in &self.layers {
+                    layer.visual.StopAnimation(h!("Opacity"))?;
+                    layer.visual.SetOpacity(0.0)?;
+                }
+                self.accent_fade = false;
+            }
             fade(
                 &self.compositor,
                 &self.layers[self.front].visual,
@@ -1350,12 +1721,14 @@ impl Renderer {
             return Ok(resized);
         }
 
-        if self.scene.as_ref() == Some(&scene) {
+        if content == ContentUpdate::Keep {
             if resized || bubble_changed {
                 let origin = self.pill_origin(pill);
                 self.wave
                     .place(&self.compositor, pill, origin, self.scale)?;
             }
+            self.update_wave(&scene, instant_accent)?;
+            self.scene = Some(scene);
             return Ok(resized);
         }
         // The companion occupies the wave's old space. Remove the old visual
@@ -1363,20 +1736,25 @@ impl Renderer {
         if scene.has_task_beside() && self.wave.visible {
             self.wave.hide_now()?;
         }
-        let in_place = self
-            .scene
-            .as_ref()
-            .is_some_and(|shown| shown.differs_only_in_value(&scene));
-        if in_place {
-            self.repaint_front(&scene, pill)?;
-        } else {
-            self.cross_fade(&scene, pill, resized, trade)?;
+        match content {
+            ContentUpdate::Repaint | ContentUpdate::SnapRepaint => {
+                self.repaint_front(&scene, pill)?
+            }
+            ContentUpdate::CrossFade | ContentUpdate::SnapNew => {
+                self.cross_fade(&scene, pill, resized, trade)?;
+                self.accent_fade = !compact && previous_accent != target_accent;
+            }
+            ContentUpdate::Keep => unreachable!(),
+        }
+        if snap_accent {
+            self.snap_content_opacity()?;
+            self.accent_fade = false;
         }
 
         let origin = self.pill_origin(pill);
         self.wave
             .place(&self.compositor, pill, origin, self.scale)?;
-        self.update_wave(&scene)?;
+        self.update_wave(&scene, instant_accent)?;
         self.scene = Some(scene);
         Ok(resized)
     }
@@ -1388,7 +1766,9 @@ impl Renderer {
         self.preferences = preferences;
     }
 
-    fn update_wave(&mut self, scene: &Scene) -> Result<()> {
+    fn update_wave(&mut self, scene: &Scene, instant_accent: bool) -> Result<()> {
+        self.wave
+            .set_accent(&self.compositor, scene.artwork_accent(), instant_accent)?;
         let shows = scene.shows_wave() && self.wave_motion != WaveMotion::Hidden;
         self.wave.set_visible(&self.compositor, shows)?;
         self.wave.set_moving(
@@ -1406,6 +1786,7 @@ impl Renderer {
         }
         self.painter.forget_images();
         self.scene = None;
+        self.accent_fade = false;
         Ok(())
     }
 
@@ -1630,6 +2011,16 @@ impl Renderer {
             Some(surface) => self.painter.draw(surface, &painting),
             None => self.cross_fade(scene, pill, false, Trade::default()),
         }
+    }
+
+    fn snap_content_opacity(&self) -> Result<()> {
+        for (index, layer) in self.layers.iter().enumerate() {
+            layer.visual.StopAnimation(h!("Opacity"))?;
+            layer
+                .visual
+                .SetOpacity(if index == self.front { 1.0 } else { 0.0 })?;
+        }
+        Ok(())
     }
 
     fn cross_fade(&mut self, scene: &Scene, pill: Pill, resized: bool, trade: Trade) -> Result<()> {

@@ -1082,7 +1082,7 @@ impl App {
         }
         let resized = self
             .renderer
-            .present(frame, &clock_text(), now, self.scrub)?;
+            .present(frame, &clock_text(), now, self.scrub, None, false)?;
         let with_bubble = frame.secondary.is_some();
         if resized || presentation != self.shown || with_bubble != self.shown_bubble {
             let previous_bottom = self

@@ -431,6 +431,25 @@ impl Scene {
         }
     }
 
+    pub fn set_artwork_accent(&mut self, artwork: &Arc<[u8]>, rgb: [u8; 3]) {
+        if let Some(media) = &mut self.media
+            && media.is_music
+            && media
+                .artwork
+                .as_ref()
+                .is_some_and(|cover| Arc::ptr_eq(cover, artwork))
+        {
+            media.artwork_accent = Some(rgb);
+        }
+    }
+
+    pub fn artwork_accent(&self) -> Option<[u8; 3]> {
+        self.media
+            .as_ref()
+            .filter(|media| media.is_music)?
+            .artwork_accent
+    }
+
     /// Music along the bottom of the open code, which makes the pill taller.
     pub fn has_strip(&self) -> bool {
         matches!(self.companion, Some(Companion::Strip { .. }))
@@ -3305,6 +3324,33 @@ mod tests {
         scene.media = None;
         scene.hideable = true;
         assert_eq!(bars(&scene, Pill::EXPANDED), vec![(None, 0.14)]);
+    }
+
+    #[test]
+    fn artwork_accent_requires_primary_music_and_matching_identity() {
+        let artwork: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let other: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let rgb = [120, 60, 30];
+        let mut scene = playing_music(true);
+        scene.media.as_mut().unwrap().artwork = Some(artwork.clone());
+        scene.set_artwork_accent(&other, rgb);
+        assert_eq!(scene.artwork_accent(), None);
+        scene.media.as_mut().unwrap().is_music = false;
+        scene.set_artwork_accent(&artwork, rgb);
+        assert_eq!(scene.artwork_accent(), None);
+        scene.media.as_mut().unwrap().is_music = true;
+        scene.set_artwork_accent(&artwork.clone(), rgb);
+        assert_eq!(scene.artwork_accent(), Some(rgb));
+        scene.media.as_mut().unwrap().artwork_accent = None;
+        scene.companion = Some(Companion::Strip {
+            media: scene.media.take().unwrap(),
+            text: "Track".into(),
+        });
+        scene.set_artwork_accent(&artwork, rgb);
+        assert_eq!(scene.artwork_accent(), None);
+        assert!(
+            matches!(scene.companion, Some(Companion::Strip { media, .. }) if media.artwork_accent.is_none())
+        );
     }
 
     #[test]
