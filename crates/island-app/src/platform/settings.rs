@@ -104,6 +104,14 @@ fn initial_config_template(lang: island_core::settings::Language) -> String {
         (
             tf(
                 lang,
+                "# Match the sound wave and progress bar to the album artwork: on or off.\n",
+                "# Ses dalgas\u{131}n\u{131} ve ilerleme \u{e7}ubu\u{11f}unu kapaktaki renge uyarla: on veya off.\n",
+            ),
+            "album_artwork_color = \"off\"\n",
+        ),
+        (
+            tf(
+                lang,
                 "# Sound wave in the compact pill: on or off. The wave stays hidden while\n\
              # energy saver is enabled and returns to your chosen setting when it ends.\n",
                 "# K\u{fc}\u{e7}\u{fc}k pill'deki ses dalgas\u{131}: on veya off. Kapal\u{131}yken dalga g\u{f6}r\u{fc}nmez.\n\

@@ -2436,6 +2436,8 @@ impl App {
             progress: self.progress_style,
             monitor_label: self.monitor_label(),
             sound_wave: self.sound_wave,
+            album_artwork_color: self.album_artwork_color,
+            artwork_accent: self.artwork_accent.current().map(|(_, rgb)| rgb),
             airpods_ear_pause: self.airpods_ear_pause,
             reduced_motion: self.reduced_motion,
             visible_idle: self.visible_idle,
@@ -2711,6 +2713,10 @@ impl App {
             settings_theme: preference_source(parsed.appearance.settings_theme.is_some(), false),
             indicator_style: preference_source(parsed.indicators.indicator_style.is_some(), false),
             media_layout: preference_source(parsed.music.media_layout.is_some(), false),
+            album_artwork_color: preference_source(
+                parsed.music.album_artwork_color.is_some(),
+                false,
+            ),
             sound_wave: preference_source(parsed.music.sound_wave.is_some(), wave_constrained),
             wave_shape: preference_source(parsed.music.wave_shape.is_some(), false),
             wave_pattern: preference_source(parsed.music.wave_pattern.is_some(), false),
@@ -2959,6 +2965,22 @@ impl App {
                 self.refresh();
             }
             Action::MonitorStep { next } => self.choose_monitor(next),
+            Action::AlbumArtworkColor => {
+                let previous = self.album_artwork_color;
+                let next = !previous;
+                if settings::persist_or_rollback(
+                    "album_artwork_color",
+                    if next { "on" } else { "off" },
+                    || {
+                        self.album_artwork_color = previous;
+                        true
+                    },
+                ) {
+                    self.album_artwork_color = next;
+                    self.sync_artwork_accent();
+                    self.refresh();
+                }
+            }
             Action::SoundWave => {
                 self.sound_wave = !self.sound_wave;
                 if self.apply_wave() {
@@ -4742,6 +4764,7 @@ impl App {
 
     fn on_imaging(&mut self) {
         let mut changed = false;
+        let mut accent_changed = false;
         for made in self.imaging.results() {
             match made {
                 Made::Thumbnail { path, picture } => {
@@ -4798,12 +4821,19 @@ impl App {
                 Made::ArtworkAccent { request, color } => {
                     if self.artwork_accent.complete(&request, color) {
                         changed = true;
+                        accent_changed = true;
                     }
                 }
             }
         }
         if changed {
             self.refresh();
+        }
+        if accent_changed && let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            let state = self.settings_state(page);
+            if let Some(window) = &mut self.settings {
+                window.update(state);
+            }
         }
     }
 
@@ -7856,5 +7886,150 @@ mod tests {
         release.join().unwrap();
         assert!(!taken && start.elapsed() < Duration::from_secs(10));
         unsafe { CloseHandle(own).unwrap() };
+    }
+
+    #[test]
+    fn album_artwork_color_change_is_persisted_or_rolled_back() {
+        let _serial = crate::platform::config_fs::TEST_WRITER_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = settings::tests::temp_base();
+        let path = base.join("config.toml");
+        std::fs::write(
+            &path,
+            "config_version = \"2\"\nalbum_artwork_color = \"off\"\n",
+        )
+        .unwrap();
+
+        let art: Arc<[u8]> = Arc::from([7_u8, 8, 9]);
+        let media = MediaSnapshot {
+            new_position: false,
+            shuffle: Some(false),
+            repeat: None,
+            title: "Song".into(),
+            artist: "Band".into(),
+            playing: true,
+            position_ms: 0,
+            duration_ms: 120_000,
+            rate: 1.0,
+            sampled_at: 0,
+            can_seek: true,
+            is_music: true,
+            can_previous: true,
+            can_next: true,
+            artwork: Some(Arc::clone(&art)),
+        };
+
+        let mut enabled =
+            island_core::settings::Settings::read(&std::fs::read_to_string(&path).unwrap())
+                .music
+                .album_artwork_color();
+        assert!(!enabled);
+        let mut accent_state = ArtworkAccentState::default();
+        assert!(
+            accent_state
+                .update(enabled, Some(1), Some(&media))
+                .is_none()
+        );
+
+        // Toggle on and persist cleanly.
+        let prev = enabled;
+        let next = !prev;
+        let saved = settings::save_with_rollback(
+            || {
+                settings::locked_update_at(&path, |_, save| {
+                    save("album_artwork_color", if next { "on" } else { "off" })
+                })
+            },
+            || {
+                enabled = prev;
+                true
+            },
+        );
+        assert!(saved.is_ok());
+        enabled = next;
+        let req = accent_state
+            .update(enabled, Some(1), Some(&media))
+            .expect("enabling should request accent");
+        assert!(accent_state.complete(&req, Some([220, 60, 40])));
+        assert_eq!(
+            accent_state.current().map(|(_, rgb)| rgb),
+            Some([220, 60, 40])
+        );
+
+        // Failed write rolls back both setting and accent target without issuing new work.
+        let prev = enabled;
+        let failed = settings::save_with_rollback(
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked",
+                ))
+            },
+            || {
+                enabled = prev;
+                true
+            },
+        );
+        assert!(failed.is_err());
+        assert!(enabled);
+        assert_eq!(
+            accent_state.current().map(|(_, rgb)| rgb),
+            Some([220, 60, 40])
+        );
+
+        // External conflict + reload brings runtime state in sync with disk.
+        std::fs::write(
+            &path,
+            "config_version = \"2\"\nalbum_artwork_color = \"off\"\n",
+        )
+        .unwrap();
+        enabled = island_core::settings::Settings::read(&std::fs::read_to_string(&path).unwrap())
+            .music
+            .album_artwork_color();
+        assert!(!enabled);
+        assert!(
+            accent_state
+                .update(enabled, Some(1), Some(&media))
+                .is_none()
+        );
+        assert_eq!(accent_state.current(), None);
+
+        // Backup import restores "on" and re-syncs accent state.
+        let backup_src = "config_version = \"2\"\nalbum_artwork_color = \"on\"\n";
+        let exported = island_core::backup::export_json(backup_src);
+        let parsed = island_core::backup::parse_and_verify(exported.as_bytes()).unwrap();
+        let merged =
+            island_core::backup::apply_merge(&std::fs::read_to_string(&path).unwrap(), &parsed);
+        std::fs::write(&path, &merged).unwrap();
+        enabled = island_core::settings::Settings::read(&std::fs::read_to_string(&path).unwrap())
+            .music
+            .album_artwork_color();
+        assert!(enabled);
+        let req2 = accent_state
+            .update(enabled, Some(1), Some(&media))
+            .expect("re-enabling via backup should request accent");
+        assert!(accent_state.complete(&req2, Some([40, 200, 120])));
+        assert_eq!(
+            accent_state.current().map(|(_, rgb)| rgb),
+            Some([40, 200, 120])
+        );
+
+        // Section reset clears album_artwork_color back to off and clears accent.
+        let reset = island_core::settings::reset_feature(
+            &std::fs::read_to_string(&path).unwrap(),
+            island_core::settings::Feature::MusicPlayer,
+        );
+        std::fs::write(&path, &reset).unwrap();
+        enabled = island_core::settings::Settings::read(&std::fs::read_to_string(&path).unwrap())
+            .music
+            .album_artwork_color();
+        assert!(!enabled);
+        assert!(
+            accent_state
+                .update(enabled, Some(1), Some(&media))
+                .is_none()
+        );
+        assert_eq!(accent_state.current(), None);
     }
 }
