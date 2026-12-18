@@ -3,6 +3,7 @@
 
 pub mod activity;
 pub mod airpods;
+pub mod artwork_color;
 pub mod backup;
 pub mod clock_timer;
 pub mod config;
