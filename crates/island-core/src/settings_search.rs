@@ -153,6 +153,21 @@ pub const ENTRIES: &[SearchEntry] = &[
         description: "Müzik oynatıcının kompakt, standart veya bilgi odaklı düzeni",
     },
     SearchEntry {
+        key: "album_artwork_color",
+        section: Section::MusicPlayer,
+        name: "Albüm kapağı rengi",
+        aliases: &[
+            "Album artwork color",
+            "kapak",
+            "renk",
+            "artwork",
+            "accent",
+            "color",
+            "album",
+        ],
+        description: "Albüm kapağındaki rengi müzik çalarda kullanır",
+    },
+    SearchEntry {
         key: "sound_wave",
         section: Section::MusicPlayer,
         name: "Ses dalgası",
@@ -464,6 +479,28 @@ mod tests {
             let hits = search(query);
             assert!(
                 hits.iter().any(|hit| hit.entry.key == "update_check"),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_finds_album_artwork_color_in_both_languages() {
+        for query in [
+            "Albüm kapağı rengi",
+            "Album artwork color",
+            "kapak",
+            "renk",
+            "artwork",
+            "accent",
+            "color",
+            "album",
+        ] {
+            assert!(
+                search(query).iter().any(|hit| {
+                    hit.entry.key == "album_artwork_color"
+                        && hit.entry.section == Section::MusicPlayer
+                }),
                 "{query}"
             );
         }

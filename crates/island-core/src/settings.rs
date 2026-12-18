@@ -186,6 +186,7 @@ pub struct SystemIndicators {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MusicPlayer {
     pub media_layout: Option<MediaLayout>,
+    pub album_artwork_color: Option<bool>,
     pub sound_wave: Option<bool>,
     pub wave_style: Option<WaveStyle>,
     pub wave_shape: Option<WaveShape>,
@@ -285,6 +286,7 @@ impl Settings {
                 media_layout: MediaLayout::ALL
                     .into_iter()
                     .find(|v| media.as_deref() == Some(v.setting())),
+                album_artwork_color: boolean(text, "album_artwork_color"),
                 sound_wave: boolean(text, "sound_wave"),
                 wave_style: WaveStyle::ALL
                     .into_iter()
@@ -377,6 +379,9 @@ impl SystemIndicators {
     }
 }
 impl MusicPlayer {
+    pub fn album_artwork_color(&self) -> bool {
+        self.album_artwork_color.unwrap_or(false)
+    }
     pub fn sound_wave(&self) -> bool {
         self.sound_wave.unwrap_or(true)
     }
@@ -565,6 +570,7 @@ impl Feature {
             Self::SystemIndicators => &["indicator_style", "suppress_native_osd"],
             Self::MusicPlayer => &[
                 "media_layout",
+                "album_artwork_color",
                 "sound_wave",
                 "wave_style",
                 "wave_shape",
@@ -658,6 +664,48 @@ mod tests {
         let reset = reset_feature(disabled, Feature::SystemIndicators);
         assert!(suppress(&reset));
         assert!(suppress(&reset_all(disabled)));
+    }
+
+    #[test]
+    fn album_artwork_color_defaults_off() {
+        for (text, expected, enabled) in [
+            ("", None, false),
+            ("album_artwork_color = \"on\"", Some(true), true),
+            ("album_artwork_color = \"off\"", Some(false), false),
+            ("album_artwork_color = \"maybe\"", None, false),
+        ] {
+            let music = Settings::read(text).music;
+            assert_eq!(music.album_artwork_color, expected, "{text}");
+            assert_eq!(music.album_artwork_color(), enabled, "{text}");
+        }
+    }
+
+    #[test]
+    fn music_reset_clears_album_artwork_color() {
+        let text = "# header\nalbum_artwork_color = \"on\"\nsound_wave = \"off\"\n\
+                    material = \"glass\"\ncalendar_ics_url = \"https://example.test/calendar\"\n\
+                    unknown = \"keep\"\n";
+        let music_reset = reset_feature(text, Feature::MusicPlayer);
+        let all_reset = reset_all(text);
+
+        for reset in [&music_reset, &all_reset] {
+            assert!(!config::contains_setting(reset, "album_artwork_color"));
+            assert!(!config::contains_setting(reset, "sound_wave"));
+            assert_eq!(
+                config::read_value(reset, "calendar_ics_url").as_deref(),
+                Some("https://example.test/calendar")
+            );
+            assert_eq!(
+                config::read_value(reset, "unknown").as_deref(),
+                Some("keep")
+            );
+            assert!(reset.contains("# header"));
+        }
+        assert_eq!(
+            config::read_value(&music_reset, "material").as_deref(),
+            Some("glass")
+        );
+        assert!(!config::contains_setting(&all_reset, "material"));
     }
 
     #[test]
