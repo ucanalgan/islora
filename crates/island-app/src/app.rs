@@ -174,6 +174,9 @@ const LANGUAGE_SETTLE_MS: u32 = 300;
 /// A window opened from the bare desktop counts as full screen for a moment, as
 /// Windows takes back what it said about the desktop only after it appears.
 const FULLSCREEN_SETTLE_MS: u32 = 200;
+/// The waits between looks after a window came forward or went full screen. A
+/// slow transition, or a game that grows after it opens, may report nothing more.
+const FULLSCREEN_CHECKS_MS: [u32; 3] = [FULLSCREEN_SETTLE_MS, 500, 1_000];
 
 const NOTIFICATION_MS: Millis = 3_000;
 /// A converted picture can be shown in its folder, which takes a moment to decide.
@@ -320,6 +323,9 @@ struct App {
     suppress_native_toast: bool,
     language: island_core::settings::Language,
     fullscreen: FullscreenWatch,
+    /// How many of the looks in `FULLSCREEN_CHECKS_MS` are done.
+    fullscreen_checks: usize,
+    cover_watch: Option<fullscreen::CoverWatch>,
     /// Whether the island is out of the way for a full screen app right now.
     out_for_fullscreen: bool,
     /// Only there while open, so that it costs nothing the rest of the time.
@@ -642,6 +648,10 @@ pub fn run() -> Result<()> {
         suppress_native_toast,
         language,
         fullscreen: fullscreen_watch,
+        fullscreen_checks: 0,
+        cover_watch: fullscreen_watch
+            .known_app()
+            .and_then(fullscreen::CoverWatch::start),
         out_for_fullscreen: fullscreen_watch.active(),
         settings: None,
         settings_theme: stored_settings_theme(),
@@ -1192,6 +1202,7 @@ impl App {
                 self.cancel_timer(TIMER_FULLSCREEN);
                 self.look_again_for_fullscreen();
                 self.apply_fullscreen();
+                self.schedule_fullscreen_check(self.fullscreen_checks + 1);
             }
             TIMER_LOAD => self.sample_system_load(),
             TIMER_UPDATE_CHECK => self.on_update_timer(),
@@ -5512,10 +5523,18 @@ impl App {
             reported || fullscreen::fullscreen_now(),
             fullscreen::covers_island(self.island_window),
         );
+        self.watch_cover();
         self.apply_fullscreen();
         self.stay_on_top();
         // A window going full screen may reach its final size just after.
-        self.set_timer(TIMER_FULLSCREEN, FULLSCREEN_SETTLE_MS);
+        self.schedule_fullscreen_check(0);
+    }
+
+    fn schedule_fullscreen_check(&mut self, done: usize) {
+        self.fullscreen_checks = done;
+        if let Some(&wait) = FULLSCREEN_CHECKS_MS.get(done) {
+            self.set_timer(TIMER_FULLSCREEN, wait);
+        }
     }
 
     /// Checks again whether a window fills the island's screen in front of it.
@@ -5524,17 +5543,24 @@ impl App {
             fullscreen::fullscreen_now(),
             fullscreen::covers_island(self.island_window),
         );
+        self.watch_cover();
+    }
+
+    fn watch_cover(&mut self) {
+        let app = self.fullscreen.known_app();
+        if self.cover_watch.as_ref().map(|watch| watch.window()) != app {
+            self.cover_watch = app.and_then(fullscreen::CoverWatch::start);
+        }
     }
 
     fn on_front_changed(&mut self) {
         self.look_again_for_fullscreen();
         self.stay_on_top();
-        if self.fullscreen.active() {
-            self.set_timer(TIMER_FULLSCREEN, FULLSCREEN_SETTLE_MS);
-        } else {
-            self.cancel_timer(TIMER_FULLSCREEN);
+        // Bringing it back can be done at once; hiding waits for the first look.
+        if !self.fullscreen.active() {
             self.apply_fullscreen();
         }
+        self.schedule_fullscreen_check(0);
     }
 
     /// A window that fills the screen can cover the edge strip and the island as

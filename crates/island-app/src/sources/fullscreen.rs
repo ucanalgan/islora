@@ -5,7 +5,9 @@ use std::mem::size_of;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use island_core::fullscreen::{ScreenRect, is_desktop_class, maximized_as_a_window, scan_step};
+use island_core::fullscreen::{
+    Cover, ScreenRect, is_desktop_class, maximized_as_a_window, may_be_app, scan_step,
+};
 use windows::Win32::Foundation::{FALSE, HANDLE, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -27,12 +29,13 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, PBT_POWERSETTINGCHANGE,
-    PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    LWA_ALPHA, OBJID_WINDOW, PBT_POWERSETTINGCHANGE, PostMessageW, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Result};
 
@@ -44,6 +47,7 @@ const WTS_SESSION_LOCK: usize = 7;
 const WTS_SESSION_UNLOCK: usize = 8;
 
 static LISTENER: AtomicIsize = AtomicIsize::new(0);
+static COVER: AtomicIsize = AtomicIsize::new(0);
 
 pub struct Presence {
     hwnd: HWND,
@@ -124,6 +128,68 @@ impl Drop for Presence {
     }
 }
 
+/// Tells the app when one full screen window moves or changes size, as Windows
+/// may not say that it left full screen. Lives only while such a window covers
+/// the island, and listens only to the thread that owns it.
+pub struct CoverWatch {
+    window: isize,
+    hook: HWINEVENTHOOK,
+}
+
+impl CoverWatch {
+    pub fn start(window: isize) -> Option<Self> {
+        let mut process = 0;
+        let thread = unsafe { GetWindowThreadProcessId(HWND(window as _), Some(&mut process)) };
+        if thread == 0 {
+            return None;
+        }
+        COVER.store(window, Ordering::Relaxed);
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(on_cover_moved),
+                process,
+                thread,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        (!hook.is_invalid()).then_some(Self { window, hook })
+    }
+
+    pub fn window(&self) -> isize {
+        self.window
+    }
+}
+
+impl Drop for CoverWatch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWinEvent(self.hook);
+        }
+    }
+}
+
+unsafe extern "system" fn on_cover_moved(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // The same event reports the text cursor and controls inside the window.
+    if object != OBJID_WINDOW.0 || hwnd.0 as isize != COVER.load(Ordering::Relaxed) {
+        return;
+    }
+    let listener = HWND(LISTENER.load(Ordering::Relaxed) as _);
+    unsafe {
+        let _ = PostMessageW(Some(listener), MSG_FRONT_CHANGED, WPARAM(0), LPARAM(0));
+    }
+}
+
 fn appbar(hwnd: HWND) -> APPBARDATA {
     APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
@@ -174,12 +240,12 @@ pub fn fullscreen_now() -> bool {
     )
 }
 
-/// Whether a window fills the island's screen in front of the island. Windows
+/// The window that fills the island's screen in front of the island. Windows
 /// reports full screen for the whole session, so an app on another screen, an
 /// invisible overlay spanning one, or the bare desktop would hide the island
 /// on a screen where nothing covers it. The window in front need not have the
 /// focus: a game stays in front on its screen while another screen is used.
-pub fn covers_island(island: HWND) -> bool {
+pub fn covers_island(island: HWND) -> Option<Cover> {
     let mut spot = RECT::default();
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -187,18 +253,18 @@ pub fn covers_island(island: HWND) -> bool {
     };
     unsafe {
         if GetWindowRect(island, &mut spot).is_err() {
-            return false;
+            return None;
         }
         let monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST);
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return false;
+            return None;
         }
     }
     let mut search = Search {
         spot: screen_rect(spot),
         screen: screen_rect(info.rcMonitor),
         own: unsafe { GetCurrentProcessId() },
-        covered: false,
+        covered: None,
     };
     unsafe {
         // Stopping early reports an error, which means nothing here.
@@ -214,7 +280,7 @@ struct Search {
     spot: ScreenRect,
     screen: ScreenRect,
     own: u32,
-    covered: bool,
+    covered: Option<Cover>,
 }
 
 /// Visits windows front to back until one over the island fills the monitor
@@ -233,15 +299,20 @@ unsafe extern "system" fn front_of_island(hwnd: HWND, data: LPARAM) -> BOOL {
         return TRUE;
     }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
     let maximized = maximized_as_a_window(
         unsafe { IsZoomed(hwnd) }.as_bool(),
-        style & WS_CAPTION.0 == WS_CAPTION.0,
+        has_caption,
         style & WS_THICKFRAME.0 != 0,
     );
     match scan_step(rect, search.screen, maximized) {
         ControlFlow::Continue(()) => TRUE,
         ControlFlow::Break(covered) => {
-            search.covered = covered;
+            search.covered = covered.then(|| Cover {
+                window: hwnd.0 as isize,
+                focused_app: unsafe { GetForegroundWindow() } == hwnd
+                    && may_be_app(&class_name(hwnd), has_caption),
+            });
             FALSE
         }
     }
@@ -287,10 +358,14 @@ fn could_be_in_front(hwnd: HWND, own: u32) -> bool {
                 return false;
             }
         }
-        let mut class = [0u16; 32];
-        let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
-        !is_desktop_class(&String::from_utf16_lossy(&class[..length]))
+        !is_desktop_class(&class_name(hwnd))
     }
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut class = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..length])
 }
 
 fn screen_rect(rect: RECT) -> ScreenRect {
