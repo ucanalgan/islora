@@ -44,7 +44,7 @@ The exe has no Windows code signature, so SmartScreen may warn you the first tim
 
 From 1.1.0 on, Islora can update itself with one click. If you use 1.0.x, download 1.1.0 by hand once.
 
-While it runs, Islora asks GitHub once a day whether there is a newer version, and says so on the island once per version; click that notice to open **Ayarlar > Genel**. There, press **Güncelle**: Islora downloads the new exe, puts it where the old one was and restarts. **Güncellemeleri denetle** on the same page looks right away.
+While it runs, Islora asks GitHub once a day whether there is a newer version, and says so on the island once a day until you update; the menu of the tray icon offers it too. Click either to open **Ayarlar > Genel**. There, press **Güncelle**: Islora downloads the new exe, puts it where the old one was and restarts. **Güncellemeleri denetle** on the same page looks right away.
 
 Nothing is installed without that click. A release is accepted only if its description carries a valid signature from the Islora release key and its version is newer than yours, and the downloaded exe only if its size and SHA-256 match that description. If Islora cannot write to its folder, it says so and opens the release page instead.
 
@@ -111,7 +111,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `settings_theme` | Settings window theme: `system`, `dark`, or `light` (overridden automatically when Windows High Contrast is active). | `system` |
 | `airpods_ear_pause` | `on` pauses media when a supported wireless earbud is removed and resumes when put back. Also available under **Müzik Çalar**. | `on` |
 | `autostart` | `on` starts Islora with Windows. A new copy turns it on by itself until you turn it off on the Genel page. | `on` |
-| `update_check` | `off` stops the daily look for a new version and its notice. Also available under **Genel** as **Yeni sürümleri haber ver**. Islora keeps the time of the last check and the version it announced in the same file. | `on` |
+| `update_check` | `off` stops the daily look for a new version and its notice. Also available under **Genel** as **Yeni sürümleri haber ver**. Islora keeps the time of the last check and the newer version it found in the same file. | `on` |
 
 ## Privacy
 

@@ -70,6 +70,7 @@ pub enum Command {
     ReleaseNotes,
     Quit,
     MuteApp(String),
+    Update,
 }
 
 const ID_SEPARATOR: usize = 0;
@@ -77,6 +78,7 @@ const ID_SETTINGS: usize = 1;
 const ID_RELEASE_NOTES: usize = 2;
 const ID_QUIT: usize = 3;
 const ID_MUTE_APP: usize = 4;
+const ID_UPDATE: usize = 5;
 
 const RELEASE_NOTES: &str = concat!(
     "https://github.com/ucanalgan/islora/releases/tag/v",
@@ -196,10 +198,13 @@ pub fn is_theme_change(lparam: LPARAM) -> bool {
             .is_ok_and(|setting| setting == "ImmersiveColorSet")
 }
 
-fn menu_items(offer_mute: bool) -> Vec<usize> {
+fn menu_items(offer_mute: bool, offer_update: bool) -> Vec<usize> {
     let mut items = Vec::new();
     if offer_mute {
         items.extend([ID_MUTE_APP, ID_SEPARATOR]);
+    }
+    if offer_update {
+        items.extend([ID_UPDATE, ID_SEPARATOR]);
     }
     items.extend([ID_SETTINGS, ID_RELEASE_NOTES, ID_SEPARATOR, ID_QUIT]);
     items
@@ -270,15 +275,23 @@ pub(crate) fn track_menu(hwnd: HWND, menu: HMENU, placement: MenuPlacement) -> O
 pub fn show_menu(
     hwnd: HWND,
     mute_offer: Option<String>,
+    new_version: Option<Version>,
     placement: MenuPlacement,
 ) -> Option<Command> {
+    let update_label = new_version.map(|version| {
+        format!(
+            "{}: {version}",
+            crate::i18n::t("New version ready", "Yeni s\u{fc}r\u{fc}m haz\u{131}r")
+        )
+    });
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let appended = menu_items(mute_offer.is_some())
+        let appended = menu_items(mute_offer.is_some(), update_label.is_some())
             .into_iter()
             .try_for_each(|id| {
                 let label = match id {
                     ID_MUTE_APP => crate::i18n::t("Mute this app", "Bu uygulamay\u{131} sustur"),
+                    ID_UPDATE => update_label.as_deref().unwrap_or_default(),
                     ID_SETTINGS => crate::i18n::t("Settings", "Ayarlar"),
                     ID_RELEASE_NOTES => {
                         crate::i18n::t("Release notes", "S\u{fc}r\u{fc}m notlar\u{131}")
@@ -296,6 +309,7 @@ pub fn show_menu(
         let _ = DestroyMenu(menu);
         match chosen? {
             ID_MUTE_APP => mute_offer.map(Command::MuteApp),
+            ID_UPDATE => Some(Command::Update),
             ID_SETTINGS => Some(Command::OpenSettings),
             ID_RELEASE_NOTES => Some(Command::ReleaseNotes),
             ID_QUIT => Some(Command::Quit),
@@ -399,13 +413,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_version_stands_apart_in_the_menu() {
+        assert_eq!(
+            menu_items(false, true)[..3],
+            [ID_UPDATE, ID_SEPARATOR, ID_SETTINGS]
+        );
+        assert_eq!(
+            menu_items(true, true)[..5],
+            [
+                ID_MUTE_APP,
+                ID_SEPARATOR,
+                ID_UPDATE,
+                ID_SEPARATOR,
+                ID_SETTINGS
+            ]
+        );
+    }
+
+    #[test]
     fn menu_items_offer_mute_first_only_for_a_shown_notification() {
         assert_eq!(
-            menu_items(false),
+            menu_items(false, false),
             [ID_SETTINGS, ID_RELEASE_NOTES, ID_SEPARATOR, ID_QUIT]
         );
         assert_eq!(
-            menu_items(true),
+            menu_items(true, false),
             [
                 ID_MUTE_APP,
                 ID_SEPARATOR,
