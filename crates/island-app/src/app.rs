@@ -16,6 +16,7 @@ use island_core::direct;
 use island_core::drop::{
     DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, shelf_hit,
 };
+use island_core::edge::{EDGE_LOOK_MS, EDGE_PARKED_MS, EdgeStep, EdgeStrip};
 use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
@@ -53,16 +54,16 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_CANCEL, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TME_CANCEL, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT,
+    VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::artwork_accent::ArtworkAccentState;
-use crate::config_notice;
+use crate::config_notice::{self, StartView};
 use crate::platform::config_migrate::MigrationReport;
 use crate::platform::config_store;
 use crate::platform::settings_window::{
@@ -137,9 +138,6 @@ const UPDATE_RETRY_MS: u32 = 500;
 const SETTLE_MS: u32 = 520;
 /// How long the pill takes to shrink away before the window hides.
 const HIDE_MS: u32 = 380;
-/// How long the pointer must rest on the top edge, so that passing over it to
-/// reach a browser tab does not open anything.
-const EDGE_DWELL_MS: u32 = 120;
 /// Windows' shell reorders windows for a new window in front or a full screen
 /// change by its own messages, which may come after ours. Raising the island's
 /// windows once more a little later keeps them on top either way.
@@ -174,6 +172,9 @@ const LANGUAGE_SETTLE_MS: u32 = 300;
 /// A window opened from the bare desktop counts as full screen for a moment, as
 /// Windows takes back what it said about the desktop only after it appears.
 const FULLSCREEN_SETTLE_MS: u32 = 200;
+/// The waits between looks after a window came forward or went full screen. A
+/// slow transition, or a game that grows after it opens, may report nothing more.
+const FULLSCREEN_CHECKS_MS: [u32; 3] = [FULLSCREEN_SETTLE_MS, 500, 1_000];
 
 const NOTIFICATION_MS: Millis = 3_000;
 /// A converted picture can be shown in its folder, which takes a moment to decide.
@@ -308,6 +309,7 @@ struct App {
     island_window: HWND,
     island_uia: UiaHost,
     edge_window: HWND,
+    edge_strip: EdgeStrip,
     placement: Placement,
     selected_monitor: Option<String>,
     island: Island,
@@ -320,6 +322,9 @@ struct App {
     suppress_native_toast: bool,
     language: island_core::settings::Language,
     fullscreen: FullscreenWatch,
+    /// How many of the looks in `FULLSCREEN_CHECKS_MS` are done.
+    fullscreen_checks: usize,
+    cover_watch: Option<fullscreen::CoverWatch>,
     /// Whether the island is out of the way for a full screen app right now.
     out_for_fullscreen: bool,
     /// Only there while open, so that it costs nothing the rest of the time.
@@ -630,6 +635,7 @@ pub fn run() -> Result<()> {
         island_window,
         island_uia: UiaHost::new(island_window, "Islora", "IsloraIslandRoot"),
         edge_window,
+        edge_strip: EdgeStrip::default(),
         placement,
         selected_monitor,
         island,
@@ -642,6 +648,10 @@ pub fn run() -> Result<()> {
         suppress_native_toast,
         language,
         fullscreen: fullscreen_watch,
+        fullscreen_checks: 0,
+        cover_watch: fullscreen_watch
+            .known_app()
+            .and_then(fullscreen::CoverWatch::start),
         out_for_fullscreen: fullscreen_watch.active(),
         settings: None,
         settings_theme: stored_settings_theme(),
@@ -845,10 +855,16 @@ pub fn run() -> Result<()> {
         update_install::remove_old(&exe);
     }
 
-    // The island hides when idle, so nothing else would show that the app started.
-    let welcome = settings::first_run() && std::env::args().len() == 1;
-    if welcome || std::env::args().any(|a| a == "--settings-offscreen") {
-        with_app(App::open_settings);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match config_notice::start_view(settings::first_run(), &args) {
+        StartView::Settings => {
+            with_app(App::open_settings);
+        }
+        StartView::Updated => {
+            // A warning about the settings file matters more than the good news.
+            with_app(|app| app.show_updated(startup_notice.is_none()));
+        }
+        StartView::Nothing => {}
     }
 
     // Windows answers this with the current state, which is what tells a real
@@ -1160,10 +1176,7 @@ impl App {
             }
             TIMER_EDGE => {
                 self.cancel_timer(TIMER_EDGE);
-                if self.pointer_on_edge() {
-                    self.island.peek(self.now());
-                    self.refresh();
-                }
+                self.look_at_edge();
             }
             TIMER_DEMO => self.advance_demo(),
             TIMER_MEDIA | TIMER_CLOCK => self.refresh(),
@@ -1192,6 +1205,7 @@ impl App {
                 self.cancel_timer(TIMER_FULLSCREEN);
                 self.look_again_for_fullscreen();
                 self.apply_fullscreen();
+                self.schedule_fullscreen_check(self.fullscreen_checks + 1);
             }
             TIMER_LOAD => self.sample_system_load(),
             TIMER_UPDATE_CHECK => self.on_update_timer(),
@@ -1308,12 +1322,52 @@ impl App {
         }
     }
 
-    fn pointer_on_edge(&self) -> bool {
+    /// Where the pointer is, if it is on the strip.
+    fn pointer_on_edge(&self) -> Option<(i32, i32)> {
         let mut cursor = POINT::default();
-        unsafe { GetCursorPos(&mut cursor) }.is_ok_and(|_| {
-            let edge = self.placement.edge;
-            cursor.x >= edge.left && cursor.x < edge.right && cursor.y < edge.bottom
-        })
+        unsafe { GetCursorPos(&mut cursor) }.ok()?;
+        let edge = self.placement.edge;
+        (cursor.x >= edge.left
+            && cursor.x < edge.right
+            && cursor.y >= edge.top
+            && cursor.y < edge.bottom)
+            .then_some((cursor.x, cursor.y))
+    }
+
+    /// The pointer came onto the strip, which now lets clicks through.
+    fn on_edge_pointer(&mut self) {
+        let Some(at) = self.pointer_on_edge() else {
+            return;
+        };
+        if self.edge_strip.heard(at) {
+            window::let_clicks_through(self.edge_window, true);
+            // Forgets clicks from before.
+            button_pressed();
+            self.set_timer(TIMER_EDGE, EDGE_LOOK_MS);
+        }
+    }
+
+    /// The strip is gone; it starts afresh when it is back.
+    fn forget_edge_pointer(&mut self) {
+        self.cancel_timer(TIMER_EDGE);
+        self.edge_strip = EdgeStrip::default();
+        window::let_clicks_through(self.edge_window, false);
+    }
+
+    fn look_at_edge(&mut self) {
+        match self
+            .edge_strip
+            .look(self.pointer_on_edge(), button_pressed())
+        {
+            EdgeStep::Wait => self.set_timer(TIMER_EDGE, EDGE_LOOK_MS),
+            EdgeStep::Park => self.set_timer(TIMER_EDGE, EDGE_PARKED_MS),
+            EdgeStep::Open => {
+                self.set_timer(TIMER_EDGE, EDGE_LOOK_MS);
+                self.island.peek(self.now());
+                self.refresh();
+            }
+            EdgeStep::Stop => window::let_clicks_through(self.edge_window, false),
+        }
     }
 
     fn on_button_down(&mut self, x: i32, y: i32) {
@@ -3440,6 +3494,7 @@ impl App {
     fn on_update_timer(&mut self) {
         self.set_timer(TIMER_UPDATE_CHECK, UPDATE_CHECK_MS);
         self.on_update();
+        self.announce_found_update();
         let general = stored_general();
         if update::auto_check_due(
             automatic_checks_allowed(config_store::text().as_deref()),
@@ -3539,23 +3594,48 @@ impl App {
         let update::CheckResult::Available(manifest) = result else {
             return;
         };
-        let general = stored_general();
-        if general.update_check()
-            && update::should_notify(
-                manifest.version,
-                general.update_notified,
-                self.update.notified,
-            )
-            && !self.holds_back_update_notice()
-        {
-            self.update.notified = Some(manifest.version);
-            let _ = settings::try_remember("update_notified", &manifest.version.to_string());
-            self.announce_update(manifest.version);
+        self.update.unsaid = Some(manifest.version);
+        // The menu goes on offering it after a restart.
+        let _ = settings::try_remember("update_notified", &manifest.version.to_string());
+        self.announce_found_update();
+    }
+
+    fn announce_found_update(&mut self) {
+        if !stored_update_check() {
+            self.update.unsaid = None;
+        }
+        let held_back = self.update.unsaid.is_some() && self.holds_back_update_notice();
+        if let Some(version) = self.update.take_notice(held_back) {
+            self.announce_update(version);
         }
     }
 
+    fn offered_update(&self) -> Option<Version> {
+        update::source()?;
+        let general = stored_general();
+        update::offered_version(
+            Version::parse(env!("CARGO_PKG_VERSION"))?,
+            self.update.status,
+            general.update_notified,
+            general.update_check(),
+        )
+    }
+
+    /// The menu's new version leads to the update button, which needs a check
+    /// in this run first.
+    fn show_offered_update(&mut self) {
+        if !matches!(
+            self.update.status,
+            UpdateStatus::Available(_) | UpdateStatus::NotWritable(_)
+        ) {
+            self.start_update_check(false);
+        }
+        self.open_settings_on(Page::General);
+        self.sync_settings_window();
+    }
+
     /// Do not disturb and focus hold it back as they do Windows notifications;
-    /// it is then announced after a later check.
+    /// the hourly timer then tries again.
     fn holds_back_update_notice(&self) -> bool {
         self.focus_hides_notifications
             && (notifications::is_windows_dnd()
@@ -3568,6 +3648,25 @@ impl App {
     fn announce_update(&mut self, version: Version) {
         let now = self.now();
         let activity = config_notice::update_activity(self.language, version, now);
+        let announcement = format!("{}. {}", activity.title, activity.detail);
+        self.island.upsert_at(activity, now);
+        self.island_uia
+            .announce("islora.notice", &announcement, false);
+        self.refresh();
+    }
+
+    /// The settings closed with the old copy; they come back where they were.
+    fn show_updated(&mut self, announce: bool) {
+        if announce {
+            self.announce_updated();
+        }
+        self.open_settings_on(Page::General);
+    }
+
+    fn announce_updated(&mut self) {
+        let now = self.now();
+        let version = env!("CARGO_PKG_VERSION");
+        let activity = config_notice::updated_activity(self.language, version, now);
         let announcement = format!("{}. {}", activity.title, activity.detail);
         self.island.upsert_at(activity, now);
         self.island_uia
@@ -5512,10 +5611,18 @@ impl App {
             reported || fullscreen::fullscreen_now(),
             fullscreen::covers_island(self.island_window),
         );
+        self.watch_cover();
         self.apply_fullscreen();
         self.stay_on_top();
         // A window going full screen may reach its final size just after.
-        self.set_timer(TIMER_FULLSCREEN, FULLSCREEN_SETTLE_MS);
+        self.schedule_fullscreen_check(0);
+    }
+
+    fn schedule_fullscreen_check(&mut self, done: usize) {
+        self.fullscreen_checks = done;
+        if let Some(&wait) = FULLSCREEN_CHECKS_MS.get(done) {
+            self.set_timer(TIMER_FULLSCREEN, wait);
+        }
     }
 
     /// Checks again whether a window fills the island's screen in front of it.
@@ -5524,17 +5631,24 @@ impl App {
             fullscreen::fullscreen_now(),
             fullscreen::covers_island(self.island_window),
         );
+        self.watch_cover();
+    }
+
+    fn watch_cover(&mut self) {
+        let app = self.fullscreen.known_app();
+        if self.cover_watch.as_ref().map(|watch| watch.window()) != app {
+            self.cover_watch = app.and_then(fullscreen::CoverWatch::start);
+        }
     }
 
     fn on_front_changed(&mut self) {
         self.look_again_for_fullscreen();
         self.stay_on_top();
-        if self.fullscreen.active() {
-            self.set_timer(TIMER_FULLSCREEN, FULLSCREEN_SETTLE_MS);
-        } else {
-            self.cancel_timer(TIMER_FULLSCREEN);
+        // Bringing it back can be done at once; hiding waits for the first look.
+        if !self.fullscreen.active() {
             self.apply_fullscreen();
         }
+        self.schedule_fullscreen_check(0);
     }
 
     /// A window that fills the screen can cover the edge strip and the island as
@@ -5582,6 +5696,7 @@ impl App {
         }
         if active {
             window::hide(self.edge_window);
+            self.forget_edge_pointer();
         } else {
             window::show(self.edge_window);
         }
@@ -7211,12 +7326,21 @@ fn take_pending_raise(raise_pending: &mut bool, menu_open: bool) -> bool {
     !menu_open && std::mem::take(raise_pending)
 }
 
+/// Whether a mouse button is down or was pressed since this was last asked.
+fn button_pressed() -> bool {
+    // Every button is asked, so that none is left for the next time.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .map(|button| unsafe { GetAsyncKeyState(button.0 as i32) } != 0)
+        .contains(&true)
+}
+
 fn pointer_position(lparam: LPARAM) -> (i32, i32) {
     (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
 }
 
 fn open_tray_menu(hwnd: HWND, mute_offer: Option<String>, placement: tray::MenuPlacement) {
-    let command = tray::show_menu(hwnd, mute_offer, placement);
+    let new_version = with_app(|app| app.offered_update()).flatten();
+    let command = tray::show_menu(hwnd, mute_offer, new_version, placement);
     with_app(App::restore_pending_raise);
     match command {
         Some(Command::MuteApp(app_id)) => {
@@ -7224,6 +7348,9 @@ fn open_tray_menu(hwnd: HWND, mute_offer: Option<String>, placement: tray::MenuP
         }
         Some(Command::OpenSettings) => {
             with_app(App::open_settings);
+        }
+        Some(Command::Update) => {
+            with_app(App::show_offered_update);
         }
         Some(Command::ReleaseNotes) => tray::open_release_notes(),
         Some(Command::Quit) => unsafe {
@@ -7242,7 +7369,7 @@ unsafe extern "system" fn edge_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
-            with_app(|app| app.set_timer(TIMER_EDGE, EDGE_DWELL_MS));
+            with_app(App::on_edge_pointer);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

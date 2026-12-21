@@ -86,6 +86,17 @@ pub fn create_edge(wnd_proc: WNDPROC) -> Result<HWND> {
     Ok(hwnd)
 }
 
+/// While on, the strip is no longer there for the mouse: clicks reach the window
+/// below, and the strip hears nothing of the pointer.
+pub fn let_clicks_through(edge: HWND, on: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(edge, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        let style = if on { style | flag } else { style & !flag };
+        SetWindowLongPtrW(edge, GWL_EXSTYLE, style);
+    }
+}
+
 fn register_class(name: PCWSTR, wnd_proc: WNDPROC) -> Result<()> {
     unsafe {
         let class = WNDCLASSW {
@@ -386,6 +397,7 @@ fn rounded_region(left: f32, top: f32, pill: Pill) -> HRGN {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
 
     fn monitor(device: &str, primary: bool, left: i32) -> Monitor {
         Monitor {
@@ -433,5 +445,33 @@ mod tests {
             "external"
         );
         assert!(step_monitor(&[], None, true).is_none());
+    }
+
+    unsafe extern "system" fn plain_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Asks Windows which window a click on the strip's pixel would reach.
+    #[test]
+    fn the_strip_lets_clicks_through_only_while_told_to() {
+        let edge = create_edge(Some(plain_proc)).unwrap();
+        let spot = POINT { x: 3, y: 0 };
+        unsafe { SetWindowPos(edge, None, spot.x, spot.y, 1, 1, SWP_NOACTIVATE) }.unwrap();
+        show(edge);
+        let hit = || unsafe { WindowFromPoint(spot) } == edge;
+
+        let before = hit();
+        let_clicks_through(edge, true);
+        let through = !hit();
+        let_clicks_through(edge, false);
+        let after = hit();
+        unsafe { DestroyWindow(edge) }.unwrap();
+
+        assert!(before && through && after, "{before} {through} {after}");
     }
 }

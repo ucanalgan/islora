@@ -12,6 +12,7 @@ pub mod convert;
 pub mod direct;
 pub mod drop;
 pub mod ear;
+pub mod edge;
 pub mod files;
 pub mod firewall;
 pub mod focus;

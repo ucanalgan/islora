@@ -38,6 +38,40 @@ pub(crate) fn update_activity(language: Language, version: Version, now: Millis)
     }
 }
 
+/// Says that this copy replaced an older one, which left without a word.
+pub(crate) fn updated_activity(language: Language, version: &str, now: Millis) -> Activity {
+    Activity {
+        title: tf(language, "Islora was updated", "Islora g\u{fc}ncellendi").to_owned(),
+        detail: version.to_owned(),
+        icon: Some(Icon::Check),
+        expires_at: Some(now + UPDATE_NOTICE_MS),
+        ..Activity::new(Kind::Notification)
+    }
+}
+
+/// What a start shows on its own. The island hides when idle, so without this
+/// nothing would tell that the app is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartView {
+    /// The settings, as on a first run.
+    Settings,
+    /// The settings where the update was started, and a notice.
+    Updated,
+    Nothing,
+}
+
+/// `args` are those after the exe's own name.
+pub(crate) fn start_view(first_run: bool, args: &[String]) -> StartView {
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    if has("--settings-offscreen") || (first_run && args.is_empty()) {
+        StartView::Settings
+    } else if has("--after-update") {
+        StartView::Updated
+    } else {
+        StartView::Nothing
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartupNotice {
     MigrationFailed,
@@ -197,6 +231,33 @@ mod tests {
             assert_eq!(activity.kind, Kind::Notification);
             assert_eq!(activity.expires_at, Some(7_000));
             assert!(activity.opens_update);
+        }
+    }
+
+    #[test]
+    fn a_start_after_an_update_shows_itself() {
+        let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let updated = args(&["--after-update", "4242"]);
+        assert_eq!(start_view(false, &updated), StartView::Updated);
+        assert_eq!(start_view(true, &updated), StartView::Updated);
+        assert_eq!(start_view(false, &[]), StartView::Nothing);
+        assert_eq!(start_view(true, &[]), StartView::Settings);
+        assert_eq!(start_view(true, &args(&["--demo"])), StartView::Nothing);
+        let hidden = args(&["--settings-offscreen", "--after-update", "4242"]);
+        assert_eq!(start_view(false, &hidden), StartView::Settings);
+    }
+
+    #[test]
+    fn the_updated_notice_names_the_new_version() {
+        for (language, title) in [
+            (Language::English, "Islora was updated"),
+            (Language::Turkish, "Islora g\u{fc}ncellendi"),
+        ] {
+            let activity = updated_activity(language, "1.2.1", 1_000);
+            assert_eq!(activity.title, title);
+            assert_eq!(activity.detail, "1.2.1");
+            assert_eq!(activity.expires_at, Some(7_000));
+            assert!(!activity.opens_update);
         }
     }
 
