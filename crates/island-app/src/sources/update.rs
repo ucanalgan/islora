@@ -99,9 +99,14 @@ impl Flow {
         if held_back {
             return None;
         }
-        self.unsaid
-            .take()
-            .filter(|&version| self.status == UpdateStatus::Available(version))
+        match self.status {
+            // Nothing says that the version is gone.
+            UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::Failed => None,
+            status => self
+                .unsaid
+                .take()
+                .filter(|&version| status == UpdateStatus::Available(version)),
+        }
     }
 }
 
@@ -612,6 +617,21 @@ mod tests {
         assert_eq!(flow.take_notice(false), None);
         // The next daily check finds it again.
         flow.unsaid = Some(new);
+        assert_eq!(flow.take_notice(false), Some(new));
+    }
+
+    #[test]
+    fn a_failed_check_does_not_lose_a_held_back_version() {
+        let new = version("1.3.0");
+        let mut flow = Flow {
+            unsaid: Some(new),
+            ..Flow::default()
+        };
+        for status in [UpdateStatus::Checking, UpdateStatus::Failed] {
+            flow.status = status;
+            assert_eq!(flow.take_notice(false), None);
+        }
+        flow.status = UpdateStatus::Available(new);
         assert_eq!(flow.take_notice(false), Some(new));
     }
 
