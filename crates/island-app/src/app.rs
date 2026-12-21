@@ -1330,6 +1330,13 @@ impl App {
         }
     }
 
+    /// The strip is gone; it starts afresh when it is back.
+    fn forget_edge_pointer(&mut self) {
+        self.cancel_timer(TIMER_EDGE);
+        self.edge_strip = EdgeStrip::default();
+        window::let_clicks_through(self.edge_window, false);
+    }
+
     fn look_at_edge(&mut self) {
         match self
             .edge_strip
@@ -5612,6 +5619,7 @@ impl App {
         }
         if active {
             window::hide(self.edge_window);
+            self.forget_edge_pointer();
         } else {
             window::show(self.edge_window);
         }
