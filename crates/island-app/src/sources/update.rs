@@ -76,7 +76,8 @@ pub struct Flow {
     pub job: Option<Job>,
     /// Kept beside the stored values, which may not be writable.
     pub checked_at: Option<u64>,
-    pub notified: Option<Version>,
+    /// Found by the daily check and not yet said, as when focus holds it back.
+    pub unsaid: Option<Version>,
 }
 
 impl Default for Flow {
@@ -86,8 +87,21 @@ impl Default for Flow {
             manifest: None,
             job: None,
             checked_at: None,
-            notified: None,
+            unsaid: None,
         }
+    }
+}
+
+impl Flow {
+    /// The version the island has to announce now. Each daily check that still
+    /// finds one asks for it, so a notice nobody saw comes back the next day.
+    pub fn take_notice(&mut self, held_back: bool) -> Option<Version> {
+        if held_back {
+            return None;
+        }
+        self.unsaid
+            .take()
+            .filter(|&version| self.status == UpdateStatus::Available(version))
     }
 }
 
@@ -155,9 +169,21 @@ pub fn auto_check_due(
     enabled && has_source && update::check_due(now, stored) && update::check_due(now, this_run)
 }
 
-/// Whether the island still has to announce this version.
-pub fn should_notify(found: Version, stored: Option<Version>, this_run: Option<Version>) -> bool {
-    stored != Some(found) && this_run != Some(found)
+/// The newer version the menu offers. Until this run has checked, that is the
+/// one announced before, unless the user turned the daily check off.
+pub fn offered_version(
+    current: Version,
+    status: UpdateStatus,
+    announced: Option<Version>,
+    enabled: bool,
+) -> Option<Version> {
+    match status {
+        UpdateStatus::Available(version) | UpdateStatus::NotWritable(version) => Some(version),
+        UpdateStatus::UpToDate | UpdateStatus::Downloading(_) => None,
+        UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::Failed => {
+            announced.filter(|&version| enabled && version > current)
+        }
+    }
 }
 
 /// What the settings show while a check runs. A check nobody asked for leaves
@@ -573,12 +599,58 @@ mod tests {
     }
 
     #[test]
-    fn a_version_is_announced_once() {
-        let (new, old) = (version("1.2.0"), version("1.1.0"));
-        assert!(should_notify(new, None, None));
-        assert!(should_notify(new, Some(old), Some(old)));
-        assert!(!should_notify(new, Some(new), None));
-        assert!(!should_notify(new, Some(old), Some(new)));
+    fn a_found_version_is_announced_once_per_check() {
+        let new = version("1.3.0");
+        let mut flow = Flow {
+            status: UpdateStatus::Available(new),
+            unsaid: Some(new),
+            ..Flow::default()
+        };
+        // Focus holds it back without losing it.
+        assert_eq!(flow.take_notice(true), None);
+        assert_eq!(flow.take_notice(false), Some(new));
+        assert_eq!(flow.take_notice(false), None);
+        // The next daily check finds it again.
+        flow.unsaid = Some(new);
+        assert_eq!(flow.take_notice(false), Some(new));
+    }
+
+    #[test]
+    fn a_version_being_installed_or_withdrawn_is_not_announced() {
+        let new = version("1.3.0");
+        for status in [
+            UpdateStatus::Downloading(new),
+            UpdateStatus::UpToDate,
+            UpdateStatus::Available(version("1.4.0")),
+        ] {
+            let mut flow = Flow {
+                status,
+                unsaid: Some(new),
+                ..Flow::default()
+            };
+            assert_eq!(flow.take_notice(false), None);
+            assert_eq!(flow.unsaid, None);
+        }
+    }
+
+    #[test]
+    fn the_menu_offers_a_newer_version_until_it_is_installed() {
+        use UpdateStatus::*;
+        let (current, new) = (version("1.2.0"), version("1.3.0"));
+        let offer =
+            |status, announced, enabled| offered_version(current, status, announced, enabled);
+        assert_eq!(offer(Available(new), None, true), Some(new));
+        assert_eq!(offer(Available(new), None, false), Some(new));
+        assert_eq!(offer(NotWritable(new), None, true), Some(new));
+        // Known from before a restart.
+        assert_eq!(offer(Idle, Some(new), true), Some(new));
+        assert_eq!(offer(Failed, Some(new), true), Some(new));
+        assert_eq!(offer(Idle, Some(new), false), None);
+        assert_eq!(offer(UpToDate, Some(new), true), None);
+        // This copy is that version by now.
+        assert_eq!(offer(Idle, Some(current), true), None);
+        assert_eq!(offer(Idle, None, true), None);
+        assert_eq!(offer(Downloading(new), Some(new), true), None);
     }
 
     #[test]

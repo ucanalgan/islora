@@ -3440,6 +3440,7 @@ impl App {
     fn on_update_timer(&mut self) {
         self.set_timer(TIMER_UPDATE_CHECK, UPDATE_CHECK_MS);
         self.on_update();
+        self.announce_found_update();
         let general = stored_general();
         if update::auto_check_due(
             automatic_checks_allowed(config_store::text().as_deref()),
@@ -3539,23 +3540,48 @@ impl App {
         let update::CheckResult::Available(manifest) = result else {
             return;
         };
-        let general = stored_general();
-        if general.update_check()
-            && update::should_notify(
-                manifest.version,
-                general.update_notified,
-                self.update.notified,
-            )
-            && !self.holds_back_update_notice()
-        {
-            self.update.notified = Some(manifest.version);
-            let _ = settings::try_remember("update_notified", &manifest.version.to_string());
-            self.announce_update(manifest.version);
+        self.update.unsaid = Some(manifest.version);
+        // The menu goes on offering it after a restart.
+        let _ = settings::try_remember("update_notified", &manifest.version.to_string());
+        self.announce_found_update();
+    }
+
+    fn announce_found_update(&mut self) {
+        if !stored_update_check() {
+            self.update.unsaid = None;
+        }
+        let held_back = self.update.unsaid.is_some() && self.holds_back_update_notice();
+        if let Some(version) = self.update.take_notice(held_back) {
+            self.announce_update(version);
         }
     }
 
+    fn offered_update(&self) -> Option<Version> {
+        update::source()?;
+        let general = stored_general();
+        update::offered_version(
+            Version::parse(env!("CARGO_PKG_VERSION"))?,
+            self.update.status,
+            general.update_notified,
+            general.update_check(),
+        )
+    }
+
+    /// The menu's new version leads to the update button, which needs a check
+    /// in this run first.
+    fn show_offered_update(&mut self) {
+        if !matches!(
+            self.update.status,
+            UpdateStatus::Available(_) | UpdateStatus::NotWritable(_)
+        ) {
+            self.start_update_check(false);
+        }
+        self.open_settings_on(Page::General);
+        self.sync_settings_window();
+    }
+
     /// Do not disturb and focus hold it back as they do Windows notifications;
-    /// it is then announced after a later check.
+    /// the hourly timer then tries again.
     fn holds_back_update_notice(&self) -> bool {
         self.focus_hides_notifications
             && (notifications::is_windows_dnd()
@@ -7216,7 +7242,8 @@ fn pointer_position(lparam: LPARAM) -> (i32, i32) {
 }
 
 fn open_tray_menu(hwnd: HWND, mute_offer: Option<String>, placement: tray::MenuPlacement) {
-    let command = tray::show_menu(hwnd, mute_offer, placement);
+    let new_version = with_app(|app| app.offered_update()).flatten();
+    let command = tray::show_menu(hwnd, mute_offer, new_version, placement);
     with_app(App::restore_pending_raise);
     match command {
         Some(Command::MuteApp(app_id)) => {
@@ -7224,6 +7251,9 @@ fn open_tray_menu(hwnd: HWND, mute_offer: Option<String>, placement: tray::MenuP
         }
         Some(Command::OpenSettings) => {
             with_app(App::open_settings);
+        }
+        Some(Command::Update) => {
+            with_app(App::show_offered_update);
         }
         Some(Command::ReleaseNotes) => tray::open_release_notes(),
         Some(Command::Quit) => unsafe {
