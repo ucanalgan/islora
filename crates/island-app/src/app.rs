@@ -16,6 +16,7 @@ use island_core::direct;
 use island_core::drop::{
     DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, shelf_hit,
 };
+use island_core::edge::{EDGE_LOOK_MS, EDGE_PARKED_MS, EdgeStep, EdgeStrip};
 use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
@@ -53,9 +54,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_CANCEL, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TME_CANCEL, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT,
+    VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -137,9 +138,6 @@ const UPDATE_RETRY_MS: u32 = 500;
 const SETTLE_MS: u32 = 520;
 /// How long the pill takes to shrink away before the window hides.
 const HIDE_MS: u32 = 380;
-/// How long the pointer must rest on the top edge, so that passing over it to
-/// reach a browser tab does not open anything.
-const EDGE_DWELL_MS: u32 = 120;
 /// Windows' shell reorders windows for a new window in front or a full screen
 /// change by its own messages, which may come after ours. Raising the island's
 /// windows once more a little later keeps them on top either way.
@@ -308,6 +306,7 @@ struct App {
     island_window: HWND,
     island_uia: UiaHost,
     edge_window: HWND,
+    edge_strip: EdgeStrip,
     placement: Placement,
     selected_monitor: Option<String>,
     island: Island,
@@ -630,6 +629,7 @@ pub fn run() -> Result<()> {
         island_window,
         island_uia: UiaHost::new(island_window, "Islora", "IsloraIslandRoot"),
         edge_window,
+        edge_strip: EdgeStrip::default(),
         placement,
         selected_monitor,
         island,
@@ -1160,10 +1160,7 @@ impl App {
             }
             TIMER_EDGE => {
                 self.cancel_timer(TIMER_EDGE);
-                if self.pointer_on_edge() {
-                    self.island.peek(self.now());
-                    self.refresh();
-                }
+                self.look_at_edge();
             }
             TIMER_DEMO => self.advance_demo(),
             TIMER_MEDIA | TIMER_CLOCK => self.refresh(),
@@ -1308,12 +1305,45 @@ impl App {
         }
     }
 
-    fn pointer_on_edge(&self) -> bool {
+    /// Where the pointer is, if it is on the strip.
+    fn pointer_on_edge(&self) -> Option<(i32, i32)> {
         let mut cursor = POINT::default();
-        unsafe { GetCursorPos(&mut cursor) }.is_ok_and(|_| {
-            let edge = self.placement.edge;
-            cursor.x >= edge.left && cursor.x < edge.right && cursor.y < edge.bottom
-        })
+        unsafe { GetCursorPos(&mut cursor) }.ok()?;
+        let edge = self.placement.edge;
+        (cursor.x >= edge.left
+            && cursor.x < edge.right
+            && cursor.y >= edge.top
+            && cursor.y < edge.bottom)
+            .then_some((cursor.x, cursor.y))
+    }
+
+    /// The pointer came onto the strip, which now lets clicks through.
+    fn on_edge_pointer(&mut self) {
+        let Some(at) = self.pointer_on_edge() else {
+            return;
+        };
+        if self.edge_strip.heard(at) {
+            window::let_clicks_through(self.edge_window, true);
+            // Forgets clicks from before.
+            button_pressed();
+            self.set_timer(TIMER_EDGE, EDGE_LOOK_MS);
+        }
+    }
+
+    fn look_at_edge(&mut self) {
+        match self
+            .edge_strip
+            .look(self.pointer_on_edge(), button_pressed())
+        {
+            EdgeStep::Wait => self.set_timer(TIMER_EDGE, EDGE_LOOK_MS),
+            EdgeStep::Park => self.set_timer(TIMER_EDGE, EDGE_PARKED_MS),
+            EdgeStep::Open => {
+                self.set_timer(TIMER_EDGE, EDGE_LOOK_MS);
+                self.island.peek(self.now());
+                self.refresh();
+            }
+            EdgeStep::Stop => window::let_clicks_through(self.edge_window, false),
+        }
     }
 
     fn on_button_down(&mut self, x: i32, y: i32) {
@@ -7211,6 +7241,14 @@ fn take_pending_raise(raise_pending: &mut bool, menu_open: bool) -> bool {
     !menu_open && std::mem::take(raise_pending)
 }
 
+/// Whether a mouse button is down or was pressed since this was last asked.
+fn button_pressed() -> bool {
+    // Every button is asked, so that none is left for the next time.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .map(|button| unsafe { GetAsyncKeyState(button.0 as i32) } != 0)
+        .contains(&true)
+}
+
 fn pointer_position(lparam: LPARAM) -> (i32, i32) {
     (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
 }
@@ -7242,7 +7280,7 @@ unsafe extern "system" fn edge_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
-            with_app(|app| app.set_timer(TIMER_EDGE, EDGE_DWELL_MS));
+            with_app(App::on_edge_pointer);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
