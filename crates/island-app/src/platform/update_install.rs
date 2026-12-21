@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallError {
@@ -181,6 +182,11 @@ pub fn launch(current_exe: &Path, args: &[String]) -> bool {
         .args(args)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
+        .map(|child| {
+            // The new copy opens its settings window where this one had it, and
+            // Windows would otherwise put that behind the window in front.
+            let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+        })
         .is_ok()
 }
 

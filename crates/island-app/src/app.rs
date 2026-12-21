@@ -62,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::artwork_accent::ArtworkAccentState;
-use crate::config_notice;
+use crate::config_notice::{self, StartView};
 use crate::platform::config_migrate::MigrationReport;
 use crate::platform::config_store;
 use crate::platform::settings_window::{
@@ -845,10 +845,16 @@ pub fn run() -> Result<()> {
         update_install::remove_old(&exe);
     }
 
-    // The island hides when idle, so nothing else would show that the app started.
-    let welcome = settings::first_run() && std::env::args().len() == 1;
-    if welcome || std::env::args().any(|a| a == "--settings-offscreen") {
-        with_app(App::open_settings);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match config_notice::start_view(settings::first_run(), &args) {
+        StartView::Settings => {
+            with_app(App::open_settings);
+        }
+        StartView::Updated => {
+            // A warning about the settings file matters more than the good news.
+            with_app(|app| app.show_updated(startup_notice.is_none()));
+        }
+        StartView::Nothing => {}
     }
 
     // Windows answers this with the current state, which is what tells a real
@@ -3568,6 +3574,25 @@ impl App {
     fn announce_update(&mut self, version: Version) {
         let now = self.now();
         let activity = config_notice::update_activity(self.language, version, now);
+        let announcement = format!("{}. {}", activity.title, activity.detail);
+        self.island.upsert_at(activity, now);
+        self.island_uia
+            .announce("islora.notice", &announcement, false);
+        self.refresh();
+    }
+
+    /// The settings closed with the old copy; they come back where they were.
+    fn show_updated(&mut self, announce: bool) {
+        if announce {
+            self.announce_updated();
+        }
+        self.open_settings_on(Page::General);
+    }
+
+    fn announce_updated(&mut self) {
+        let now = self.now();
+        let version = env!("CARGO_PKG_VERSION");
+        let activity = config_notice::updated_activity(self.language, version, now);
         let announcement = format!("{}. {}", activity.title, activity.detail);
         self.island.upsert_at(activity, now);
         self.island_uia
