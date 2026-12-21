@@ -1,34 +1,61 @@
 //! Whether something is full screen where the island is. Windows reports full
 //! screen for the whole session: for an app on any screen, for the bare desktop
 //! once nothing else is open, and for an invisible overlay that spans a screen.
-//! Its word is needed before the island hides, but the island hides only when
-//! a window fills the island's own screen in front of it.
+//! So the island hides only when a window fills its own screen in front of it,
+//! and either Windows reports full screen or that window is plainly a full
+//! screen app, as Windows' word can be missing.
 
 use std::ops::ControlFlow;
+
+/// A window that fills the island's screen in front of the island.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cover {
+    /// Tells one window from another.
+    pub window: isize,
+    /// It is an app without a title bar that has the focus, which is enough to
+    /// call it full screen without Windows' word.
+    pub focused_app: bool,
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct FullscreenWatch {
     reported: bool,
-    covers_island: bool,
+    cover: Option<Cover>,
+    /// The last covering window seen as a focused app. It stays full screen
+    /// while another screen has the focus.
+    known_app: Option<isize>,
 }
 
 impl FullscreenWatch {
     /// Windows said something is, or no longer is, full screen.
-    pub fn report(&mut self, on: bool, covers_island: bool) {
+    pub fn report(&mut self, on: bool, cover: Option<Cover>) {
         self.reported = on;
-        self.covers_island = covers_island;
+        self.see(cover);
     }
 
     /// Another window came to the front, which Windows may not report: it sees no
     /// change from the desktop, which it calls full screen, to an app that is.
     /// What Windows says now still counts, as a screen it does not notify about.
-    pub fn front_changed(&mut self, reported: bool, covers_island: bool) {
+    pub fn front_changed(&mut self, reported: bool, cover: Option<Cover>) {
         self.reported |= reported;
-        self.covers_island = covers_island;
+        self.see(cover);
+    }
+
+    fn see(&mut self, cover: Option<Cover>) {
+        self.known_app = cover
+            .filter(|cover| cover.focused_app || self.known_app == Some(cover.window))
+            .map(|cover| cover.window);
+        self.cover = cover;
+    }
+
+    /// The full screen app that counts without Windows' word. Windows may not
+    /// say when it leaves full screen either, so its window has to be watched.
+    pub fn known_app(&self) -> Option<isize> {
+        self.known_app
     }
 
     pub fn active(&self) -> bool {
-        self.reported && self.covers_island
+        self.cover.is_some() && (self.reported || self.known_app.is_some())
     }
 }
 
@@ -82,6 +109,22 @@ pub fn maximized_as_a_window(zoomed: bool, has_caption: bool, has_resize_frame: 
     zoomed && (has_caption || has_resize_frame)
 }
 
+/// Start, search, Task View, the Alt+Tab switcher and the like. They take the
+/// focus and can span the screen, but are gone again in a moment.
+const SHELL_PANELS: [&str; 5] = [
+    "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow",
+    "MultitaskingViewFrame",
+    "TaskSwitcherWnd",
+    "ForegroundStaging",
+];
+
+/// Whether a focused window over the whole screen can be trusted to be a full
+/// screen app without Windows' word: no title bar, and not part of the shell.
+pub fn may_be_app(class: &str, has_caption: bool) -> bool {
+    !has_caption && !SHELL_PANELS.contains(&class)
+}
+
 /// The windows of the desktop and the taskbar, which Windows wrongly counts as
 /// full screen. They are looked past for the window in front of the island.
 pub fn is_desktop_class(name: &str) -> bool {
@@ -128,50 +171,112 @@ mod tests {
         bottom: 0,
     };
 
+    const BACKGROUND: Option<Cover> = Some(Cover {
+        window: 1,
+        focused_app: false,
+    });
+    const FOCUSED: Option<Cover> = Some(Cover {
+        window: 1,
+        focused_app: true,
+    });
+    const OTHER: Option<Cover> = Some(Cover {
+        window: 2,
+        focused_app: false,
+    });
+
+    #[test]
+    fn a_focused_app_over_the_screen_counts_without_windows_saying_so() {
+        let mut watch = FullscreenWatch::default();
+        watch.front_changed(false, FOCUSED);
+        assert!(watch.active());
+        watch.report(false, FOCUSED);
+        assert!(watch.active());
+    }
+
+    #[test]
+    fn a_full_screen_app_still_counts_while_another_screen_has_the_focus() {
+        let mut watch = FullscreenWatch::default();
+        watch.front_changed(false, FOCUSED);
+        watch.front_changed(false, BACKGROUND);
+        assert!(watch.active());
+        assert_eq!(watch.known_app(), Some(1));
+    }
+
+    #[test]
+    fn an_app_that_left_full_screen_is_not_remembered() {
+        let mut watch = FullscreenWatch::default();
+        watch.front_changed(false, FOCUSED);
+        watch.front_changed(false, None);
+        assert!(!watch.active());
+        assert_eq!(watch.known_app(), None);
+        watch.front_changed(false, BACKGROUND);
+        assert!(!watch.active());
+    }
+
+    #[test]
+    fn an_unknown_window_in_front_needs_windows_word() {
+        let mut watch = FullscreenWatch::default();
+        watch.front_changed(false, BACKGROUND);
+        assert!(!watch.active());
+        watch.front_changed(false, FOCUSED);
+        watch.front_changed(false, OTHER);
+        assert!(!watch.active());
+    }
+
+    #[test]
+    fn shell_panels_are_not_full_screen_apps() {
+        for class in SHELL_PANELS {
+            assert!(!may_be_app(class, false), "{class}");
+        }
+        assert!(may_be_app("Chrome_WidgetWin_1", false));
+        assert!(may_be_app("UnityWndClass", false));
+        assert!(!may_be_app("Chrome_WidgetWin_1", true));
+    }
+
     #[test]
     fn what_windows_reports_counts_with_the_island_covered() {
         let mut watch = FullscreenWatch::default();
-        watch.report(true, true);
+        watch.report(true, BACKGROUND);
         assert!(watch.active());
-        watch.report(false, true);
+        watch.report(false, BACKGROUND);
         assert!(!watch.active());
     }
 
     #[test]
     fn the_bare_desktop_is_not_full_screen_whatever_windows_says() {
         let mut watch = FullscreenWatch::default();
-        watch.report(true, false);
+        watch.report(true, None);
         assert!(!watch.active());
     }
 
     #[test]
     fn full_screen_on_another_screen_leaves_the_island_alone() {
         let mut watch = FullscreenWatch::default();
-        watch.report(true, false);
-        watch.front_changed(true, false);
+        watch.report(true, None);
+        watch.front_changed(true, None);
         assert!(!watch.active());
     }
 
     #[test]
     fn an_app_going_full_screen_from_the_desktop_counts_without_a_new_report() {
         let mut watch = FullscreenWatch::default();
-        watch.report(true, false);
-        watch.front_changed(false, true);
+        watch.report(true, None);
+        watch.front_changed(false, BACKGROUND);
         assert!(watch.active());
     }
 
     #[test]
     fn a_screen_windows_does_not_notify_about_counts_by_what_it_says_now() {
         let mut watch = FullscreenWatch::default();
-        watch.front_changed(true, true);
+        watch.front_changed(true, BACKGROUND);
         assert!(watch.active());
     }
 
     #[test]
     fn leaving_a_full_screen_app_brings_the_island_back() {
         let mut watch = FullscreenWatch::default();
-        watch.report(true, true);
-        watch.front_changed(true, false);
+        watch.report(true, BACKGROUND);
+        watch.front_changed(true, None);
         assert!(!watch.active());
     }
 
