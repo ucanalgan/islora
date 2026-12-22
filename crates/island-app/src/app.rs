@@ -12,7 +12,7 @@ use crate::settings_view::{
 use island_core::clock_timer::{self, ClockTimer};
 use island_core::config;
 use island_core::convert::Target;
-use island_core::copies::{Copies, CopyNotice};
+use island_core::copies::{Copies, CopyKind, CopyNotice};
 use island_core::direct;
 use island_core::drop::{
     DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, shelf_hit,
@@ -21,7 +21,7 @@ use island_core::edge::{EDGE_LOOK_MS, EDGE_PARKED_MS, EdgeStep, EdgeStrip};
 use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
-use island_core::indicator::{cpu_percent, memory_percent};
+use island_core::indicator::{SCREENSHOT_MS, cpu_percent, memory_percent};
 use island_core::layout::{
     QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
     on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
@@ -1181,6 +1181,8 @@ impl App {
             }
             TIMER_SCREEN_CLIP => {
                 self.cancel_timer(TIMER_SCREEN_CLIP);
+                let now = self.now();
+                self.copies.clip_told(now, now + SCREENSHOT_MS);
                 self.show_indicator(Indicator::ScreenClip);
             }
             TIMER_RAISE => {
@@ -2290,13 +2292,16 @@ impl App {
         let Some(indicator) = clipboard::copied() else {
             return;
         };
-        let picture = matches!(
-            indicator,
+        let kind = match &indicator {
             Indicator::Copied {
-                what: CLIPBOARD_IMAGE
-            }
-        );
-        match self.copies.copied(picture, self.now()) {
+                what: CLIPBOARD_IMAGE,
+            } => CopyKind::Picture,
+            Indicator::Copied {
+                what: CLIPBOARD_FILE,
+            } => CopyKind::File,
+            _ => CopyKind::Text,
+        };
+        match self.copies.copied(kind, self.now()) {
             CopyNotice::Show => self.show_indicator(indicator),
             CopyNotice::AwaitClip => self.set_timer(TIMER_SCREEN_CLIP, SCREEN_CLIP_SETTLE_MS),
             CopyNotice::Silent => {}
@@ -5428,9 +5433,11 @@ impl App {
 
     fn show_indicator(&mut self, indicator: Indicator) {
         if matches!(indicator, Indicator::Screenshot { .. }) {
-            self.copies.screenshot_saved(self.now());
             // The file's notice, with its picture, stands for the clip as well.
             self.cancel_timer(TIMER_SCREEN_CLIP);
+            if !self.copies.screenshot_saved(self.now()) {
+                return;
+            }
         }
         let turned_off = indicator
             .setting()
