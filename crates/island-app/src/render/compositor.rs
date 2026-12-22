@@ -37,7 +37,8 @@ use windows_numerics::{Vector2, Vector3};
 use super::glass;
 use super::scene::{ClockText, CompactFit, Scene, WAVE_RESERVED, bubble_painting};
 use super::spring::{
-    CALM, LIVELY, SOFT, Spring, fade, spring_scalar, spring_vector2, spring_vector3, trailing,
+    CALM, LIVELY, SOFT, Spring, fade, jump_scalar, spring_scalar, spring_vector2, spring_vector3,
+    trailing,
 };
 use super::text::Painter;
 
@@ -82,7 +83,16 @@ mod wave_geometry_tests {
     use super::*;
 
     fn music_scene(artwork: &Arc<[u8]>, now: Millis, presentation: Presentation) -> Scene {
-        let media = island_core::MediaSnapshot {
+        let frame = music_frame(music_media(artwork), presentation);
+        let clock = ClockText {
+            time: String::new(),
+            date: String::new(),
+        };
+        Scene::new(&frame, &clock, now, None, true)
+    }
+
+    fn music_media(artwork: &Arc<[u8]>) -> island_core::MediaSnapshot {
+        island_core::MediaSnapshot {
             new_position: true,
             shuffle: None,
             repeat: None,
@@ -98,8 +108,11 @@ mod wave_geometry_tests {
             can_previous: true,
             can_next: true,
             artwork: Some(artwork.clone()),
-        };
-        let frame = Frame {
+        }
+    }
+
+    fn music_frame(media: island_core::MediaSnapshot, presentation: Presentation) -> Frame {
+        Frame {
             presentation,
             activity: Some(media.into_activity(0)),
             secondary: None,
@@ -108,12 +121,7 @@ mod wave_geometry_tests {
             panel: None,
             chime: false,
             wake_at: None,
-        };
-        let clock = ClockText {
-            time: String::new(),
-            date: String::new(),
-        };
-        Scene::new(&frame, &clock, now, None, true)
+        }
     }
 
     #[test]
@@ -178,6 +186,212 @@ mod wave_geometry_tests {
             content_update(Some(&after), &tick, false, false),
             ContentUpdate::Repaint
         );
+    }
+
+    unsafe extern "system" fn plain_window(
+        hwnd: HWND,
+        message: u32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    fn run_for(ms: u64) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            if std::time::Instant::now() >= end {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    /// What the screen shows there, one pixel after the other.
+    fn screen_pixels(x: i32, y: i32, width: i32, height: i32) -> Vec<[u8; 4]> {
+        use windows::Win32::Graphics::Gdi::*;
+        let mut pixels = vec![[0u8; 4]; (width * height) as usize];
+        unsafe {
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            let old = SelectObject(memory, bitmap.into());
+            BitBlt(memory, 0, 0, width, height, Some(screen), x, y, SRCCOPY).unwrap();
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            GetDIBits(
+                memory,
+                bitmap,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            SelectObject(memory, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
+            ReleaseDC(None, screen);
+        }
+        pixels
+    }
+
+    struct Step {
+        presentation: Presentation,
+        title: &'static str,
+        playing: bool,
+        bubble: bool,
+        /// How long it stays before the next step.
+        ms: u64,
+    }
+
+    /// Goes through the steps in a new window and returns what the pill and the
+    /// bubble look like at the end.
+    fn shown_after(steps: &[Step]) -> Vec<[u8; 4]> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SetWindowPos,
+        };
+        let hwnd = crate::platform::window::create_island(Some(plain_window)).unwrap();
+        let (x, y, width) = (40, 420, 460);
+        unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, 230, SWP_NOACTIVATE) }
+            .unwrap();
+        let mut renderer = Renderer::new(
+            hwnd,
+            1.0,
+            width as f32,
+            IslandStyle::Island,
+            WaveConfig {
+                motion: WaveMotion::Still,
+                style: WaveStyle::Normal,
+                shape: WaveShape::ClassicBars,
+                pattern: WavePattern::Breathe,
+            },
+        )
+        .unwrap();
+        renderer.snap_to_hidden().unwrap();
+        crate::platform::window::show(hwnd);
+        let clock = ClockText {
+            time: String::new(),
+            date: String::new(),
+        };
+        for step in steps {
+            let mut media = music_media(&Arc::from([1, 2, 3]));
+            media.artwork = None;
+            media.title = step.title.into();
+            media.playing = step.playing;
+            let mut frame = music_frame(media, step.presentation);
+            frame.secondary = step.bubble.then(|| island_core::Activity {
+                icon: Some(island_core::Icon::Camera),
+                ..island_core::Activity::new(island_core::Kind::Notification)
+            });
+            renderer
+                .present(&frame, &clock, 0, None, None, true)
+                .unwrap();
+            run_for(step.ms);
+        }
+        // Stay inside the shapes, as the desktop shows around them.
+        let inset = 8.0;
+        let pill = renderer.pill.unwrap();
+        let top = y + (renderer.pill_origin(pill).Y + inset) as i32;
+        let mut seen = screen_pixels(
+            x + (renderer.pill_left(pill) + inset) as i32,
+            top,
+            (pill.width - 2.0 * inset) as i32,
+            (pill.height - 2.0 * inset) as i32,
+        );
+        if renderer.has_bubble() {
+            let size = (Pill::BUBBLE.width - 2.0 * inset) as i32;
+            let left = x + (renderer.bubble_left(pill) + inset) as i32;
+            seen.extend(screen_pixels(left, top, size, size));
+        }
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        seen
+    }
+
+    /// Whatever was on show before, the island has to end up looking as if it
+    /// had come straight there. Shows small windows on the screen, so it only
+    /// runs when asked for: `cargo test -p island-app -- --ignored leaves_nothing`
+    #[test]
+    #[ignore]
+    fn what_was_shown_before_leaves_nothing_out_of_place() {
+        let _queue = create_dispatcher_queue().unwrap();
+        let step = |presentation, title, playing, bubble, ms| Step {
+            presentation,
+            title,
+            playing,
+            bubble,
+            ms,
+        };
+        let (compact, expanded) = (Presentation::Compact, Presentation::Expanded);
+        const LONG: &str = "Another Quite Long One Here";
+        const SETTLED: u64 = 900;
+        let cases = [
+            // A player that changes the track often reports a short stop.
+            (
+                "wave after a short stop",
+                vec![
+                    step(compact, "Short", true, false, 600),
+                    step(compact, "A Longer Song Title", false, false, 60),
+                    step(compact, LONG, true, false, SETTLED),
+                ],
+            ),
+            (
+                "wave after a long stop",
+                vec![
+                    step(compact, "Short", true, false, 600),
+                    step(compact, "A Longer Song Title", false, false, 900),
+                    step(compact, LONG, true, false, SETTLED),
+                ],
+            ),
+            (
+                "bubble that comes back",
+                vec![
+                    step(compact, "Short", true, true, 600),
+                    step(compact, "A Longer Song Title", true, true, 600),
+                    step(compact, LONG, true, false, 600),
+                    step(compact, LONG, true, true, SETTLED),
+                ],
+            ),
+            (
+                "open view that changes its content",
+                vec![
+                    step(expanded, "Short", true, false, 600),
+                    step(compact, "Short", true, false, 600),
+                    step(expanded, "Short", true, false, 600),
+                    step(expanded, LONG, true, false, SETTLED),
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, steps) in &cases {
+            let last = steps.last().unwrap();
+            let straight = shown_after(std::slice::from_ref(last));
+            let after = shown_after(steps);
+            assert_eq!(straight.len(), after.len(), "{name}");
+            let differing = straight
+                .iter()
+                .zip(&after)
+                .filter(|(a, b)| (0..3).any(|at| a[at].abs_diff(b[at]) > 60))
+                .count();
+            // Smoothed edges can differ a little; a misplaced wave or bubble makes
+            // more than 100 pixels differ.
+            if differing > 60 {
+                wrong.push((*name, differing));
+            }
+        }
+        assert!(wrong.is_empty(), "out of place: {wrong:?}");
     }
 
     #[test]
@@ -757,9 +971,9 @@ impl Wave {
             spring_scalar(compositor, &self.container, h!("Offset.X"), x, LIVELY)?;
             spring_scalar(compositor, &self.container, h!("Offset.Y"), y, LIVELY)?;
         } else {
-            self.container.StopAnimation(h!("Offset.X"))?;
-            self.container.StopAnimation(h!("Offset.Y"))?;
-            self.container.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+            // A spring may have moved the wave while it was last on show.
+            jump_scalar(compositor, &self.container, h!("Offset.X"), x)?;
+            jump_scalar(compositor, &self.container, h!("Offset.Y"), y)?;
         }
         let geom = self.shape.geometry();
         let wave_width = geom.total_width();
@@ -1896,11 +2110,9 @@ impl Renderer {
         }
         let left = self.bubble_left(pill);
         self.bubble.spot = Some((left, top));
-        self.bubble.visual.SetOffset(Vector3 {
-            X: left,
-            Y: top,
-            Z: 0.0,
-        })?;
+        // An earlier bubble may have been moved by a spring.
+        jump_scalar(&compositor, &self.bubble.visual, h!("Offset.X"), left)?;
+        jump_scalar(&compositor, &self.bubble.visual, h!("Offset.Y"), top)?;
 
         {
             let geometry = &self.bubble.geometry;
