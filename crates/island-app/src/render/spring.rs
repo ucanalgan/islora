@@ -127,6 +127,23 @@ pub fn spring_scalar(
         .StartAnimation(property, &animation)
 }
 
+/// Puts a property where it belongs at once. Stopping the animation and setting
+/// the value is not enough: once a spring has moved an offset, even one that has
+/// long settled, the value set can get lost and the visual stays where it was.
+pub fn jump_scalar(
+    compositor: &Compositor,
+    target: &impl Interface,
+    property: &HSTRING,
+    value: f32,
+) -> Result<()> {
+    let animation = compositor.CreateScalarKeyFrameAnimation()?;
+    animation.InsertKeyFrame(1.0, value)?;
+    animation.SetDuration(TimeSpan::from(INSTANT))?;
+    target
+        .cast::<CompositionObject>()?
+        .StartAnimation(property, &animation)
+}
+
 /// Starts quickly and eases out, so a change reads at once and lands softly.
 pub fn fade(
     compositor: &Compositor,
