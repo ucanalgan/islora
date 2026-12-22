@@ -2302,7 +2302,11 @@ impl App {
             _ => CopyKind::Text,
         };
         match self.copies.copied(kind, self.now()) {
-            CopyNotice::Show => self.show_indicator(indicator),
+            CopyNotice::Show => {
+                // A clip still waiting for its file is old news by now.
+                self.cancel_timer(TIMER_SCREEN_CLIP);
+                self.show_indicator(indicator);
+            }
             CopyNotice::AwaitClip => self.set_timer(TIMER_SCREEN_CLIP, SCREEN_CLIP_SETTLE_MS),
             CopyNotice::Silent => {}
         }
