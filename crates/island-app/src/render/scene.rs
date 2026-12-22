@@ -3910,7 +3910,7 @@ mod tests {
         let desktop_bg = [0.095, 0.105, 0.135, 1.0];
         let clock = ClockText {
             time: "14:25".into(),
-            date: "Salı, 1 Aralık".into(),
+            date: "Tuesday, 22 December".into(),
         };
 
         let render_pill_shot = |filename: &str,
@@ -4082,12 +4082,20 @@ mod tests {
             }
         };
 
+        let cover: Arc<[u8]> = std::fs::read(format!(
+            "{}/../../assets/sample-cover.png",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+        .into();
+        // What the album artwork colour setting makes of that cover, about.
+        let accent = [255, 159, 10];
         let sample_media = MediaSnapshot {
             new_position: true,
-            title: "Midnight City".into(),
-            artist: "M83".into(),
+            title: "Late Train Home".into(),
+            artist: "Paper Lanterns".into(),
             playing: true,
-            artwork: None,
+            artwork: Some(cover.clone()),
             position_ms: 102_000,
             duration_ms: 243_000,
             rate: 1.0,
@@ -4100,9 +4108,9 @@ mod tests {
             can_seek: true,
         };
         let music_activity = Activity {
-            leading: "Midnight City".into(),
-            title: "Midnight City".into(),
-            detail: "M83".into(),
+            leading: "Late Train Home".into(),
+            title: "Late Train Home".into(),
+            detail: "Paper Lanterns".into(),
             icon: Some(Icon::Music),
             media: Some(sample_media),
             ..Activity::new(Kind::Media)
@@ -4121,6 +4129,7 @@ mod tests {
             wake_at: None,
         };
         let mut compact_scene = Scene::new(&compact_frame, &clock, 1_000, None, true);
+        compact_scene.set_artwork_accent(&cover, accent);
         compact_scene.fit = compact_scene.fit(|text, size, _| text.len() as f32 * size * 0.54);
         let compact_pill = Pill {
             width: compact_scene.fit.width,
@@ -4169,7 +4178,8 @@ mod tests {
             chime: false,
             wake_at: None,
         };
-        let expanded_music_scene = Scene::new(&expanded_music_frame, &clock, 1_000, None, true);
+        let mut expanded_music_scene = Scene::new(&expanded_music_frame, &clock, 1_000, None, true);
+        expanded_music_scene.set_artwork_accent(&cover, accent);
         render_pill_shot(
             "music.png",
             &expanded_music_scene,
@@ -4183,7 +4193,7 @@ mod tests {
         // 5. timer.png (expanded running timer)
         let timer_activity = Activity {
             title: "14:32".into(),
-            detail: "Odak · 25 dk".into(),
+            detail: "Focus · 25 min".into(),
             icon: Some(Icon::Timer),
             timer: Some(TimerView {
                 running: true,
@@ -4221,7 +4231,7 @@ mod tests {
             companion: None,
             home: None,
             panel: Some(PanelView::Drop(DropView {
-                header: "2 dosya".into(),
+                header: "2 files".into(),
                 hovered: Some(Zone::Phone),
                 phone_refusal: None,
                 convert_refusal: None,
@@ -4243,13 +4253,13 @@ mod tests {
         // 7. phone.png (phone transfer QR code + music bubble)
         let qr = Arc::new(QrMatrix::encode("http://192.168.1.42:54321/islora-demo-token").unwrap());
         let transfer_activity = Activity {
-            title: "Telefona gönder".into(),
-            detail: "Wi-Fi · Ev".into(),
+            title: "Send to phone".into(),
+            detail: "Wi-Fi · Home".into(),
             icon: Some(Icon::Phone),
             transfer: Some(TransferView {
                 code: qr,
-                summary: "2 dosya · 4,8 MB".into(),
-                network: "Wi-Fi · Ev".into(),
+                summary: "2 files · 4.8 MB".into(),
+                network: "Wi-Fi · Home".into(),
                 warning: None,
                 shown: TransferShown::Waiting {
                     left: "4:05".into(),
