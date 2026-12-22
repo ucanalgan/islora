@@ -938,8 +938,8 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
         state.native_osd_status.clone().unwrap_or_else(|| {
             tf(
                 lang,
-                "Safe & opt-in: runs only on verified Windows 11 builds",
-                "Güvenli, isteğe bağlı: yalnızca desteklenen Windows 11 sürümlerinde çalışır",
+                "Works only on Windows 11 builds where it was checked",
+                "Yalnızca denendiği Windows 11 sürümlerinde çalışır",
             )
             .to_owned()
         }),
@@ -950,8 +950,8 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
     view.caption_in(
         tf(
             lang,
-            "Fail-open: Windows' native flyout returns automatically on error or exit",
-            "Hata durumunda Windows'un kendi kutusu otomatik olarak geri açılır",
+            "The Windows flyout comes back if something fails or Islora closes",
+            "Bir hata olursa ya da Islora kapanırsa Windows'un kutusu geri gelir",
         ),
         m.left,
         y1 + ROW_HEIGHT + 28.0,
