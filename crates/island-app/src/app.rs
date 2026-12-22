@@ -12,6 +12,7 @@ use crate::settings_view::{
 use island_core::clock_timer::{self, ClockTimer};
 use island_core::config;
 use island_core::convert::Target;
+use island_core::copies::{Copies, CopyKind, CopyNotice};
 use island_core::direct;
 use island_core::drop::{
     DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, shelf_hit,
@@ -20,7 +21,7 @@ use island_core::edge::{EDGE_LOOK_MS, EDGE_PARKED_MS, EdgeStep, EdgeStrip};
 use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
-use island_core::indicator::{cpu_percent, memory_percent};
+use island_core::indicator::{SCREENSHOT_MS, cpu_percent, memory_percent};
 use island_core::layout::{
     QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
     on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
@@ -157,13 +158,6 @@ const CLIPBOARD_IMAGE: &str = "G\u{f6}rsel";
 const CLIPBOARD_TEXT: &str = "Metin";
 pub(crate) const CLIPBOARD_FILE: &str = "Dosya";
 
-/// Apps often write the clipboard several times for one copy.
-const CLIPBOARD_QUIET_MS: Millis = 800;
-/// A screenshot lands on the clipboard too, around when its file appears.
-const CLIPBOARD_QUIET_AFTER_SCREENSHOT_MS: Millis = 3_000;
-/// How long after its shortcut a screen clip may land on the clipboard: the
-/// user still has to choose what to clip.
-const SCREEN_CLIP_WAIT_MS: Millis = 60_000;
 /// The Snipping Tool may save the clip as a file too, whose notice has the
 /// picture, so the clipboard waits this long to see if one comes.
 const SCREEN_CLIP_SETTLE_MS: u32 = 1_200;
@@ -379,10 +373,7 @@ struct App {
     shown_notification: bool,
     /// Until when news about the network is left unsaid.
     network_quiet_until: Millis,
-    /// Until when a change of the clipboard is left unsaid.
-    clipboard_quiet_until: Millis,
-    /// Until when a picture on the clipboard counts as a screen clip.
-    clip_expected_until: Millis,
+    copies: Copies,
     /// Tests and screenshots ignore what really happens on the computer, such
     /// as a phone connecting over Bluetooth, which would cover what they show
     /// and could put a device's name in a picture.
@@ -709,8 +700,7 @@ pub fn run() -> Result<()> {
         escape_warned_calendar: false,
         shown_notification: false,
         network_quiet_until: 0,
-        clipboard_quiet_until: 0,
-        clip_expected_until: 0,
+        copies: Copies::default(),
         quiet: std::env::args().any(|a| a == "--no-real-notices"),
         preset_unit: if std::env::args().any(|a| a == "--short-timers") {
             1_000
@@ -1191,6 +1181,8 @@ impl App {
             }
             TIMER_SCREEN_CLIP => {
                 self.cancel_timer(TIMER_SCREEN_CLIP);
+                let now = self.now();
+                self.copies.clip_told(now, now + SCREENSHOT_MS);
                 self.show_indicator(Indicator::ScreenClip);
             }
             TIMER_RAISE => {
@@ -2297,24 +2289,26 @@ impl App {
         if self.quiet {
             return;
         }
-        let now = self.now();
-        if now < self.clipboard_quiet_until {
+        let Some(indicator) = clipboard::copied() else {
             return;
-        }
-        if let Some(indicator) = clipboard::copied() {
-            self.clipboard_quiet_until = now + CLIPBOARD_QUIET_MS;
-            if matches!(
-                indicator,
-                Indicator::Copied {
-                    what: CLIPBOARD_IMAGE
-                }
-            ) && now < self.clip_expected_until
-            {
-                self.clip_expected_until = 0;
-                self.set_timer(TIMER_SCREEN_CLIP, SCREEN_CLIP_SETTLE_MS);
-                return;
+        };
+        let kind = match &indicator {
+            Indicator::Copied {
+                what: CLIPBOARD_IMAGE,
+            } => CopyKind::Picture,
+            Indicator::Copied {
+                what: CLIPBOARD_FILE,
+            } => CopyKind::File,
+            _ => CopyKind::Text,
+        };
+        match self.copies.copied(kind, self.now()) {
+            CopyNotice::Show => {
+                // A clip still waiting for its file is old news by now.
+                self.cancel_timer(TIMER_SCREEN_CLIP);
+                self.show_indicator(indicator);
             }
-            self.show_indicator(indicator);
+            CopyNotice::AwaitClip => self.set_timer(TIMER_SCREEN_CLIP, SCREEN_CLIP_SETTLE_MS),
+            CopyNotice::Silent => {}
         }
     }
 
@@ -5443,9 +5437,11 @@ impl App {
 
     fn show_indicator(&mut self, indicator: Indicator) {
         if matches!(indicator, Indicator::Screenshot { .. }) {
-            self.clipboard_quiet_until = self.now() + CLIPBOARD_QUIET_AFTER_SCREENSHOT_MS;
             // The file's notice, with its picture, stands for the clip as well.
             self.cancel_timer(TIMER_SCREEN_CLIP);
+            if !self.copies.screenshot_saved(self.now()) {
+                return;
+            }
         }
         let turned_off = indicator
             .setting()
@@ -7048,7 +7044,7 @@ unsafe extern "system" fn island_proc(
                     with_app(|app| app.set_timer(TIMER_LANGUAGE, LANGUAGE_SETTLE_MS));
                 }
                 Some(KeyEvent::ScreenClip) => {
-                    with_app(|app| app.clip_expected_until = app.now() + SCREEN_CLIP_WAIT_MS);
+                    with_app(|app| app.copies.clip_started(app.now()));
                 }
                 None => {}
             }

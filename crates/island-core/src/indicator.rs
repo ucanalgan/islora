@@ -10,7 +10,7 @@ const NOTICE_MS: Millis = 2_800;
 /// A confirmation of something the user just did needs only a glance.
 const BRIEF_MS: Millis = 1_200;
 /// Long enough to reach it with the pointer and open it.
-const SCREENSHOT_MS: Millis = 6_000;
+pub const SCREENSHOT_MS: Millis = 6_000;
 /// Warns once on the way down past each of these percentages.
 const BATTERY_WARNINGS: [u8; 2] = [20, 10];
 /// Energy Saver dims the screen when it turns on and brightens it again when
