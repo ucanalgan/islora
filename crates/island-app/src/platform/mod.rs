@@ -17,6 +17,7 @@ pub mod native_toast;
 pub mod settings;
 pub mod settings_window;
 pub mod shell;
+mod toast_click;
 pub mod tray;
 pub mod uia;
 pub mod update_install;

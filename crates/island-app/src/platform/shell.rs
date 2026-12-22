@@ -1,6 +1,8 @@
 //! Handing files to Explorer: dragging them out of the island, opening them,
 //! and showing them in their folder.
 
+use super::browser;
+use super::toast_click::Toast;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IDataObject,
@@ -72,15 +74,22 @@ pub fn open(path: &str) {
     }
 }
 
-/// Opens the app that sent a Windows notification. The listener does not offer
-/// activation of the original notification action or conversation.
-pub fn launch_app(app_id: String, title: String) {
+/// Opens what a Windows notification is about, as a click on the notification
+/// itself would. If that is not possible, opens the app that sent it.
+pub fn open_notice(id: u32, app_id: String, title: String) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if super::browser::is_whatsapp_notice(&app_id, &title)
-            && super::browser::open_whatsapp_tab()
-        {
+        let toast = Toast::find(id, &app_id);
+        if toast.as_ref().is_some_and(|toast| toast.open(&app_id)) {
             return;
+        }
+        if browser::is_chrome_notice(&app_id) {
+            let whatsapp = browser::is_whatsapp_title(&title)
+                || toast.is_some_and(|toast| toast.is_from(browser::WHATSAPP_SITE));
+            // Starting Chrome again would open one more window.
+            if (whatsapp && browser::open_whatsapp_tab()) || browser::show_open_window() {
+                return;
+            }
         }
         let manager: Result<IApplicationActivationManager> =
             CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER);
