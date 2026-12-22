@@ -1,4 +1,5 @@
-//! Selects an already open WhatsApp Web tab for its Chrome notification.
+//! Finds the Chrome window or the WhatsApp Web tab that is already open, for a
+//! Chrome notification that cannot be clicked itself.
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -11,13 +12,20 @@ use windows::Win32::UI::Accessibility::{
     UIA_ControlTypePropertyId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
 };
 use windows::core::{BOOL, PWSTR, Result};
 
-pub fn is_whatsapp_notice(app_id: &str, title: &str) -> bool {
-    app_id.eq_ignore_ascii_case("chrome") && title.trim().eq_ignore_ascii_case("whatsapp")
+pub const WHATSAPP_SITE: &str = "https://web.whatsapp.com";
+
+pub fn is_chrome_notice(app_id: &str) -> bool {
+    app_id.eq_ignore_ascii_case("chrome")
+}
+
+pub fn is_whatsapp_title(title: &str) -> bool {
+    title.trim().eq_ignore_ascii_case("whatsapp")
 }
 
 fn is_whatsapp_tab(title: &str) -> bool {
@@ -40,16 +48,25 @@ pub fn open_whatsapp_tab() -> bool {
     unsafe { find_and_select().unwrap_or(false) }
 }
 
-unsafe fn find_and_select() -> Result<bool> {
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
-    let mut value = VARIANT::default();
+/// Brings the Chrome window used last to the front. Returns false if none is open.
+pub fn show_open_window() -> bool {
+    let windows = unsafe { chrome_windows() };
+    // Small helper windows have no title, but neither has a window just opened.
+    let titled = |hwnd: &&HWND| unsafe { GetWindowTextLengthW(**hwnd) } > 0;
+    let Some(&hwnd) = windows.iter().find(titled).or(windows.first()) else {
+        return false;
+    };
     unsafe {
-        (*value.Anonymous.Anonymous).vt = VT_I4;
-        (*value.Anonymous.Anonymous).Anonymous.lVal = UIA_TabItemControlTypeId.0;
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
     }
-    let condition =
-        unsafe { automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &value)? };
+    true
+}
+
+/// The visible Chrome windows, the one on top first.
+unsafe fn chrome_windows() -> Vec<HWND> {
     let mut windows: Vec<HWND> = Vec::new();
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         let mut class = [0u16; 64];
@@ -62,9 +79,21 @@ unsafe fn find_and_select() -> Result<bool> {
         }
         BOOL(1)
     }
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut windows as *mut _ as isize)) };
+    windows
+}
+
+unsafe fn find_and_select() -> Result<bool> {
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+    let mut value = VARIANT::default();
     unsafe {
-        EnumWindows(Some(collect), LPARAM(&mut windows as *mut _ as isize))?;
+        (*value.Anonymous.Anonymous).vt = VT_I4;
+        (*value.Anonymous.Anonymous).Anonymous.lVal = UIA_TabItemControlTypeId.0;
     }
+    let condition =
+        unsafe { automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &value)? };
+    let mut windows = unsafe { chrome_windows() };
     // Prefer the current Chrome window when it has a matching tab.
     let foreground = unsafe { GetForegroundWindow() };
     windows.sort_by_key(|window| *window != foreground);
@@ -136,9 +165,9 @@ mod tests {
     use super::*;
     #[test]
     fn only_whatsapp_chrome_notices_use_tab_selection() {
-        assert!(is_whatsapp_notice("Chrome", "WhatsApp"));
-        assert!(!is_whatsapp_notice("Chrome", "Other app"));
-        assert!(!is_whatsapp_notice("Other", "WhatsApp"));
+        assert!(is_chrome_notice("Chrome") && is_whatsapp_title("WhatsApp"));
+        assert!(!is_whatsapp_title("Other app"));
+        assert!(!is_chrome_notice("Other"));
         assert!(is_whatsapp_tab("(2) WhatsApp - Google Chrome"));
         assert!(is_whatsapp_tab("WhatsApp"));
         assert!(!is_whatsapp_tab("Search for WhatsApp"));
