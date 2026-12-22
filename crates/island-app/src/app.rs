@@ -1377,7 +1377,7 @@ impl App {
         }
         if self.shown_notification {
             if let Some(notice) = self.active_notification.clone() {
-                shell::launch_app(notice.app_id, notice.title);
+                shell::open_notice(notice.id, notice.app_id, notice.title);
                 clear_external_notification(&mut self.island, &mut self.active_notification);
                 self.refresh();
             }
