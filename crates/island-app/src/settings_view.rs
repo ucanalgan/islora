@@ -27,6 +27,8 @@ const GAP: f32 = 10.0;
 const ROW_HEIGHT: f32 = 42.0;
 const CHOICE_HEIGHT: f32 = 38.0;
 const STEP_SIZE: f32 = 32.0;
+/// How strong a choice looks that has no effect at the moment.
+pub const DISABLED_OPACITY: f32 = 0.4;
 
 /// How far one press of a duration's buttons moves it, in minutes.
 const PRESET_STEP: u64 = 5;
@@ -206,10 +208,11 @@ impl Default for OverrideBadges {
     }
 }
 
+/// Says so when Windows or the battery decides instead of the user. Which
+/// settings the user has changed is not marked, as that says nothing they need.
 pub fn caption_with_source_in(base: &str, source: PreferenceSource, lang: Language) -> String {
     match source {
-        PreferenceSource::Default => base.to_owned(),
-        PreferenceSource::Custom => format!("{base} · {}", tf(lang, "Custom", "Özel")),
+        PreferenceSource::Default | PreferenceSource::Custom => base.to_owned(),
         PreferenceSource::Automatic => format!("{base} · {}", tf(lang, "Automatic", "Otomatik")),
     }
 }
@@ -306,6 +309,10 @@ pub struct Control {
     pub look: Look,
     pub bounds: Rect,
     pub label: String,
+    /// A line below the label, for a switch that needs explaining.
+    pub detail: Option<String>,
+    /// Off for a choice that has no effect at the moment.
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,6 +386,9 @@ pub struct SettingsState {
 pub struct View {
     pub controls: Vec<Control>,
     pub labels: Vec<Label>,
+    /// What holds the rows of one group, and the lines between its rows.
+    pub cards: Vec<Rect>,
+    pub lines: Vec<Rect>,
     pub sidebar_width: f32,
     pub sidebar_compact: bool,
     pub search_field: Option<Rect>,
@@ -392,7 +402,7 @@ impl View {
     pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
         self.controls
             .iter()
-            .find(|control| control.bounds.contains(x, y))
+            .find(|control| control.enabled && control.bounds.contains(x, y))
             .map(|control| control.action)
     }
 
@@ -412,6 +422,7 @@ impl View {
         order.extend(
             self.controls
                 .iter()
+                .filter(|control| control.enabled)
                 .map(|control| Focus::Control(control.action)),
         );
         if page.has_address_field() && self.address_field.is_some() {
@@ -445,6 +456,8 @@ impl View {
             look,
             bounds,
             label: label.into(),
+            detail: None,
+            enabled: true,
         });
     }
 
@@ -474,7 +487,30 @@ impl View {
         height: f32,
         items: [(Action, bool, &str); N],
     ) {
-        let gap = 8.0;
+        self.choices_with_gap(
+            Rect {
+                x,
+                y,
+                width: total_width,
+                height,
+            },
+            8.0,
+            items,
+        );
+    }
+
+    fn choices_with_gap<const N: usize>(
+        &mut self,
+        area: Rect,
+        gap: f32,
+        items: [(Action, bool, &str); N],
+    ) {
+        let Rect {
+            x,
+            y,
+            width: total_width,
+            height,
+        } = area;
         let width = (total_width - gap * (N - 1) as f32) / N as f32;
         for (index, (action, selected, label)) in items.into_iter().enumerate() {
             let bounds = Rect {
@@ -959,37 +995,138 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
     );
 }
 
+/// Rows of settings that belong together, under a heading, from the top down.
+struct Group<'a> {
+    view: &'a mut View,
+    m: Metrics,
+    y: f32,
+    card: usize,
+}
+
+const GROUP_INSET: f32 = 12.0;
+const SWITCH_ROW: f32 = 44.0;
+const ROW_CHOICE: f32 = 30.0;
+
+impl<'a> Group<'a> {
+    fn new(view: &'a mut View, m: Metrics, y: f32, heading: &str) -> Self {
+        view.caption_in(heading, m.left + 2.0, y, m.width - 4.0);
+        let y = y + 20.0;
+        view.cards.push(Rect {
+            x: m.left,
+            y,
+            width: m.width,
+            height: 0.0,
+        });
+        let card = view.cards.len() - 1;
+        Self { view, m, y, card }
+    }
+
+    /// Room for one more row. Returns where it starts.
+    fn row(&mut self, height: f32) -> f32 {
+        let card = &mut self.view.cards[self.card];
+        if card.height > 0.0 {
+            self.view.lines.push(Rect {
+                x: self.m.left + GROUP_INSET,
+                y: self.y,
+                width: self.m.width - GROUP_INSET * 2.0,
+                height: 1.0,
+            });
+        }
+        card.height += height;
+        let top = self.y;
+        self.y += height;
+        top
+    }
+
+    fn switch(&mut self, action: Action, on: bool, label: String, detail: &str) {
+        let y = self.row(SWITCH_ROW);
+        let bounds = Rect {
+            x: self.m.left,
+            y,
+            width: self.m.width,
+            height: SWITCH_ROW,
+        };
+        self.view
+            .control(action, Look::Switch { on }, bounds, label);
+        if let Some(control) = self.view.controls.last_mut() {
+            control.detail = Some(detail.to_owned());
+        }
+    }
+
+    /// A name with its choices beside it, or below it when `stacked`.
+    fn choices<const N: usize>(
+        &mut self,
+        label: String,
+        (height, stacked, enabled): (f32, bool, bool),
+        items: [(Action, bool, &str); N],
+    ) {
+        const NAME: f32 = 104.0;
+        const NAME_HEIGHT: f32 = 22.0;
+        let above = if stacked { NAME_HEIGHT } else { 0.0 };
+        let y = self.row(height + above);
+        let left = self.m.left + GROUP_INSET;
+        let (name, x) = if stacked {
+            let name = Rect {
+                x: left,
+                y: y + 5.0,
+                width: self.m.width - GROUP_INSET * 2.0,
+                height: NAME_HEIGHT - 3.0,
+            };
+            (name, self.m.left + 8.0)
+        } else {
+            let name = Rect {
+                x: left,
+                y,
+                width: NAME - GROUP_INSET - 4.0,
+                height,
+            };
+            (name, self.m.left + NAME)
+        };
+        self.view.labels.push(Label {
+            text: label,
+            bounds: name,
+            size: 13.5,
+            bold: false,
+            opacity: if enabled { 1.0 } else { DISABLED_OPACITY },
+            centered: false,
+        });
+        let area = Rect {
+            x,
+            y: y + above + (height - ROW_CHOICE) / 2.0,
+            width: self.m.left + self.m.width - 8.0 - x,
+            height: ROW_CHOICE,
+        };
+        self.view.choices_with_gap(area, 6.0, items);
+        let first = self.view.controls.len() - N;
+        for control in &mut self.view.controls[first..] {
+            control.enabled = enabled;
+        }
+    }
+}
+
 fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let preview = m.preview_rect(80.0);
+    // From the smallest window up to the usual one, everything gets more air.
+    let room = ((m.height - MIN_WINDOW_HEIGHT) / 60.0).clamp(0.0, 1.0);
+    let narrow = m.width < 540.0;
+    let gap = 10.0 + 4.0 * room;
+    let row = 40.0 + 3.0 * room;
+    let preview = m.preview_rect(if narrow { 56.0 } else { 64.0 } + 20.0 * room);
     view.preview = Some(preview);
-    view.caption_in(
-        tf(
-            lang,
-            "Music layout and decorative sound wave settings",
-            "Müzik görünümü ve dekoratif ses dalgası ayarları",
-        ),
-        m.left,
-        preview.y + preview.height + 4.0,
-        m.width,
-    );
 
-    let y0 = preview.y + preview.height + 26.0;
-    view.caption_in(
+    let mut group = Group::new(
+        view,
+        m,
+        preview.y + preview.height + gap,
+        tf(lang, "Appearance", "Görünüm"),
+    );
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Music layout", "Müzik görünümü"),
+            tf(lang, "Music layout", "Müzik düzeni"),
             state.overrides.media_layout,
             lang,
         ),
-        m.left,
-        y0,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y0 + 19.0,
-        m.width,
-        36.0,
+        (row, false, true),
         MediaLayout::ALL.map(|layout| {
             let lbl = match layout {
                 MediaLayout::Compact => tf(lang, "Compact", "Kompakt"),
@@ -1003,81 +1140,50 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-
-    let y1 = y0 + 62.0;
-    view.control(
+    group.switch(
         Action::AlbumArtworkColor,
-        Look::Switch {
-            on: state.album_artwork_color,
-        },
-        Rect {
-            x: m.left,
-            y: y1,
-            width: m.width,
-            height: 36.0,
-        },
+        state.album_artwork_color,
         caption_with_source_in(
             tf(lang, "Album artwork color", "Albüm kapağı rengi"),
             state.overrides.album_artwork_color,
             lang,
         ),
-    );
-    view.caption_in(
         tf(
             lang,
             "Matches the sound wave and progress bar to the album artwork.",
             "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
         ),
-        m.left,
-        y1 + 38.0,
-        m.width,
     );
+    let y = group.y + gap;
 
-    let y2 = y1 + 62.0;
-    view.control(
+    let shown = state.sound_wave;
+    let mut group = Group::new(view, m, y, tf(lang, "Sound wave", "Ses dalgası"));
+    group.switch(
         Action::SoundWave,
-        Look::Switch {
-            on: state.sound_wave,
-        },
-        Rect {
-            x: m.left,
-            y: y2,
-            width: m.width,
-            height: 36.0,
-        },
+        shown,
         caption_with_source_in(
-            tf(lang, "Sound wave", "Ses dalgası"),
+            tf(lang, "Show the sound wave", "Ses dalgasını göster"),
             state.overrides.sound_wave,
             lang,
         ),
+        if shown {
+            tf(
+                lang,
+                "Decorative playback indicator; does not analyze audio.",
+                "Dekoratif müzik göstergesi; ses analizi yapmaz.",
+            )
+        } else {
+            tf(
+                lang,
+                "While this is off, shape, pattern and motion are not used.",
+                "Bu kapalıyken şekil, desen ve hareket kullanılmaz.",
+            )
+        },
     );
-    view.caption_in(
-        tf(
-            lang,
-            "Decorative playback indicator; does not analyze audio",
-            "Dekoratif müzik göstergesi; ses analizi yapmaz",
-        ),
-        m.left,
-        y2 + 38.0,
-        m.width,
-    );
-
-    let y3 = y2 + 62.0;
-    view.caption_in(
-        caption_with_source_in(
-            tf(lang, "Wave shape", "Dalga şekli"),
-            state.overrides.wave_shape,
-            lang,
-        ),
-        m.left,
-        y3,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y3 + 19.0,
-        m.width,
-        36.0,
+    group.choices(
+        caption_with_source_in(tf(lang, "Shape", "Şekil"), state.overrides.wave_shape, lang),
+        // Four long names need the whole width of a narrow window.
+        (row, narrow, shown),
         WaveShape::ALL.map(|shape| {
             let lbl = match shape {
                 WaveShape::ClassicBars => tf(lang, "Classic Bars", "Klasik Çubuk"),
@@ -1088,25 +1194,13 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             (Action::WaveShape(shape), state.wave_shape == shape, lbl)
         }),
     );
-
-    let half = (m.width - GAP) / 2.0;
-    let right_x = m.left + half + GAP;
-    let y4 = y3 + 61.0;
-    view.caption_in(
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Wave pattern", "Dalga deseni"),
+            tf(lang, "Pattern", "Desen"),
             state.overrides.wave_pattern,
             lang,
         ),
-        m.left,
-        y4,
-        half,
-    );
-    view.choices_in(
-        m.left,
-        y4 + 19.0,
-        half,
-        36.0,
+        (row, false, shown),
         WavePattern::ALL.map(|pattern| {
             let lbl = match pattern {
                 WavePattern::Breathe => tf(lang, "Breathe", "Nefes"),
@@ -1120,21 +1214,13 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-    view.caption_in(
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Wave motion", "Dalga hareketi"),
+            tf(lang, "Motion", "Hareket"),
             state.overrides.wave_style,
             lang,
         ),
-        right_x,
-        y4,
-        half,
-    );
-    view.choices_in(
-        right_x,
-        y4 + 19.0,
-        half,
-        36.0,
+        (row, false, shown),
         WaveStyle::ALL.map(|style| {
             let lbl = match style {
                 WaveStyle::Calm => tf(lang, "Calm", "Sakin"),
@@ -1144,22 +1230,22 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             (Action::WaveStyle(style), state.wave_style == style, lbl)
         }),
     );
-    let y5 = y4 + 63.0;
-    view.control(
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Earbuds", "Kulaklık"));
+    group.switch(
         Action::AirPodsEarPause,
-        Look::Switch {
-            on: state.airpods_ear_pause,
-        },
-        Rect {
-            x: m.left,
-            y: y5,
-            width: m.width,
-            height: 36.0,
-        },
+        state.airpods_ear_pause,
         tf(
             lang,
             "Pause when earbud removed",
             "Kulaklık çıkınca duraklat",
+        )
+        .to_owned(),
+        tf(
+            lang,
+            "The music goes on when you put it back.",
+            "Geri takınca müzik devam eder.",
         ),
     );
 }
@@ -2343,6 +2429,65 @@ mod tests {
     }
 
     #[test]
+    fn wave_choices_only_count_while_the_wave_is_shown() {
+        let choices = [
+            Action::WaveShape(WaveShape::PulseDots),
+            Action::WavePattern(WavePattern::Ripple),
+            Action::WaveStyle(WaveStyle::Calm),
+        ];
+        for shown in [true, false] {
+            let mut current = state(Page::MusicPlayer);
+            current.sound_wave = shown;
+            current.wave_shape = WaveShape::PulseDots;
+            for (width, height) in [
+                (WINDOW_WIDTH, WINDOW_HEIGHT),
+                (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            ] {
+                let view = view_in(&current, width, height);
+                let order = view.focus_order(Page::MusicPlayer);
+                for action in choices {
+                    let at = view.bounds_of(action).unwrap();
+                    let clicked = view.action_at(at.x + 5.0, at.y + 5.0);
+                    assert_eq!(clicked, shown.then_some(action));
+                    assert_eq!(order.contains(&Focus::Control(action)), shown);
+                }
+                // What was chosen still shows, and the switch says why it rests.
+                let find = |action| view.controls.iter().find(|c| c.action == action).unwrap();
+                assert_eq!(find(choices[0]).look, Look::Choice { selected: true });
+                let why = find(Action::SoundWave).detail.as_deref().unwrap();
+                assert_eq!(why.contains("kullanılmaz"), !shown);
+                assert!(order.contains(&Focus::Control(Action::SoundWave)));
+            }
+        }
+    }
+
+    #[test]
+    fn every_music_row_is_inside_a_card() {
+        for (width, height) in [
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        ] {
+            let view = view_in(&state(Page::MusicPlayer), width, height);
+            assert_eq!(view.cards.len(), 3);
+            let below_preview = view.preview.map(|r| r.y + r.height).unwrap();
+            for control in &view.controls {
+                let r = control.bounds;
+                if r.x < view.sidebar_width || r.y < below_preview {
+                    continue;
+                }
+                assert!(
+                    view.cards.iter().any(|card| r.x >= card.x
+                        && r.y >= card.y
+                        && r.x + r.width <= card.x + card.width
+                        && r.y + r.height <= card.y + card.height),
+                    "{:?} at {width}x{height}",
+                    control.action
+                );
+            }
+        }
+    }
+
+    #[test]
     fn appearance_and_music_and_indicators_show_effective_choices() {
         let mut current = state(Page::Appearance);
         current.material = Material::Glass;
@@ -2522,7 +2667,7 @@ mod tests {
         );
         assert_eq!(
             caption_with_source_in("Tasarım", PreferenceSource::Custom, Language::Turkish),
-            "Tasarım · Özel"
+            "Tasarım"
         );
         assert_eq!(
             caption_with_source_in("Tasarım", PreferenceSource::Automatic, Language::Turkish),
@@ -2530,7 +2675,7 @@ mod tests {
         );
         assert_eq!(
             caption_with_source_in("Surface", PreferenceSource::Custom, Language::English),
-            "Surface · Custom"
+            "Surface"
         );
 
         let mut app_state = state(Page::Appearance);
@@ -2651,7 +2796,7 @@ mod tests {
                     .expect("album artwork color switch must be present even when wave is off");
                 assert_eq!(control.label, expected_title);
                 assert_eq!(control.look, Look::Switch { on: false });
-                assert!(v.labels.iter().any(|l| l.text == expected_desc));
+                assert_eq!(control.detail.as_deref(), Some(expected_desc));
 
                 // Tab order places AlbumArtworkColor between MediaLayout and SoundWave.
                 let order = v.focus_order(Page::MusicPlayer);

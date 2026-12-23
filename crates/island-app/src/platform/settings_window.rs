@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::settings_view::{
-    Action, Control, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page, Rect, SettingsState,
-    View, WINDOW_HEIGHT, WINDOW_WIDTH, view_in,
+    Action, Control, DISABLED_OPACITY, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page,
+    Rect, SettingsState, View, WINDOW_HEIGHT, WINDOW_WIDTH, view_in,
 };
+use island_core::presentation::MediaLayout;
 use island_core::settings::{SettingsTheme, WindowBounds};
 use island_core::{IslandStyle, Material, ProgressStyle, TaskLayout};
 use windows::Win32::Foundation::POINT;
@@ -653,7 +654,8 @@ impl SettingsWindow {
 
     pub fn action_for_uia_id(&self, runtime_id: i32) -> Option<Action> {
         let index = usize::try_from(runtime_id.checked_sub(1)?).ok()?;
-        self.view.controls.get(index).map(|control| control.action)
+        let control = self.view.controls.get(index)?;
+        control.enabled.then_some(control.action)
     }
 
     pub fn announce(&self, activity_id: &str, message: &str, assertive: bool) {
@@ -717,7 +719,7 @@ impl SettingsWindow {
                 top,
                 width,
                 height,
-                enabled: true,
+                enabled: control.enabled,
                 focused: self.focus == Some(Focus::Control(control.action)),
                 toggled,
                 value_text: None,
@@ -1041,41 +1043,27 @@ impl SettingsWindow {
         self.repaint();
     }
 
+    fn canvas(&self) -> Canvas<'_> {
+        Canvas {
+            scale: self.scale,
+            palette: &self.palette,
+        }
+    }
+
     fn painting(&self) -> Painting<'_> {
-        let mut painting = Painting::default();
-        painting.shapes.push(ShapeRun {
-            bounds: self.bounds(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: self.view.sidebar_width,
-                height: self.client_height,
-            }),
-            radius: 0.0,
-            fill: self.palette.sidebar,
-            border: None,
+        let canvas = self.canvas();
+        let progress = self.transition.as_ref().map(|(from, started)| {
+            (
+                from.as_slice(),
+                ease(started.elapsed().as_secs_f32() / TRANSITION.as_secs_f32()),
+            )
         });
-        if self.view.preview.is_some() {
-            self.preview(&mut painting);
-        }
-        if let Some(search_rect) = self.view.search_field {
-            painting.shapes.push(ShapeRun {
-                bounds: self.bounds(search_rect),
-                radius: 8.0 * self.scale,
-                fill: self.palette.surface,
-                border: Some((self.palette.hairline, self.scale)),
-            });
-        }
-        if let Some(address_rect) = self.view.address_field {
-            painting.shapes.push(ShapeRun {
-                bounds: self.bounds(address_rect),
-                radius: 10.0 * self.scale,
-                fill: self.palette.surface,
-                border: Some((self.palette.hairline, self.scale)),
-            });
-        }
-        for control in &self.view.controls {
-            self.control(&mut painting, control);
-        }
+        let scene = Scene {
+            page: self.state.page,
+            shapes: &self.shapes,
+            progress,
+        };
+        let mut painting = canvas.page(&self.view, self.client_height, &scene, self.hovered);
         let focused = match self.focus {
             Some(Focus::Control(action)) => self.view.bounds_of(action),
             Some(Focus::Address) => self.view.address_field,
@@ -1091,479 +1079,13 @@ impl SettingsWindow {
                 height: rect.height + GAP * 2.0,
             };
             painting.shapes.push(ShapeRun {
-                bounds: self.bounds(around),
+                bounds: canvas.bounds(around),
                 radius: 12.0 * self.scale,
                 fill: [0.0; 4],
                 border: Some((self.palette.focus_ring, 2.0 * self.scale)),
             });
         }
-        for label in &self.view.labels {
-            painting.colored.push((
-                TextRun {
-                    text: &label.text,
-                    bounds: self.bounds(label.bounds),
-                    size: label.size * self.scale,
-                    bold: label.bold,
-                    opacity: label.opacity,
-                    align: if label.centered {
-                        Align::Center
-                    } else {
-                        Align::Leading
-                    },
-                    font: Font::Text,
-                    even_digits: false,
-                },
-                self.palette.text_rgb,
-            ));
-        }
         painting
-    }
-
-    fn bounds(&self, rect: Rect) -> Bounds {
-        let scale = self.scale;
-        Bounds {
-            x: rect.x * scale,
-            y: rect.y * scale,
-            width: rect.width * scale,
-            height: rect.height * scale,
-        }
-    }
-
-    fn control<'a>(&self, painting: &mut Painting<'a>, control: &'a Control) {
-        let bounds = self.bounds(control.bounds);
-        let hovered = self.hovered == Some(control.action);
-        let radius = 10.0 * self.scale;
-        let text_rgb = self.palette.text_rgb;
-        let text = |bounds, size, bold, opacity, align| {
-            (
-                TextRun {
-                    text: &control.label,
-                    bounds,
-                    size: size * self.scale,
-                    bold,
-                    opacity,
-                    align,
-                    font: Font::Text,
-                    even_digits: false,
-                },
-                text_rgb,
-            )
-        };
-        match control.look {
-            Look::Tab {
-                selected,
-                compact,
-                icon,
-            } => {
-                let wash = if selected {
-                    0.11
-                } else if hovered {
-                    0.05
-                } else {
-                    0.0
-                };
-                painting.shapes.push(ShapeRun {
-                    bounds,
-                    radius,
-                    fill: self.palette.wash(wash),
-                    border: None,
-                });
-                let opacity = if selected { 1.0 } else { 0.75 };
-                if compact {
-                    painting.colored.push((
-                        TextRun {
-                            text: icon,
-                            bounds,
-                            size: 16.0 * self.scale,
-                            bold: false,
-                            opacity,
-                            align: Align::Center,
-                            font: Font::Icons,
-                            even_digits: false,
-                        },
-                        text_rgb,
-                    ));
-                } else {
-                    let icon_bounds = Bounds {
-                        x: bounds.x + 10.0 * self.scale,
-                        width: 22.0 * self.scale,
-                        ..bounds
-                    };
-                    painting.colored.push((
-                        TextRun {
-                            text: icon,
-                            bounds: icon_bounds,
-                            size: 14.0 * self.scale,
-                            bold: false,
-                            opacity,
-                            align: Align::Center,
-                            font: Font::Icons,
-                            even_digits: false,
-                        },
-                        text_rgb,
-                    ));
-                    let inset = Bounds {
-                        x: bounds.x + 36.0 * self.scale,
-                        width: (bounds.width - 42.0 * self.scale).max(1.0),
-                        ..bounds
-                    };
-                    painting
-                        .colored
-                        .push(text(inset, 13.5, selected, opacity, Align::Leading));
-                }
-            }
-            Look::Choice { selected } => {
-                let border = if selected {
-                    (self.palette.accent, 2.0 * self.scale)
-                } else {
-                    (self.palette.hairline, self.scale)
-                };
-                painting.shapes.push(ShapeRun {
-                    bounds,
-                    radius,
-                    fill: self.surface(hovered),
-                    border: Some(border),
-                });
-                painting
-                    .colored
-                    .push(text(bounds, 13.5, true, 1.0, Align::Center));
-            }
-            Look::Switch { on } => {
-                painting.shapes.push(ShapeRun {
-                    bounds,
-                    radius,
-                    fill: self.surface(hovered),
-                    border: None,
-                });
-                let inset = 12.0 * self.scale;
-                let label = Bounds {
-                    x: bounds.x + inset,
-                    width: (bounds.width - inset * 2.0 - 42.0 * self.scale).max(1.0),
-                    ..bounds
-                };
-                painting
-                    .colored
-                    .push(text(label, 13.5, false, 1.0, Align::Leading));
-                self.switch(painting, bounds, on);
-            }
-            Look::Button => {
-                let wash = if hovered { 0.17 } else { 0.11 };
-                painting.shapes.push(ShapeRun {
-                    bounds,
-                    radius,
-                    fill: self.palette.wash(wash),
-                    border: None,
-                });
-                painting
-                    .colored
-                    .push(text(bounds, 13.5, false, 1.0, Align::Center));
-            }
-            Look::Step => {
-                let wash = if hovered { 0.17 } else { 0.11 };
-                painting.shapes.push(ShapeRun {
-                    bounds,
-                    radius: 8.0 * self.scale,
-                    fill: self.palette.wash(wash),
-                    border: None,
-                });
-                painting
-                    .colored
-                    .push(text(bounds, 17.0, false, 1.0, Align::Center));
-            }
-        }
-    }
-
-    fn surface(&self, hovered: bool) -> [f32; 4] {
-        if hovered {
-            self.palette.surface_hover
-        } else {
-            self.palette.surface
-        }
-    }
-
-    fn switch(&self, painting: &mut Painting<'_>, row: Bounds, on: bool) {
-        let scale = self.scale;
-        let (width, height, knob) = (36.0 * scale, 20.0 * scale, 14.0 * scale);
-        let track = Bounds {
-            x: row.x + row.width - width - 12.0 * scale,
-            y: row.y + (row.height - height) / 2.0,
-            width,
-            height,
-        };
-        painting.shapes.push(ShapeRun {
-            bounds: track,
-            radius: height / 2.0,
-            fill: if on {
-                self.palette.accent
-            } else {
-                self.palette.switch_off
-            },
-            border: None,
-        });
-        let gap = (height - knob) / 2.0;
-        let x = if on {
-            track.x + width - knob - gap
-        } else {
-            track.x + gap
-        };
-        painting.shapes.push(ShapeRun {
-            bounds: Bounds {
-                x,
-                y: track.y + gap,
-                width: knob,
-                height: knob,
-            },
-            radius: knob / 2.0,
-            fill: self.palette.knob,
-            border: None,
-        });
-    }
-
-    /// The small scene with the island on it, in the look chosen on the page.
-    /// After a change its shapes move from where they were for a moment, and
-    /// what they hold fades across.
-    fn preview(&self, painting: &mut Painting<'_>) {
-        let Some(scene) = self.view.preview else {
-            return;
-        };
-        let scale = self.scale;
-        let place = |x: f32, y: f32, width: f32, height: f32| {
-            self.bounds(Rect {
-                x: scene.x + x,
-                y: scene.y + y,
-                width,
-                height,
-            })
-        };
-        let plain = |bounds: Bounds, radius: f32, fill: [f32; 4]| ShapeRun {
-            bounds,
-            radius: radius * scale,
-            fill,
-            border: None,
-        };
-        painting.shapes.push(plain(
-            place(0.0, 0.0, scene.width, scene.height),
-            12.0,
-            [0.204, 0.314, 0.486, 1.0],
-        ));
-        painting.shapes.push(plain(
-            place(40.0, 26.0, 60.0, 60.0),
-            30.0,
-            [0.91, 0.725, 0.227, 1.0],
-        ));
-        painting.shapes.push(plain(
-            place(scene.width - 120.0, 10.0, 76.0, 76.0),
-            38.0,
-            [0.184, 0.659, 0.604, 1.0],
-        ));
-
-        let progress = self.transition.as_ref().map(|(from, started)| {
-            (
-                from,
-                ease(started.elapsed().as_secs_f32() / TRANSITION.as_secs_f32()),
-            )
-        });
-        for part in Part::ALL {
-            let to = self.shapes.iter().find(|shape| shape.part == part);
-            match progress {
-                Some((from, t)) => {
-                    let from = from.iter().find(|shape| shape.part == part);
-                    match (from, to) {
-                        (Some(a), Some(b)) => {
-                            let outline = a.outline().blend(&b.outline(), t);
-                            if a.marks == b.marks {
-                                self.draw_part(painting, &outline, &b.marks, 1.0, 1.0);
-                            } else {
-                                self.draw_part(
-                                    painting,
-                                    &outline,
-                                    &a.marks,
-                                    1.0,
-                                    (1.0 - t * 1.6).max(0.0),
-                                );
-                                self.draw_part(
-                                    painting,
-                                    &outline,
-                                    &b.marks,
-                                    0.0,
-                                    ((t - 0.3) / 0.7).clamp(0.0, 1.0),
-                                );
-                            }
-                        }
-                        (Some(a), None) => self.draw_part(
-                            painting,
-                            &a.outline().scaled(1.0 - 0.4 * t),
-                            &a.marks,
-                            1.0 - t,
-                            1.0 - t,
-                        ),
-                        (None, Some(b)) => self.draw_part(
-                            painting,
-                            &b.outline().scaled(0.6 + 0.4 * t),
-                            &b.marks,
-                            t,
-                            t,
-                        ),
-                        (None, None) => {}
-                    }
-                }
-                None => {
-                    if let Some(shape) = to {
-                        self.draw_part(painting, &shape.outline(), &shape.marks, 1.0, 1.0);
-                    }
-                }
-            }
-        }
-        // A notch starts above the scene, which is then painted over, so that
-        // its top corners stay square against the edge.
-        painting.shapes.push(plain(
-            place(0.0, -NOTCH_REACH - 2.0, scene.width, NOTCH_REACH + 2.0),
-            0.0,
-            self.palette.background,
-        ));
-    }
-
-    /// One shape at `body` opacity, and what it holds at `marks` opacity. Only
-    /// the first drawing of a shape paints its body.
-    fn draw_part(
-        &self,
-        painting: &mut Painting<'_>,
-        outline: &Outline,
-        marks: &[Mark],
-        body: f32,
-        opacity: f32,
-    ) {
-        let scale = self.scale;
-        let Some(scene) = self.view.preview else {
-            return;
-        };
-        let at = outline.at;
-        let place = |x: f32, y: f32, width: f32, height: f32| {
-            self.bounds(Rect {
-                x: scene.x + at.x + x,
-                y: scene.y + at.y + y,
-                width,
-                height,
-            })
-        };
-        let shape_bounds = place(0.0, -outline.above, at.width, at.height + outline.above);
-        let radius = outline.radius * scale;
-        if body > 0.0 {
-            let fade = |color: [f32; 4]| [color[0], color[1], color[2], color[3] * body];
-            let border = (outline.border[3] > 0.0).then(|| (fade(outline.border), scale));
-            painting.shapes.push(ShapeRun {
-                bounds: shape_bounds,
-                radius,
-                fill: fade(outline.fill),
-                border,
-            });
-        }
-        if opacity <= 0.0 {
-            return;
-        }
-        let green = |alpha: f32| [GREEN[0], GREEN[1], GREEN[2], alpha * opacity];
-        for mark in marks {
-            match mark {
-                Mark::Text {
-                    text,
-                    at: spot,
-                    size,
-                    bold,
-                    opacity: own,
-                    centered,
-                    icon,
-                    tinted,
-                } => {
-                    let run = TextRun {
-                        text,
-                        bounds: place(spot.x, spot.y, spot.width, spot.height),
-                        size: size * scale,
-                        bold: *bold,
-                        opacity: own * opacity,
-                        align: if *centered {
-                            Align::Center
-                        } else {
-                            Align::Leading
-                        },
-                        font: if *icon { Font::Icons } else { Font::Text },
-                        even_digits: false,
-                    };
-                    if *tinted {
-                        painting.colored.push((run, GREEN));
-                    } else {
-                        painting.texts.push(run);
-                    }
-                }
-                Mark::Bar {
-                    at: spot,
-                    opacity: own,
-                    rgb,
-                } => {
-                    painting.bars.push(BarRun {
-                        bounds: place(spot.x, spot.y, spot.width, spot.height),
-                        opacity: own * opacity,
-                        rgb: *rgb,
-                    });
-                }
-                Mark::Ring {
-                    x,
-                    y,
-                    radius: ring,
-                    width,
-                    fraction,
-                } => {
-                    let point = place(*x, *y, 0.0, 0.0);
-                    painting.rings.push(RingRun {
-                        center_x: point.x,
-                        center_y: point.y,
-                        radius: ring * scale,
-                        width: width * scale,
-                        fraction: *fraction,
-                        opacity,
-                        track_color: None,
-                    });
-                }
-                Mark::Edge { fraction } => {
-                    let whole = place(0.0, 0.0, at.width, at.height);
-                    let open_top = outline.above > 0.0;
-                    painting.outlines.push(OutlineRun {
-                        bounds: whole,
-                        radius,
-                        width: 5.0 * scale,
-                        color: green(0.25),
-                        fraction: *fraction,
-                        dash: None,
-                        open_top,
-                    });
-                    painting.outlines.push(OutlineRun {
-                        bounds: whole,
-                        radius,
-                        width: 2.0 * scale,
-                        color: green(1.0),
-                        fraction: *fraction,
-                        dash: None,
-                        open_top,
-                    });
-                }
-                Mark::Fill { fraction } => {
-                    let reach = at.width * fraction;
-                    let filled = ShapeRun {
-                        bounds: place(0.0, 0.0, reach, at.height),
-                        radius: 0.0,
-                        fill: green(0.26),
-                        border: None,
-                    };
-                    let front = ShapeRun {
-                        bounds: place(reach - 2.0, 0.0, 2.0, at.height),
-                        radius: 0.0,
-                        fill: green(0.8),
-                        border: None,
-                    };
-                    painting.clipped.push((filled, shape_bounds, radius));
-                    painting.clipped.push((front, shape_bounds, radius));
-                }
-            }
-        }
     }
 }
 
@@ -1796,6 +1318,565 @@ fn create_search_field(
     }
 }
 
+/// What the preview shows, and how far it has got on the way from `progress`.
+struct Scene<'a> {
+    page: Page,
+    shapes: &'a [Shape],
+    progress: Option<(&'a [Shape], f32)>,
+}
+
+/// Turns a view into a painting. It needs no window, so the pictures for the
+/// documentation show exactly what the window does.
+struct Canvas<'a> {
+    scale: f32,
+    palette: &'a ThemePalette,
+}
+
+impl Canvas<'_> {
+    /// The whole page but the outline of what the keyboard is on.
+    fn page<'v>(
+        &self,
+        view: &'v View,
+        height: f32,
+        scene: &Scene<'_>,
+        hovered: Option<Action>,
+    ) -> Painting<'v> {
+        let mut painting = Painting::default();
+        painting.shapes.push(ShapeRun {
+            bounds: self.bounds(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: view.sidebar_width,
+                height,
+            }),
+            radius: 0.0,
+            fill: self.palette.sidebar,
+            border: None,
+        });
+        if let Some(area) = view.preview {
+            self.preview(&mut painting, area, scene);
+        }
+        if let Some(search_rect) = view.search_field {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(search_rect),
+                radius: 8.0 * self.scale,
+                fill: self.palette.surface,
+                border: Some((self.palette.hairline, self.scale)),
+            });
+        }
+        if let Some(address_rect) = view.address_field {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(address_rect),
+                radius: 10.0 * self.scale,
+                fill: self.palette.surface,
+                border: Some((self.palette.hairline, self.scale)),
+            });
+        }
+        for card in &view.cards {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(*card),
+                radius: 10.0 * self.scale,
+                fill: self.palette.surface,
+                border: None,
+            });
+        }
+        for control in &view.controls {
+            self.control(&mut painting, control, hovered == Some(control.action));
+        }
+        for line in &view.lines {
+            painting.shapes.push(ShapeRun {
+                bounds: self.bounds(*line),
+                radius: 0.0,
+                fill: self.palette.hairline,
+                border: None,
+            });
+        }
+        for label in &view.labels {
+            painting.colored.push((
+                TextRun {
+                    text: &label.text,
+                    bounds: self.bounds(label.bounds),
+                    size: label.size * self.scale,
+                    bold: label.bold,
+                    opacity: label.opacity,
+                    align: if label.centered {
+                        Align::Center
+                    } else {
+                        Align::Leading
+                    },
+                    font: Font::Text,
+                    even_digits: false,
+                },
+                self.palette.text_rgb,
+            ));
+        }
+        painting
+    }
+
+    fn bounds(&self, rect: Rect) -> Bounds {
+        let scale = self.scale;
+        Bounds {
+            x: rect.x * scale,
+            y: rect.y * scale,
+            width: rect.width * scale,
+            height: rect.height * scale,
+        }
+    }
+
+    fn control<'a>(&self, painting: &mut Painting<'a>, control: &'a Control, hovered: bool) {
+        let bounds = self.bounds(control.bounds);
+        // A setting without effect stays readable, but steps back.
+        let strength = if control.enabled {
+            1.0
+        } else {
+            DISABLED_OPACITY
+        };
+        let radius = 10.0 * self.scale;
+        let text_rgb = self.palette.text_rgb;
+        let text = |bounds, size, bold, opacity, align| {
+            (
+                TextRun {
+                    text: &control.label,
+                    bounds,
+                    size: size * self.scale,
+                    bold,
+                    opacity,
+                    align,
+                    font: Font::Text,
+                    even_digits: false,
+                },
+                text_rgb,
+            )
+        };
+        match control.look {
+            Look::Tab {
+                selected,
+                compact,
+                icon,
+            } => {
+                let wash = if selected {
+                    0.11
+                } else if hovered {
+                    0.05
+                } else {
+                    0.0
+                };
+                painting.shapes.push(ShapeRun {
+                    bounds,
+                    radius,
+                    fill: self.palette.wash(wash),
+                    border: None,
+                });
+                let opacity = if selected { 1.0 } else { 0.75 };
+                if compact {
+                    painting.colored.push((
+                        TextRun {
+                            text: icon,
+                            bounds,
+                            size: 16.0 * self.scale,
+                            bold: false,
+                            opacity,
+                            align: Align::Center,
+                            font: Font::Icons,
+                            even_digits: false,
+                        },
+                        text_rgb,
+                    ));
+                } else {
+                    let icon_bounds = Bounds {
+                        x: bounds.x + 10.0 * self.scale,
+                        width: 22.0 * self.scale,
+                        ..bounds
+                    };
+                    painting.colored.push((
+                        TextRun {
+                            text: icon,
+                            bounds: icon_bounds,
+                            size: 14.0 * self.scale,
+                            bold: false,
+                            opacity,
+                            align: Align::Center,
+                            font: Font::Icons,
+                            even_digits: false,
+                        },
+                        text_rgb,
+                    ));
+                    let inset = Bounds {
+                        x: bounds.x + 36.0 * self.scale,
+                        width: (bounds.width - 42.0 * self.scale).max(1.0),
+                        ..bounds
+                    };
+                    painting
+                        .colored
+                        .push(text(inset, 13.5, selected, opacity, Align::Leading));
+                }
+            }
+            Look::Choice { selected } => {
+                let border = if selected {
+                    let [r, g, b, a] = self.palette.accent;
+                    ([r, g, b, a * strength], 2.0 * self.scale)
+                } else {
+                    (self.palette.hairline, self.scale)
+                };
+                painting.shapes.push(ShapeRun {
+                    bounds,
+                    radius,
+                    fill: self.surface(hovered),
+                    border: Some(border),
+                });
+                painting
+                    .colored
+                    .push(text(bounds, 13.5, true, strength, Align::Center));
+            }
+            Look::Switch { on } => {
+                painting.shapes.push(ShapeRun {
+                    bounds,
+                    radius,
+                    fill: self.surface(hovered),
+                    border: None,
+                });
+                let inset = 12.0 * self.scale;
+                let label = Bounds {
+                    x: bounds.x + inset,
+                    width: (bounds.width - inset * 2.0 - 42.0 * self.scale).max(1.0),
+                    ..bounds
+                };
+                let Some(detail) = &control.detail else {
+                    painting
+                        .colored
+                        .push(text(label, 13.5, false, 1.0, Align::Leading));
+                    self.switch(painting, bounds, on);
+                    return;
+                };
+                let line = |top: f32, height: f32| Bounds {
+                    y: bounds.y + top * self.scale,
+                    height: height * self.scale,
+                    ..label
+                };
+                painting
+                    .colored
+                    .push(text(line(4.0, 20.0), 13.5, false, 1.0, Align::Leading));
+                let (mut below, rgb) = text(line(22.0, 17.0), 12.0, false, 0.65, Align::Leading);
+                below.text = detail;
+                painting.colored.push((below, rgb));
+                self.switch(painting, bounds, on);
+            }
+            Look::Button => {
+                let wash = if hovered { 0.17 } else { 0.11 };
+                painting.shapes.push(ShapeRun {
+                    bounds,
+                    radius,
+                    fill: self.palette.wash(wash),
+                    border: None,
+                });
+                painting
+                    .colored
+                    .push(text(bounds, 13.5, false, 1.0, Align::Center));
+            }
+            Look::Step => {
+                let wash = if hovered { 0.17 } else { 0.11 };
+                painting.shapes.push(ShapeRun {
+                    bounds,
+                    radius: 8.0 * self.scale,
+                    fill: self.palette.wash(wash),
+                    border: None,
+                });
+                painting
+                    .colored
+                    .push(text(bounds, 17.0, false, 1.0, Align::Center));
+            }
+        }
+    }
+
+    fn surface(&self, hovered: bool) -> [f32; 4] {
+        if hovered {
+            self.palette.surface_hover
+        } else {
+            self.palette.surface
+        }
+    }
+
+    fn switch(&self, painting: &mut Painting<'_>, row: Bounds, on: bool) {
+        let scale = self.scale;
+        let (width, height, knob) = (36.0 * scale, 20.0 * scale, 14.0 * scale);
+        let track = Bounds {
+            x: row.x + row.width - width - 12.0 * scale,
+            y: row.y + (row.height - height) / 2.0,
+            width,
+            height,
+        };
+        painting.shapes.push(ShapeRun {
+            bounds: track,
+            radius: height / 2.0,
+            fill: if on {
+                self.palette.accent
+            } else {
+                self.palette.switch_off
+            },
+            border: None,
+        });
+        let gap = (height - knob) / 2.0;
+        let x = if on {
+            track.x + width - knob - gap
+        } else {
+            track.x + gap
+        };
+        painting.shapes.push(ShapeRun {
+            bounds: Bounds {
+                x,
+                y: track.y + gap,
+                width: knob,
+                height: knob,
+            },
+            radius: knob / 2.0,
+            fill: self.palette.knob,
+            border: None,
+        });
+    }
+
+    /// The small scene with the island on it, in the look chosen on the page.
+    /// After a change its shapes move from where they were for a moment, and
+    /// what they hold fades across.
+    fn preview(&self, painting: &mut Painting<'_>, scene: Rect, shown: &Scene<'_>) {
+        let scale = self.scale;
+        let place = |x: f32, y: f32, width: f32, height: f32| {
+            self.bounds(Rect {
+                x: scene.x + x,
+                y: scene.y + y,
+                width,
+                height,
+            })
+        };
+        let plain = |bounds: Bounds, radius: f32, fill: [f32; 4]| ShapeRun {
+            bounds,
+            radius: radius * scale,
+            fill,
+            border: None,
+        };
+        painting.shapes.push(plain(
+            place(0.0, 0.0, scene.width, scene.height),
+            12.0,
+            [0.204, 0.314, 0.486, 1.0],
+        ));
+        // Something behind the island, which glass lets through.
+        if shown.page != Page::MusicPlayer {
+            painting.shapes.push(plain(
+                place(40.0, 26.0, 60.0, 60.0),
+                30.0,
+                [0.91, 0.725, 0.227, 1.0],
+            ));
+            painting.shapes.push(plain(
+                place(scene.width - 120.0, 10.0, 76.0, 76.0),
+                38.0,
+                [0.184, 0.659, 0.604, 1.0],
+            ));
+        }
+        for part in Part::ALL {
+            let to = shown.shapes.iter().find(|shape| shape.part == part);
+            match shown.progress {
+                Some((from, t)) => {
+                    let from = from.iter().find(|shape| shape.part == part);
+                    match (from, to) {
+                        (Some(a), Some(b)) => {
+                            let outline = a.outline().blend(&b.outline(), t);
+                            if a.marks == b.marks {
+                                self.draw_part(painting, scene, &outline, &b.marks, 1.0, 1.0);
+                            } else {
+                                self.draw_part(
+                                    painting,
+                                    scene,
+                                    &outline,
+                                    &a.marks,
+                                    1.0,
+                                    (1.0 - t * 1.6).max(0.0),
+                                );
+                                self.draw_part(
+                                    painting,
+                                    scene,
+                                    &outline,
+                                    &b.marks,
+                                    0.0,
+                                    ((t - 0.3) / 0.7).clamp(0.0, 1.0),
+                                );
+                            }
+                        }
+                        (Some(a), None) => self.draw_part(
+                            painting,
+                            scene,
+                            &a.outline().scaled(1.0 - 0.4 * t),
+                            &a.marks,
+                            1.0 - t,
+                            1.0 - t,
+                        ),
+                        (None, Some(b)) => self.draw_part(
+                            painting,
+                            scene,
+                            &b.outline().scaled(0.6 + 0.4 * t),
+                            &b.marks,
+                            t,
+                            t,
+                        ),
+                        (None, None) => {}
+                    }
+                }
+                None => {
+                    if let Some(shape) = to {
+                        self.draw_part(painting, scene, &shape.outline(), &shape.marks, 1.0, 1.0);
+                    }
+                }
+            }
+        }
+        // A notch starts above the scene, which is then painted over, so that
+        // its top corners stay square against the edge.
+        painting.shapes.push(plain(
+            place(0.0, -NOTCH_REACH - 2.0, scene.width, NOTCH_REACH + 2.0),
+            0.0,
+            self.palette.background,
+        ));
+    }
+
+    /// One shape at `body` opacity, and what it holds at `marks` opacity. Only
+    /// the first drawing of a shape paints its body.
+    fn draw_part(
+        &self,
+        painting: &mut Painting<'_>,
+        scene: Rect,
+        outline: &Outline,
+        marks: &[Mark],
+        body: f32,
+        opacity: f32,
+    ) {
+        let scale = self.scale;
+        let at = outline.at;
+        let place = |x: f32, y: f32, width: f32, height: f32| {
+            self.bounds(Rect {
+                x: scene.x + at.x + x,
+                y: scene.y + at.y + y,
+                width,
+                height,
+            })
+        };
+        let shape_bounds = place(0.0, -outline.above, at.width, at.height + outline.above);
+        let radius = outline.radius * scale;
+        if body > 0.0 {
+            let fade = |color: [f32; 4]| [color[0], color[1], color[2], color[3] * body];
+            let border = (outline.border[3] > 0.0).then(|| (fade(outline.border), scale));
+            painting.shapes.push(ShapeRun {
+                bounds: shape_bounds,
+                radius,
+                fill: fade(outline.fill),
+                border,
+            });
+        }
+        if opacity <= 0.0 {
+            return;
+        }
+        let green = |alpha: f32| [GREEN[0], GREEN[1], GREEN[2], alpha * opacity];
+        for mark in marks {
+            match mark {
+                Mark::Text {
+                    text,
+                    at: spot,
+                    size,
+                    bold,
+                    opacity: own,
+                    centered,
+                    icon,
+                    tinted,
+                } => {
+                    let run = TextRun {
+                        text,
+                        bounds: place(spot.x, spot.y, spot.width, spot.height),
+                        size: size * scale,
+                        bold: *bold,
+                        opacity: own * opacity,
+                        align: if *centered {
+                            Align::Center
+                        } else {
+                            Align::Leading
+                        },
+                        font: if *icon { Font::Icons } else { Font::Text },
+                        even_digits: false,
+                    };
+                    if *tinted {
+                        painting.colored.push((run, GREEN));
+                    } else {
+                        painting.texts.push(run);
+                    }
+                }
+                Mark::Bar {
+                    at: spot,
+                    opacity: own,
+                    rgb,
+                } => {
+                    painting.bars.push(BarRun {
+                        bounds: place(spot.x, spot.y, spot.width, spot.height),
+                        opacity: own * opacity,
+                        rgb: *rgb,
+                    });
+                }
+                Mark::Ring {
+                    x,
+                    y,
+                    radius: ring,
+                    width,
+                    fraction,
+                } => {
+                    let point = place(*x, *y, 0.0, 0.0);
+                    painting.rings.push(RingRun {
+                        center_x: point.x,
+                        center_y: point.y,
+                        radius: ring * scale,
+                        width: width * scale,
+                        fraction: *fraction,
+                        opacity,
+                        track_color: None,
+                    });
+                }
+                Mark::Edge { fraction } => {
+                    let whole = place(0.0, 0.0, at.width, at.height);
+                    let open_top = outline.above > 0.0;
+                    painting.outlines.push(OutlineRun {
+                        bounds: whole,
+                        radius,
+                        width: 5.0 * scale,
+                        color: green(0.25),
+                        fraction: *fraction,
+                        dash: None,
+                        open_top,
+                    });
+                    painting.outlines.push(OutlineRun {
+                        bounds: whole,
+                        radius,
+                        width: 2.0 * scale,
+                        color: green(1.0),
+                        fraction: *fraction,
+                        dash: None,
+                        open_top,
+                    });
+                }
+                Mark::Fill { fraction } => {
+                    let reach = at.width * fraction;
+                    let filled = ShapeRun {
+                        bounds: place(0.0, 0.0, reach, at.height),
+                        radius: 0.0,
+                        fill: green(0.26),
+                        border: None,
+                    };
+                    let front = ShapeRun {
+                        bounds: place(reach - 2.0, 0.0, 2.0, at.height),
+                        radius: 0.0,
+                        fill: green(0.8),
+                        border: None,
+                    };
+                    painting.clipped.push((filled, shape_bounds, radius));
+                    painting.clipped.push((front, shape_bounds, radius));
+                }
+            }
+        }
+    }
+}
+
 /// How long the preview takes to move to a new choice.
 const TRANSITION: Duration = Duration::from_millis(260);
 /// How often it repaints meanwhile, which is all the time it costs.
@@ -1808,6 +1889,8 @@ const GREEN: [f32; 3] = [0.25, 0.82, 0.48];
 const SENT: f32 = 0.64;
 const PILL_WIDTH: f32 = 176.0;
 const PILL_HEIGHT: f32 = 36.0;
+/// The middle of the wave in the pill.
+const WAVE_MIDDLE: f32 = 147.0;
 const BUBBLE_SIZE: f32 = 36.0;
 const BUBBLE_GAP: f32 = 8.0;
 const CARD_WIDTH: f32 = 184.0;
@@ -2025,6 +2108,7 @@ impl Dress {
 /// What the music pill shows, with the task on its right when they share it.
 fn music_marks(state: &SettingsState, task_beside: bool) -> Vec<Mark> {
     let middle = PILL_HEIGHT / 2.0;
+    let artist = state.preferences.media_layout != MediaLayout::Compact;
     let mut marks = vec![
         Mark::icon(
             ICON_MUSIC,
@@ -2040,14 +2124,31 @@ fn music_marks(state: &SettingsState, task_beside: bool) -> Vec<Mark> {
             crate::i18n::tf(state.language, "Short Track", "Kısa Şarkı"),
             Rect {
                 x: 46.0,
-                y: middle - 12.0,
+                y: if artist { middle - 16.0 } else { middle - 12.0 },
                 width: 84.0,
-                height: 24.0,
+                height: if artist { 18.0 } else { 24.0 },
             },
-            13.0,
+            if artist { 12.5 } else { 13.0 },
             true,
         ),
     ];
+    if artist {
+        let mut line = Mark::text(
+            crate::i18n::tf(state.language, "Artist", "Sanatçı"),
+            Rect {
+                x: 46.0,
+                y: middle + 1.0,
+                width: 84.0,
+                height: 14.0,
+            },
+            10.0,
+            false,
+        );
+        if let Mark::Text { opacity, .. } = &mut line {
+            *opacity = 0.65;
+        }
+        marks.push(line);
+    }
     if task_beside {
         marks.push(Mark::Ring {
             x: PILL_WIDTH - 24.0,
@@ -2061,17 +2162,20 @@ fn music_marks(state: &SettingsState, task_beside: bool) -> Vec<Mark> {
     if !state.sound_wave || state.battery_saver {
         return marks;
     }
-    let heights = match state.wave_style {
-        island_core::layout::WaveStyle::Calm => [6.0, 9.0, 11.0, 7.0],
-        island_core::layout::WaveStyle::Normal => [6.0, 12.0, 15.0, 9.0],
-        island_core::layout::WaveStyle::Lively => [4.0, 15.0, 17.0, 6.0],
-    };
-    for (index, bar) in heights.into_iter().enumerate() {
+    let shape = state.wave_shape.geometry();
+    let left = WAVE_MIDDLE - shape.total_width() / 2.0;
+    let reach = state.wave_style.high();
+    for index in 0..shape.count {
+        let part = state.wave_shape.rest_scale(index) * reach;
+        let width = shape.element_width * if shape.uniform_scale { part } else { 1.0 };
+        let height = shape.height * part;
         let at = Rect {
-            x: 136.0 + index as f32 * 6.0,
-            y: middle - bar / 2.0,
-            width: 3.0,
-            height: bar,
+            x: left
+                + index as f32 * (shape.element_width + shape.gap)
+                + (shape.element_width - width) / 2.0,
+            y: middle - height / 2.0,
+            width,
+            height,
         };
         marks.push(Mark::Bar {
             at,
@@ -2385,261 +2489,35 @@ mod screenshot_tests {
             import_preview: None,
         };
         let scale = 1.25_f32;
-        let client_width = WINDOW_WIDTH;
-        let client_height = WINDOW_HEIGHT;
+        let (client_width, client_height) = (WINDOW_WIDTH, WINDOW_HEIGHT);
         let view = view_in(&state, client_width, client_height);
         let shapes = preview_shapes(&state, view.preview.map_or(0.0, |r| r.width));
         let palette = ThemePalette::dark();
 
-        // Build the exact same Painting as SettingsWindow::painting without needing an HWND.
-        let mut painting = Painting::default();
-        let to_bounds = |rect: Rect| Bounds {
-            x: rect.x * scale,
-            y: rect.y * scale,
-            width: rect.width * scale,
-            height: rect.height * scale,
+        let canvas = Canvas {
+            scale,
+            palette: &palette,
         };
-        painting.shapes.push(ShapeRun {
-            bounds: to_bounds(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: view.sidebar_width,
-                height: client_height,
-            }),
-            radius: 0.0,
-            fill: palette.sidebar,
-            border: None,
-        });
-        if let Some(area) = view.preview {
-            painting.shapes.push(ShapeRun {
-                bounds: to_bounds(area),
-                radius: 16.0 * scale,
-                fill: palette.surface,
-                border: Some((palette.hairline, scale)),
-            });
-            for shape in &shapes {
-                let rect = Rect {
-                    x: area.x + shape.outline.at.x,
-                    y: area.y + shape.outline.at.y,
-                    width: shape.outline.at.width,
-                    height: shape.outline.at.height,
-                };
-                painting.shapes.push(ShapeRun {
-                    bounds: to_bounds(rect),
-                    radius: shape.outline.radius * scale,
-                    fill: shape.outline.fill,
-                    border: Some((palette.hairline, scale)),
-                });
-            }
-        }
-        if let Some(search_rect) = view.search_field {
-            painting.shapes.push(ShapeRun {
-                bounds: to_bounds(search_rect),
-                radius: 8.0 * scale,
-                fill: palette.surface,
-                border: Some((palette.hairline, scale)),
-            });
+        let scene = Scene {
+            page,
+            shapes: &shapes,
+            progress: None,
+        };
+        let mut painting = canvas.page(&view, client_height, &scene, None);
+        // The search box is a control of Windows, so its hint is added here.
+        if let Some(search) = view.search_field {
             painting.colored.push((
                 TextRun {
                     text: crate::i18n::tf(state.language, "Search settings...", "Ayar ara..."),
-                    bounds: to_bounds(Rect {
-                        x: search_rect.x + 12.0,
-                        y: search_rect.y,
-                        width: search_rect.width - 24.0,
-                        height: search_rect.height,
+                    bounds: canvas.bounds(Rect {
+                        x: search.x + 12.0,
+                        width: search.width - 24.0,
+                        ..search
                     }),
                     size: 13.0 * scale,
                     bold: false,
                     opacity: 0.45,
                     align: Align::Leading,
-                    font: Font::Text,
-                    even_digits: false,
-                },
-                palette.text_rgb,
-            ));
-        }
-        for control in &view.controls {
-            let bounds = to_bounds(control.bounds);
-            match control.look {
-                Look::Tab {
-                    selected,
-                    compact,
-                    icon,
-                } => {
-                    let fill = if selected {
-                        palette.wash(0.12)
-                    } else {
-                        [0.0; 4]
-                    };
-                    painting.shapes.push(ShapeRun {
-                        bounds,
-                        radius: 8.0 * scale,
-                        fill,
-                        border: None,
-                    });
-                    let icon_rect = if compact {
-                        control.bounds
-                    } else {
-                        Rect {
-                            x: control.bounds.x + 10.0,
-                            y: control.bounds.y,
-                            width: 22.0,
-                            height: control.bounds.height,
-                        }
-                    };
-                    painting.colored.push((
-                        TextRun {
-                            text: icon,
-                            bounds: to_bounds(icon_rect),
-                            size: 15.0 * scale,
-                            bold: false,
-                            opacity: if selected { 0.98 } else { 0.65 },
-                            align: Align::Center,
-                            font: Font::Icons,
-                            even_digits: false,
-                        },
-                        palette.text_rgb,
-                    ));
-                    if !compact {
-                        painting.colored.push((
-                            TextRun {
-                                text: &control.label,
-                                bounds: to_bounds(Rect {
-                                    x: control.bounds.x + 36.0,
-                                    y: control.bounds.y,
-                                    width: (control.bounds.width - 42.0).max(20.0),
-                                    height: control.bounds.height,
-                                }),
-                                size: 13.0 * scale,
-                                bold: selected,
-                                opacity: if selected { 0.96 } else { 0.68 },
-                                align: Align::Leading,
-                                font: Font::Text,
-                                even_digits: false,
-                            },
-                            palette.text_rgb,
-                        ));
-                    }
-                }
-                Look::Choice { selected } => {
-                    painting.shapes.push(ShapeRun {
-                        bounds,
-                        radius: 10.0 * scale,
-                        fill: if selected {
-                            palette.accent
-                        } else {
-                            palette.surface
-                        },
-                        border: (!selected).then_some((palette.hairline, scale)),
-                    });
-                    painting.colored.push((
-                        TextRun {
-                            text: &control.label,
-                            bounds,
-                            size: 13.0 * scale,
-                            bold: selected,
-                            opacity: if selected { 1.0 } else { 0.88 },
-                            align: Align::Center,
-                            font: Font::Text,
-                            even_digits: false,
-                        },
-                        if selected {
-                            [0.08, 0.08, 0.10]
-                        } else {
-                            palette.text_rgb
-                        },
-                    ));
-                }
-                Look::Switch { on } => {
-                    painting.shapes.push(ShapeRun {
-                        bounds,
-                        radius: 10.0 * scale,
-                        fill: palette.surface,
-                        border: Some((palette.hairline, scale)),
-                    });
-                    painting.colored.push((
-                        TextRun {
-                            text: &control.label,
-                            bounds: to_bounds(Rect {
-                                x: control.bounds.x + 14.0,
-                                y: control.bounds.y,
-                                width: control.bounds.width - 74.0,
-                                height: control.bounds.height,
-                            }),
-                            size: 13.5 * scale,
-                            bold: false,
-                            opacity: 0.92,
-                            align: Align::Leading,
-                            font: Font::Text,
-                            even_digits: false,
-                        },
-                        palette.text_rgb,
-                    ));
-                    let track = Rect {
-                        x: control.bounds.x + control.bounds.width - 52.0,
-                        y: control.bounds.y + (control.bounds.height - 22.0) / 2.0,
-                        width: 40.0,
-                        height: 22.0,
-                    };
-                    painting.shapes.push(ShapeRun {
-                        bounds: to_bounds(track),
-                        radius: 11.0 * scale,
-                        fill: if on {
-                            palette.accent
-                        } else {
-                            palette.switch_off
-                        },
-                        border: None,
-                    });
-                    let knob_x = if on { track.x + 21.0 } else { track.x + 3.0 };
-                    painting.shapes.push(ShapeRun {
-                        bounds: to_bounds(Rect {
-                            x: knob_x,
-                            y: track.y + 3.0,
-                            width: 16.0,
-                            height: 16.0,
-                        }),
-                        radius: 8.0 * scale,
-                        fill: palette.knob,
-                        border: None,
-                    });
-                }
-                Look::Button | Look::Step => {
-                    painting.shapes.push(ShapeRun {
-                        bounds,
-                        radius: 10.0 * scale,
-                        fill: palette.surface,
-                        border: Some((palette.hairline, scale)),
-                    });
-                    painting.colored.push((
-                        TextRun {
-                            text: &control.label,
-                            bounds,
-                            size: 13.0 * scale,
-                            bold: false,
-                            opacity: 0.90,
-                            align: Align::Center,
-                            font: Font::Text,
-                            even_digits: false,
-                        },
-                        palette.text_rgb,
-                    ));
-                }
-            }
-        }
-        for label in &view.labels {
-            painting.colored.push((
-                TextRun {
-                    text: &label.text,
-                    bounds: to_bounds(label.bounds),
-                    size: label.size * scale,
-                    bold: label.bold,
-                    opacity: label.opacity,
-                    align: if label.centered {
-                        Align::Center
-                    } else {
-                        Align::Leading
-                    },
                     font: Font::Text,
                     even_digits: false,
                 },
@@ -2715,7 +2593,10 @@ mod screenshot_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(white_bars, vec![None, None, None, None]);
+        assert_eq!(
+            white_bars,
+            vec![None; WaveShape::FluidWave.geometry().count]
+        );
 
         state.album_artwork_color = true;
         state.artwork_accent = Some([220, 60, 40]);
@@ -2728,12 +2609,7 @@ mod screenshot_tests {
             .collect();
         assert_eq!(
             accented_bars,
-            vec![
-                Some([220, 60, 40]),
-                Some([220, 60, 40]),
-                Some([220, 60, 40]),
-                Some([220, 60, 40]),
-            ]
+            vec![Some([220, 60, 40]); WaveShape::FluidWave.geometry().count]
         );
     }
 }

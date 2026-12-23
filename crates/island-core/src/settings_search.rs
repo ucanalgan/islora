@@ -148,8 +148,16 @@ pub const ENTRIES: &[SearchEntry] = &[
     SearchEntry {
         key: "media_layout",
         section: Section::MusicPlayer,
-        name: "Müzik görünümü",
-        aliases: &["müzik", "media", "kompakt", "standart", "detaylı", "şarkı"],
+        name: "Müzik düzeni",
+        aliases: &[
+            "müzik",
+            "müzik görünümü",
+            "media",
+            "kompakt",
+            "standart",
+            "detaylı",
+            "şarkı",
+        ],
         description: "Müzik oynatıcının kompakt, standart veya bilgi odaklı düzeni",
     },
     SearchEntry {
