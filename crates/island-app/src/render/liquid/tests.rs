@@ -461,6 +461,27 @@ fn a_still_screen_never_gives_up() {
 }
 
 #[test]
+fn a_still_screen_opened_again_keeps_the_old_picture() {
+    let start = Instant::now();
+    let limit = ReadLimit::new(start);
+    let later = start + Duration::from_secs(60);
+    assert!(!limit.gives_nothing(later, true));
+    // Without any picture there is nothing to go on with.
+    assert!(limit.gives_nothing(later, false));
+    assert!(!limit.gives_nothing(start, false));
+}
+
+#[test]
+fn only_an_empty_pool_means_no_new_frame() {
+    assert_eq!(frame_or_none(Ok(7)).unwrap(), Some(7));
+    assert_eq!(frame_or_none::<u8>(Err(Error::empty())).unwrap(), None);
+    for code in [DXGI_ERROR_ACCESS_LOST, E_FAIL] {
+        let failed = frame_or_none::<u8>(Err(code.into())).unwrap_err();
+        assert_eq!(failed.code(), code);
+    }
+}
+
+#[test]
 fn with_reduced_motion_the_first_picture_clears_the_fog_at_once() {
     let (mut glass, _messages) = worker(SIZE, SCALE);
     glass.has_picture = false;

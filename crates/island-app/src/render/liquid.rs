@@ -130,6 +130,22 @@ impl ReadLimit {
                 NO_START_AFTER
             }
     }
+
+    /// Whether a screen that can be read is still of no use. One that merely stands
+    /// still is, once there is a picture to go on with.
+    fn gives_nothing(&self, now: Instant, has_picture: bool) -> bool {
+        !has_picture && self.expired(now, false)
+    }
+}
+
+/// What asking for a frame came to. An empty pool answers with an error that says
+/// all is well, and only that one means there is no new frame.
+fn frame_or_none<T>(asked: Result<T>) -> Result<Option<T>> {
+    match asked {
+        Ok(frame) => Ok(Some(frame)),
+        Err(error) if error.code().is_ok() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// How the glass looks. Lengths are in DIPs.
@@ -946,11 +962,7 @@ impl Capture {
         if self.closed.load(Ordering::Acquire) {
             return Err(DXGI_ERROR_ACCESS_LOST.into());
         }
-        match self.pool.TryGetNextFrame() {
-            Ok(frame) => Ok(Some(frame)),
-            Err(error) if error.code().is_ok() => Ok(None),
-            Err(error) => Err(error),
-        }
+        frame_or_none(self.pool.TryGetNextFrame())
     }
 
     /// Hands the newest frame to `copy`, if one comes in time.
@@ -1559,7 +1571,7 @@ impl Worker {
                 if !screen.first {
                     self.screen_error = None;
                     self.worked.store(true, Ordering::Relaxed);
-                } else if self.read_limit.expired(now, self.has_picture) {
+                } else if self.read_limit.gives_nothing(now, self.has_picture) {
                     return Err(self
                         .screen_error
                         .take()

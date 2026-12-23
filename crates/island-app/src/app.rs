@@ -6232,7 +6232,14 @@ fn stored_style() -> IslandStyle {
 }
 
 fn transparency_allowed() -> bool {
-    tray::transparency_is_on() && !accessibility::is_high_contrast()
+    allows_glass(
+        tray::transparency_is_on(),
+        accessibility::is_high_contrast(),
+    )
+}
+
+fn allows_glass(transparency: bool, high_contrast: bool) -> bool {
+    transparency && !high_contrast
 }
 
 fn stored_material() -> Material {
@@ -7464,6 +7471,14 @@ fn calendar_address() -> Option<String> {
 mod tests {
     use super::*;
     use crate::platform::config_migrate::FallbackReason;
+
+    #[test]
+    fn high_contrast_allows_no_glass() {
+        assert!(allows_glass(true, false));
+        assert!(!allows_glass(true, true));
+        assert!(!allows_glass(false, false));
+        assert!(!allows_glass(false, true));
+    }
 
     #[test]
     fn menu_raise_pending_is_consumed_only_after_the_menu_closes() {
