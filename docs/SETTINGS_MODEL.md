@@ -12,13 +12,14 @@ Settings are written to the same `config.toml`, with a synced draft and backup. 
 
 | Owner | Keys | Default or fallback |
 | --- | --- | --- |
-| Appearance | `island_style`, `material`, `reduced_motion`, `visible_idle`, `settings_theme` | island, black, off, off, system |
+| Appearance | `island_style`, `material`, `reduced_motion`, `visible_idle` | island, black, off, off |
 | Indicators | `indicator_style`, `suppress_native_osd`, `notices_off` | edge or legacy density, on, empty |
 | Music Player | `media_layout`, `sound_wave`, `wave_style`, `wave_shape`, `wave_pattern` | standard or legacy density, on, normal, fluid_wave, drift |
 | Activities | `task_layout`, `progress_style`, `timer_presets`, `start_mode` | bubble, ring, 5/10/15/25 minutes, focus |
 | Notifications | `windows_notifications`, `suppress_native_toast`, `focus_hides_notifications`, `muted_apps`, `high_priority_apps`, `private_apps` | off, off, on, empty, empty, empty |
 | Quick Controls | `quick_controls_timeout` | 8 seconds; zero disables automatic collapse |
-| General | `autostart`, `monitor` | startup enabled on a new install; system monitor selection |
+| General | `autostart`, `monitor`, `language`, `settings_theme` | startup enabled on a new install; system monitor selection, Windows language, system |
+| Updates & Backup | `update_check` | on |
 
 Absent and invalid overrides resolve independently in the core settings model. A valid new presentation key wins over its own legacy fallback: minimal means ring/compact, balanced means edge/standard, and detailed means context/informative. The application presentation reader now applies this legacy fallback only to input accepted by the migration core as legacy; current and future schemas ignore `ui_density`, and invalid input uses presentation defaults. The core `Settings::read` API itself still retains its legacy fallback for compatibility. Old generated values cannot be distinguished from deliberate choices. No automatic migration or rewriting of `ui_density` occurs here.
 

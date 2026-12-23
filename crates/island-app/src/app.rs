@@ -1385,7 +1385,7 @@ impl App {
         }
         if std::mem::take(&mut self.alert_opens_update) {
             self.island.remove(Kind::Notification);
-            self.open_settings_on(Page::General);
+            self.open_settings_on(Page::Updates);
             self.refresh();
             return;
         }
@@ -2674,13 +2674,13 @@ impl App {
                         ),
                         BackupError::UnsupportedKey(_) => tf(
                             self.language,
-                            "The backup contains a setting that isn't supported or can't be transferred.",
-                            "Yedek desteklenmeyen veya ta\u{15f}\u{131}namaz bir anahtar i\u{e7}eriyor.",
+                            "The backup contains a setting that isn't supported.",
+                            "Yedek desteklenmeyen bir ayar i\u{e7}eriyor.",
                         ),
                         BackupError::InvalidValue(_) => tf(
                             self.language,
-                            "The backup contains an invalid value or a value with prohibited characters.",
-                            "Yedek ge\u{e7}ersiz veya yasakl\u{131} karakter i\u{e7}eren bir de\u{11f}er bar\u{131}nd\u{131}r\u{131}yor.",
+                            "The backup contains an invalid value.",
+                            "Yedek ge\u{e7}ersiz bir de\u{11f}er i\u{e7}eriyor.",
                         ),
                     };
                     self.backup_note = Some(msg.to_owned());
@@ -3447,6 +3447,10 @@ impl App {
                     if settings::transform_or_report(|text| {
                         island_core::settings::reset_feature(text, feature)
                     }) {
+                        if feature == island_core::settings::Feature::General {
+                            // Its default is on, which otherwise waits for the next start.
+                            start_with_windows_by_default();
+                        }
                         self.reload();
                     }
                 }
@@ -3629,7 +3633,7 @@ impl App {
         ) {
             self.start_update_check(false);
         }
-        self.open_settings_on(Page::General);
+        self.open_settings_on(Page::Updates);
         self.sync_settings_window();
     }
 
@@ -3659,7 +3663,7 @@ impl App {
         if announce {
             self.announce_updated();
         }
-        self.open_settings_on(Page::General);
+        self.open_settings_on(Page::Updates);
     }
 
     fn announce_updated(&mut self) {

@@ -55,7 +55,7 @@ The settings window has a search box, resets for each section and for everything
 
 From 1.1.0 on, Islora can update itself with one click. If you use 1.0.x, download the newest version by hand once.
 
-While it runs, Islora asks GitHub once a day whether there is a newer version, and says so on the island once a day until you update; the menu of the tray icon offers it too. Click either to open **Settings > General**. There, press **Update**: Islora downloads the new exe, puts it where the old one was and restarts. **Check for updates** on the same page looks right away.
+While it runs, Islora asks GitHub once a day whether there is a newer version, and says so on the island once a day until you update; the menu of the tray icon offers it too. Click either to open **Settings > Updates & Backup**. There, press **Update**: Islora downloads the new exe, puts it where the old one was and restarts. **Check for updates** on the same page looks right away.
 
 Nothing is installed without that click. A release is accepted only if its description carries a valid signature from the Islora release key and its version is newer than yours, and the downloaded exe only if its size and SHA-256 match that description. If Islora cannot write to its folder, it says so and opens the release page instead.
 
@@ -63,7 +63,7 @@ To stop the daily check, turn off **Tell me about new versions** on the same pag
 
 ## Settings file
 
-Changes in the settings window apply at once. They are stored in `%APPDATA%\Islora\config.toml`, which you can also edit by hand; choose **Reload calendar & settings** under **Settings > General** afterwards.
+Changes in the settings window apply at once. They are stored in `%APPDATA%\Islora\config.toml`, which you can also edit by hand; choose **Reload calendar & settings** under **Settings > Updates & Backup** afterwards.
 
 Before replacing settings, Islora keeps the previous complete version in `config.toml.bak`. If the main file is missing after an interrupted write, it restores that backup. Both files can contain your private calendar address, so do not share them.
 

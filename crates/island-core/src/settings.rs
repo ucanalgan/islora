@@ -547,9 +547,10 @@ pub enum Feature {
     SystemNotifications,
     QuickControls,
     General,
+    Updates,
 }
 impl Feature {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::SystemIndicators,
         Self::MusicPlayer,
@@ -557,16 +558,11 @@ impl Feature {
         Self::SystemNotifications,
         Self::QuickControls,
         Self::General,
+        Self::Updates,
     ];
     pub fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Appearance => &[
-                "island_style",
-                "material",
-                "reduced_motion",
-                "visible_idle",
-                "settings_theme",
-            ],
+            Self::Appearance => &["island_style", "material", "reduced_motion", "visible_idle"],
             Self::SystemIndicators => &["indicator_style", "suppress_native_osd", "notices_off"],
             Self::MusicPlayer => &[
                 "media_layout",
@@ -592,7 +588,8 @@ impl Feature {
                 "private_apps",
             ],
             Self::QuickControls => &["quick_controls_timeout"],
-            Self::General => &["autostart", "monitor", "language", "update_check"],
+            Self::General => &["autostart", "monitor", "language", "settings_theme"],
+            Self::Updates => &["update_check"],
         }
     }
 }
@@ -646,7 +643,7 @@ mod tests {
         assert_eq!(general(saved).update_last_check, Some(1_700_000_000));
         assert_eq!(general(saved).update_notified, Version::parse("1.2.3"));
 
-        let reset = reset_feature(saved, Feature::General);
+        let reset = reset_feature(saved, Feature::Updates);
         assert!(general(&reset).update_check());
         assert_eq!(general(&reset).update_last_check, Some(1_700_000_000));
         assert_eq!(general(&reset).update_notified, Version::parse("1.2.3"));

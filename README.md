@@ -67,7 +67,7 @@ Islora hides during full screen apps, and stays out of screenshots, recordings a
 
 ## Updates
 
-Islora looks for a new version once a day and tells you on the island. Nothing is installed until you press **Update** under **Settings > General**, and only a release with a valid signature is accepted. Coming from 1.0.x, download the new version by hand once.
+Islora looks for a new version once a day and tells you on the island. Nothing is installed until you press **Update** under **Settings > Updates & Backup**, and only a release with a valid signature is accepted. Coming from 1.0.x, download the new version by hand once.
 
 ## Privacy
 

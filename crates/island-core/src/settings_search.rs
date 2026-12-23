@@ -1,4 +1,4 @@
-//! Deterministic local ranked search across all seven Settings sections.
+//! Deterministic local ranked search across all Settings sections.
 //!
 //! Ranking priority:
 //! 1. Exact setting name match
@@ -16,10 +16,11 @@ pub enum Section {
     SystemNotifications,
     QuickControls,
     General,
+    Updates,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::SystemIndicators,
         Self::MusicPlayer,
@@ -27,6 +28,7 @@ impl Section {
         Self::SystemNotifications,
         Self::QuickControls,
         Self::General,
+        Self::Updates,
     ];
 
     pub fn id(self) -> &'static str {
@@ -38,6 +40,7 @@ impl Section {
             Self::SystemNotifications => "notifications",
             Self::QuickControls => "quick_controls",
             Self::General => "general",
+            Self::Updates => "updates",
         }
     }
 
@@ -54,6 +57,7 @@ impl Section {
             Self::SystemNotifications => "Bildirimler",
             Self::QuickControls => "Hızlı Kontroller",
             Self::General => "Genel",
+            Self::Updates => "Güncelleme ve Yedek",
         }
     }
 }
@@ -112,7 +116,7 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "settings_theme",
-        section: Section::Appearance,
+        section: Section::General,
         name: "Ayarlar teması",
         aliases: &["tema", "theme", "koyu", "açık", "sistem", "dark", "light"],
         description: "Ayarlar penceresi için Sistem, Koyu veya Açık tema",
@@ -368,7 +372,7 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "update_check",
-        section: Section::General,
+        section: Section::Updates,
         name: "Güncellemeler",
         aliases: &[
             "güncelle",
@@ -382,7 +386,7 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "backup_restore",
-        section: Section::General,
+        section: Section::Updates,
         name: "Yedekleme ve Kurtarma",
         aliases: &[
             "yedek",
@@ -549,8 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_sections_round_trip_ids() {
-        assert_eq!(Section::ALL.len(), 7);
+    fn all_sections_round_trip_ids() {
         for section in Section::ALL {
             assert_eq!(Section::from_id(section.id()), Some(section));
         }

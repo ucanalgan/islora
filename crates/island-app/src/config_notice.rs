@@ -134,7 +134,7 @@ pub(crate) fn status(
     }
 }
 
-/// What Settings > Genel shows next to "Durum". A store that cannot write
+/// What Settings > Güncelleme ve Yedek shows next to "Durum". A store that cannot write
 /// right now (`RestartNeeded`) is not read-only: Reload can fix it.
 pub(crate) fn health(status: Option<ConfigStatus>, writes_allowed: bool) -> HealthState {
     match status {
@@ -176,7 +176,7 @@ impl ConfigStatus {
             ),
             Self::Legacy => (
                 "Ayar dosyas\u{131} eski ya da hatal\u{131}; uyumluluk modunda \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor.",
-                "Dosyay\u{131} \"Ayar dosyas\u{131}n\u{131} a\u{e7}\" ile denetleyebilirsiniz.",
+                "Dosyay\u{131} a\u{15f}a\u{11f}\u{131}daki \"Ayar dosyas\u{131}\" sat\u{131}r\u{131}ndan a\u{e7}\u{131}p denetleyebilirsiniz.",
             ),
             Self::Recovery => (
                 "Ayar dosyas\u{131} onar\u{131}m bekliyor; de\u{11f}i\u{15f}iklikler kaydedilmiyor.",
@@ -665,7 +665,7 @@ mod tests {
             ConfigStatus::Legacy.lines(),
             (
                 "Ayar dosyas\u{131} eski ya da hatal\u{131}; uyumluluk modunda \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor.",
-                "Dosyay\u{131} \"Ayar dosyas\u{131}n\u{131} a\u{e7}\" ile denetleyebilirsiniz."
+                "Dosyay\u{131} a\u{15f}a\u{11f}\u{131}daki \"Ayar dosyas\u{131}\" sat\u{131}r\u{131}ndan a\u{e7}\u{131}p denetleyebilirsiniz."
             )
         );
         assert_eq!(

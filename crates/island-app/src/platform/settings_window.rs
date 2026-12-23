@@ -812,7 +812,7 @@ impl SettingsWindow {
                 Action::MonitorStep { next: true } => {
                     crate::i18n::t("Next display", "Sonraki ekran").to_owned()
                 }
-                _ => control.label.clone(),
+                _ => control.spoken.unwrap_or(&control.label).to_owned(),
             };
             nodes.push(A11yNode {
                 runtime_id: index as i32 + 1,
