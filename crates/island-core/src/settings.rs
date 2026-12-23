@@ -415,10 +415,10 @@ impl Activities {
 }
 impl SystemNotifications {
     pub fn windows_notifications(&self) -> bool {
-        self.windows_notifications.unwrap_or(false)
+        self.windows_notifications.unwrap_or(true)
     }
     pub fn suppress_native_toast(&self) -> bool {
-        self.suppress_native_toast.unwrap_or(false)
+        self.suppress_native_toast.unwrap_or(true)
     }
     pub fn focus_hides_notifications(&self) -> bool {
         self.focus_hides_notifications.unwrap_or(true)
@@ -765,6 +765,15 @@ unknown = \"keep\"
         );
         assert_eq!(enabled.music.wave_style(), WaveStyle::Lively);
         assert_eq!(enabled.music.media_layout, Some(MediaLayout::Compact));
+    }
+
+    #[test]
+    fn windows_notifications_move_to_the_island_unless_turned_off() {
+        let read = |text: &str| Settings::read(text).notifications;
+        assert!(read("").windows_notifications());
+        assert!(read("").suppress_native_toast());
+        assert!(!read("windows_notifications = \"off\"\n").windows_notifications());
+        assert!(!read("suppress_native_toast = \"off\"\n").suppress_native_toast());
     }
 
     #[test]
