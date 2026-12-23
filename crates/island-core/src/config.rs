@@ -202,6 +202,7 @@ pub fn read_material(text: &str) -> Option<Material> {
     match read_value(text, "material")?.as_str() {
         "black" => Some(Material::Black),
         "glass" => Some(Material::Glass),
+        "liquid" => Some(Material::Liquid),
         _ => None,
     }
 }
@@ -404,6 +405,10 @@ mod tests {
     #[test]
     fn the_material_is_read_by_its_name() {
         assert_eq!(read_material("material = \"glass\""), Some(Material::Glass));
+        assert_eq!(
+            read_material("material = \"liquid\""),
+            Some(Material::Liquid)
+        );
         assert_eq!(read_material("material = \"black\""), Some(Material::Black));
         assert_eq!(read_material("material = \"tahta\""), None);
     }

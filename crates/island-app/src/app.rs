@@ -3752,6 +3752,15 @@ impl App {
         }
     }
 
+    /// The plain glass takes over from a liquid one that could not go on.
+    fn on_liquid_stopped(&mut self, id: usize) {
+        match self.renderer.liquid_stopped(id) {
+            Ok(true) => self.refresh(),
+            Ok(false) => {}
+            Err(error) => eprintln!("glass could not take over: {error}"),
+        }
+    }
+
     fn choose_material(&mut self, material: Material) {
         if material == self.material {
             return;
@@ -5699,6 +5708,7 @@ impl App {
         window::raise(self.edge_window);
         if self.window_visible {
             window::raise(self.island_window);
+            self.renderer.raise_glass();
         }
     }
 
@@ -7018,6 +7028,17 @@ unsafe extern "system" fn island_proc(
         }
         MSG_MEDIA => {
             with_app(App::on_media);
+        }
+        render::MSG_LIQUID => {
+            with_app(|app| match lparam.0 {
+                render::RESTING => app.renderer.liquid_rests(wparam.0),
+                render::ARRIVING => {
+                    if let Err(error) = app.renderer.liquid_arrives(wparam.0) {
+                        eprintln!("content did not follow its glass: {error}");
+                    }
+                }
+                _ => app.on_liquid_stopped(wparam.0),
+            });
         }
         update::MSG_UPDATE => {
             // A result must not be lost, or the settings stay on "Checking".

@@ -619,7 +619,7 @@ impl Scene {
         notch: bool,
         material: Material,
     ) -> Painting<'_> {
-        let glass = material == Material::Glass;
+        let glass = material != Material::Black;
         let canvas = Canvas {
             scale,
             width: pill.width / scale,

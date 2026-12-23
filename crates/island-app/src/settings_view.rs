@@ -994,6 +994,11 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
                 state.material == Material::Glass,
                 tf(lang, "Glass", "Cam"),
             ),
+            (
+                Action::Material(Material::Liquid),
+                state.material == Material::Liquid,
+                tf(lang, "Liquid", "Sıvı"),
+            ),
         ],
     );
     group.choices(

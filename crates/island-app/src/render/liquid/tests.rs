@@ -1,0 +1,744 @@
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
+use super::super::spring::{CALM, LIVELY, trailing};
+use std::path::PathBuf;
+
+use super::*;
+
+const SIZE: (u32, u32) = (690, 330);
+const SCALE: f32 = 1.5;
+type Picture = Vec<[u8; 4]>;
+
+const COMPACT: Rounded = Rounded {
+    left: 187.0,
+    top: 12.0,
+    width: 315.0,
+    height: 54.0,
+    radius: 27.0,
+};
+const OPEN: Rounded = Rounded {
+    left: 45.0,
+    top: 12.0,
+    width: 600.0,
+    height: 255.0,
+    radius: 63.0,
+};
+
+const ALERT: Rounded = Rounded {
+    left: 105.0,
+    top: 12.0,
+    width: 480.0,
+    height: 99.0,
+    radius: 49.5,
+};
+
+struct Bench {
+    drawing: Drawing,
+    target: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+}
+
+impl Bench {
+    /// The software device, so the tests need no graphics card.
+    fn new(size: (u32, u32)) -> Self {
+        unsafe {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let texture = |usage, bind: i32, access: i32| {
+                let mut texture = None;
+                device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: size.0,
+                            Height: size.1,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: usage,
+                            BindFlags: bind as u32,
+                            CPUAccessFlags: access as u32,
+                            ..Default::default()
+                        },
+                        None,
+                        Some(&mut texture),
+                    )
+                    .unwrap();
+                texture.unwrap()
+            };
+            let target = texture(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0, 0);
+            let staging = texture(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0);
+            Self {
+                drawing: Drawing::new(&device, &context.unwrap(), size).unwrap(),
+                target,
+                staging,
+            }
+        }
+    }
+
+    fn put(&self, picture: &[[u8; 4]]) {
+        assert_eq!(
+            picture.len(),
+            (self.drawing.size.0 * self.drawing.size.1) as usize
+        );
+        unsafe {
+            self.drawing.context.UpdateSubresource(
+                &self.drawing.back,
+                0,
+                None,
+                picture.as_ptr().cast(),
+                self.drawing.size.0 * 4,
+                0,
+            );
+        }
+    }
+
+    fn draw(&self, pose: &Pose, look: &Look) -> Picture {
+        self.drawing.take_picture();
+        self.drawing
+            .draw(&self.target, &constants(pose, look, self.drawing.size))
+            .unwrap();
+        let context = &self.drawing.context;
+        let (width, height) = (self.drawing.size.0 as usize, self.drawing.size.1 as usize);
+        unsafe {
+            context.CopyResource(&self.staging, &self.target);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .unwrap();
+            let mut out = Vec::with_capacity(width * height);
+            for row in 0..height {
+                let start = map.pData.cast::<u8>().add(row * map.RowPitch as usize);
+                out.extend_from_slice(std::slice::from_raw_parts(start.cast::<[u8; 4]>(), width));
+            }
+            context.Unmap(&self.staging, 0);
+            out
+        }
+    }
+}
+
+fn pose(pill: Rounded, bubble: Rounded) -> Pose {
+    Pose {
+        pill,
+        bubble,
+        shoulder: 0.0,
+        scale: SCALE,
+        light: [0.0; 4],
+        area: [0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32],
+        neck: 0.0,
+        fog: 0.0,
+    }
+}
+
+/// Without its shadow, so that only the glass itself is there.
+fn bare() -> Look {
+    Look {
+        shadow: 0.0,
+        ..Look::default()
+    }
+}
+
+/// A glass thread's worker that nobody runs, with a picture already behind it.
+fn worker(size: (u32, u32), scale: f32) -> (Worker, Sender<Message>) {
+    let bench = Bench::new(size);
+    let (messages, inbox) = mpsc::channel();
+    let now = Instant::now();
+    let swap_chain = unsafe {
+        let factory: IDXGIFactory2 = CreateDXGIFactory1::<IDXGIFactory2>().unwrap();
+        factory
+            .CreateSwapChainForComposition(
+                &bench.drawing.device,
+                &DXGI_SWAP_CHAIN_DESC1 {
+                    Width: size.0,
+                    Height: size.1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+    let worker = Worker {
+        hwnd: 0,
+        island: 0,
+        id: 0,
+        messages: inbox,
+        drawing: bench.drawing,
+        swap_chain,
+        screen: None,
+        opening: None,
+        readable: now,
+        retry_at: now,
+        frozen: true,
+        worked: Arc::default(),
+        has_picture: true,
+        pill: Moving::default(),
+        bubble: Moving::default(),
+        goal: Rounded::default(),
+        waiting_bubble: None,
+        stage: Stage::Set,
+        neck: Axis::default(),
+        fog: Axis::default(),
+        gel: Axis::default(),
+        announce: false,
+        plain: true,
+        shown: false,
+        since: now,
+        light: 0.0,
+        light_target: 0.0,
+        light_at: None,
+        look: Look::default(),
+        shoulder: 0.0,
+        scale,
+    };
+    (worker, messages)
+}
+
+/// Plays `script`, messages at their time in milliseconds, and returns how the
+/// glass stood every sixtieth of a second.
+fn play(worker: &mut Worker, script: Vec<(u64, Message)>, length: u64) -> Vec<Pose> {
+    let start = Instant::now();
+    let mut script = script.into_iter().peekable();
+    let mut poses = Vec::new();
+    let mut last = start;
+    for frame in 0..length * 60 / 1000 {
+        let due = start + Duration::from_micros(frame * 16_667);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        while let Some((_, message)) = script.next_if(|(at, _)| *at <= frame * 1000 / 60) {
+            worker.take(message);
+        }
+        let now = Instant::now();
+        worker.step((now - last).as_secs_f32());
+        last = now;
+        poses.push(worker.pose());
+    }
+    poses
+}
+
+fn plain(color: [u8; 4]) -> Picture {
+    vec![color; (SIZE.0 * SIZE.1) as usize]
+}
+
+fn stripes() -> Picture {
+    (0..SIZE.0 * SIZE.1)
+        .map(|index| {
+            if (index % SIZE.0 / 12).is_multiple_of(2) {
+                [30, 30, 30, 255]
+            } else {
+                [120, 110, 90, 255]
+            }
+        })
+        .collect()
+}
+
+fn at(picture: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
+    picture[(y * SIZE.0 + x) as usize]
+}
+
+fn brightness([blue, green, red, _]: [u8; 4]) -> f32 {
+    (0.2126 * f32::from(red) + 0.7152 * f32::from(green) + 0.0722 * f32::from(blue)) / 255.0
+}
+
+/// WCAG contrast of white text over a colour.
+fn contrast_with_white([blue, green, red, _]: [u8; 4]) -> f32 {
+    let linear = |value: u8| {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    1.05 / (0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue) + 0.05)
+}
+
+#[test]
+fn glass_stays_inside_its_shape() {
+    let bench = Bench::new(SIZE);
+    bench.put(&stripes());
+    let out = bench.draw(&pose(COMPACT, Rounded::default()), &bare());
+    assert_eq!(at(&out, 344, 39)[3], 255);
+    for (x, y) in [
+        (344, 8),
+        (344, 70),
+        (180, 39),
+        (510, 39),
+        (189, 14),
+        (5, 300),
+    ] {
+        assert_eq!(at(&out, x, y), [0; 4], "{x},{y}");
+    }
+    // Premultiplied: no colour may be stronger than its cover.
+    assert!(out.iter().all(|[b, g, r, a]| b.max(g).max(r) <= a));
+}
+
+#[test]
+fn white_text_stays_readable_over_any_page() {
+    let bench = Bench::new(SIZE);
+    for page in [
+        [255, 255, 255, 255],
+        [0, 255, 255, 255],
+        [255, 255, 0, 255],
+        [200, 200, 200, 255],
+        [0, 0, 0, 255],
+    ] {
+        bench.put(&plain(page));
+        // How far from the rim text stays, in DIPs, round corners included.
+        for (shape, margin) in [(COMPACT, 6.0), (ALERT, 10.0), (OPEN, 12.0)] {
+            let glass = with_foot(shape, SCALE);
+            let out = bench.draw(&pose(glass, Rounded::default()), &Look::default());
+            let inside = |x: u32, y: u32| {
+                let (half_x, half_y) = (shape.width / 2.0, shape.height / 2.0);
+                let qx = (x as f32 - shape.left - half_x).abs() - half_x + shape.radius;
+                let qy = (y as f32 - shape.top - half_y).abs() - half_y + shape.radius;
+                let past = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0);
+                shape.radius - past >= margin * SCALE
+            };
+            let worst = (0..SIZE.1)
+                .flat_map(|y| (0..SIZE.0).map(move |x| (x, y)))
+                .filter(|&(x, y)| inside(x, y))
+                .map(|(x, y)| contrast_with_white(at(&out, x, y)))
+                .fold(f32::MAX, f32::min);
+            assert!(worst >= 4.5, "{page:?} {shape:?}: {worst}");
+        }
+    }
+}
+
+#[test]
+fn the_rim_bends_and_the_middle_does_not() {
+    let bench = Bench::new(SIZE);
+    bench.put(&stripes());
+    let look = Look {
+        frost: 0.0,
+        split: 0.0,
+        head: 0.3,
+        ..Look::default()
+    };
+    let bent = bench.draw(&pose(OPEN, Rounded::default()), &look);
+    let flat = bench.draw(&pose(OPEN, Rounded::default()), &Look { bend: 0.0, ..look });
+    let differs = |x: u32| {
+        (100..180)
+            .map(|y| (brightness(at(&bent, x, y)) - brightness(at(&flat, x, y))).abs())
+            .fold(0.0, f32::max)
+    };
+    // A pull of 15 DIPs at the left edge moves stripes 8 DIPs wide.
+    assert!((47..60).any(|x| differs(x) > 0.05));
+    assert!((200..480).all(|x| differs(x) < 0.01));
+}
+
+#[test]
+fn pill_and_bubble_melt_only_when_they_are_near() {
+    let bench = Bench::new(SIZE);
+    bench.put(&stripes());
+    let gap = |gap: f32| {
+        let bubble = Rounded {
+            left: COMPACT.left + COMPACT.width + gap,
+            top: COMPACT.top,
+            width: 54.0,
+            height: 54.0,
+            radius: 27.0,
+        };
+        let out = bench.draw(&pose(COMPACT, bubble), &bare());
+        at(&out, (COMPACT.left + COMPACT.width + gap / 2.0) as u32, 39)[3]
+    };
+    assert_eq!(gap(3.0), 255);
+    // At rest, 8 DIPs apart, they are two again.
+    assert_eq!(gap(8.0 * SCALE), 0);
+}
+
+#[test]
+fn a_notch_runs_into_the_top_of_the_screen() {
+    let bench = Bench::new(SIZE);
+    bench.put(&stripes());
+    let notch = Rounded {
+        top: -19.0,
+        height: 73.0,
+        radius: 19.0,
+        ..COMPACT
+    };
+    let mut pose = pose(notch, Rounded::default());
+    let square = bench.draw(&pose, &bare());
+    pose.shoulder = 12.0;
+    let curved = bench.draw(&pose, &bare());
+    let beside = notch.left as u32 - 2;
+    assert_eq!(at(&square, beside, 1)[3], 0);
+    assert_eq!(at(&curved, beside, 1)[3], 255);
+    assert_eq!(at(&curved, beside, 14)[3], 0);
+    assert_eq!(
+        at(&curved, (notch.left + notch.width) as u32 + 1, 1)[3],
+        255
+    );
+}
+
+#[test]
+fn only_a_different_picture_counts_as_changed() {
+    let bench = Bench::new(SIZE);
+    let mut picture = stripes();
+    bench.put(&picture);
+    bench.drawing.take_picture();
+    assert!(!bench.drawing.has_changed().unwrap());
+    bench.put(&picture);
+    assert!(!bench.drawing.has_changed().unwrap());
+    picture[(200 * SIZE.0 + 300) as usize] = [255; 4];
+    bench.put(&picture);
+    assert!(bench.drawing.has_changed().unwrap());
+}
+
+#[test]
+fn springs_move_as_the_compositor_moves_them() {
+    // Positions measured from a composition spring over 1000 px with a period
+    // of 80 ms and a damping of 0.8, which passed its goal by 15 px.
+    let mut axis = Axis::default();
+    axis.go(1000.0, Some(LIVELY));
+    let mut top: f32 = 0.0;
+    let mut steps = 0;
+    while axis.step(1.0 / 165.0) {
+        top = top.max(axis.at);
+        steps += 1;
+        assert!(steps < 400);
+    }
+    assert!((1013.0..1018.0).contains(&top), "{top}");
+    assert_eq!(axis.at, 1000.0);
+
+    // However it is cut into steps, it is in the same place at the same time.
+    for spring in [LIVELY, CALM, trailing(LIVELY)] {
+        let (mut coarse, mut fine) = (Axis::default(), Axis::default());
+        coarse.go(300.0, Some(spring));
+        fine.go(300.0, Some(spring));
+        coarse.step(0.1);
+        for _ in 0..100 {
+            fine.step(0.001);
+        }
+        assert!((coarse.at - fine.at).abs() < 0.1);
+    }
+}
+
+#[test]
+fn a_window_partly_off_the_monitor_reads_only_what_is_there() {
+    let monitor = RECT {
+        left: 1920,
+        top: 0,
+        right: 2300,
+        bottom: 1080,
+    };
+    let window = RECT {
+        left: 1900,
+        top: -10,
+        right: 2590,
+        bottom: 320,
+    };
+    let (part, at) = visible_part(&window, &monitor, SIZE).unwrap();
+    assert_eq!(
+        (part.left, part.top, part.right, part.bottom),
+        (0, 0, 380, 320)
+    );
+    assert_eq!((at.x, at.y), (20, 10));
+    let away = RECT {
+        left: 5000,
+        right: 5690,
+        ..window
+    };
+    assert!(visible_part(&away, &monitor, SIZE).is_none());
+}
+
+#[test]
+fn it_drops_out_of_the_edge_spreads_and_goes_back() {
+    let (mut glass, _messages) = worker(SIZE, SCALE);
+    let goal = Rounded {
+        top: 15.0,
+        ..COMPACT
+    };
+    let poses = play(
+        &mut glass,
+        vec![
+            (0, Message::Shown(true, false)),
+            (0, Message::Pill(goal, Some((LIVELY, LIVELY)))),
+            (1500, Message::Shown(false, false)),
+        ],
+        2000,
+    );
+    // It starts above the screen and hangs on by a neck at first.
+    assert!(
+        poses[0].pill.top + poses[0].pill.height < 0.0,
+        "{:?}",
+        poses[0]
+    );
+    assert!(
+        poses
+            .iter()
+            .any(|p| p.neck > 1.0 && p.pill.top + p.pill.height > 20.0)
+    );
+    // Then it is a ball of its own, before it spreads.
+    let ball = &poses[14];
+    let round = ball.pill.width / ball.pill.height;
+    assert!((round - 1.0).abs() < 0.2, "{ball:?}");
+    assert!(ball.neck < 1.0, "{ball:?}");
+    // At rest it is where the island wants it.
+    assert_eq!(poses[88].pill, goal);
+    assert_eq!(poses[88].neck, 0.0);
+    // And in the end it is gone.
+    let end = poses.last().unwrap();
+    assert!(end.pill.top + end.pill.height < 0.0, "{end:?}");
+}
+
+#[test]
+fn called_back_on_its_way_out_it_turns_round() {
+    let (mut glass, _messages) = worker(SIZE, SCALE);
+    let to = || Message::Pill(COMPACT, Some((LIVELY, LIVELY)));
+    let poses = play(
+        &mut glass,
+        vec![
+            (0, Message::Shown(true, false)),
+            (0, to()),
+            (900, Message::Shown(false, false)),
+            (960, Message::Shown(true, false)),
+            (960, to()),
+        ],
+        1900,
+    );
+    assert!(poses[54..].iter().all(|pose| pose.pill.top > 0.0));
+    assert_eq!(poses.last().unwrap().pill, COMPACT);
+}
+
+#[test]
+fn without_a_picture_the_glass_is_black_and_nothing_shows_through() {
+    let bench = Bench::new(SIZE);
+    bench.put(&plain([255, 255, 255, 255]));
+    let foggy = Pose {
+        fog: 1.0,
+        ..pose(OPEN, Rounded::default())
+    };
+    let out = bench.draw(&foggy, &bare());
+    for y in [40, 130, 230] {
+        assert!(brightness(at(&out, 344, y)) < 0.13);
+    }
+}
+
+#[test]
+fn with_reduced_motion_it_is_just_there() {
+    let (mut glass, _messages) = worker(SIZE, SCALE);
+    glass.take(Message::Shown(true, true));
+    glass.take(Message::Pill(COMPACT, None));
+    assert!(!glass.step(0.016));
+    assert_eq!(glass.pose().pill, COMPACT);
+    glass.take(Message::Shown(false, true));
+    assert!(!glass.shown && glass.plain);
+}
+
+/// The way in, an opening and the way out, every frame as a raw picture in the
+/// folder `ISLORA_LIQUID_GALLERY` names.
+#[test]
+#[ignore = "writes pictures"]
+fn film() {
+    let folder = PathBuf::from(std::env::var_os("ISLORA_LIQUID_GALLERY").unwrap());
+    let size = (920, 480);
+    let scale = 2.0;
+    let open = Rounded {
+        left: 60.0,
+        top: 20.0,
+        width: 800.0,
+        height: 340.0,
+        radius: 84.0,
+    };
+    let small = Rounded {
+        left: 280.0,
+        width: 360.0,
+        height: 72.0,
+        radius: 36.0,
+        ..open
+    };
+    let grow = || Some((perceived(0.36, 0.24), perceived(0.42, 0.24)));
+    let (mut glass, _messages) = worker(size, scale);
+    let poses = play(
+        &mut glass,
+        vec![
+            (0, Message::Shown(true, false)),
+            (0, Message::Pill(small, grow())),
+            (1300, Message::Pill(open, grow())),
+            (2300, Message::Shown(false, false)),
+        ],
+        2900,
+    );
+    let bench = Bench::new(size);
+    for page in ["1-wallpaper", "2-white"] {
+        let bytes = std::fs::read(folder.join(format!("{page}.bgra"))).unwrap();
+        let mut picture: Picture = bytes.as_chunks::<4>().0.to_vec();
+        picture.resize((size.0 * size.1) as usize, [128, 128, 128, 255]);
+        bench.put(&picture);
+        for (index, pose) in poses.iter().enumerate() {
+            let out: Vec<u8> = bench
+                .draw(pose, &Look::default())
+                .into_iter()
+                .flatten()
+                .collect();
+            std::fs::write(folder.join(format!("film-{page}-{index:03}.raw")), out).unwrap();
+        }
+    }
+}
+
+/// Draws the island over the pictures in the folder `ISLORA_LIQUID_GALLERY`
+/// names: `*.bgra`, 920 by 440 pixels. Not a test, but the way to look at the
+/// glass without a screen.
+#[test]
+#[ignore = "writes pictures"]
+fn gallery() {
+    use super::super::scene::{ClockText, Scene, bubble_painting};
+    use super::super::text::Painter;
+    use island_core::activity::{Activity, Bubble, Icon, Kind};
+    use island_core::media::{MediaSnapshot, RepeatMode};
+    use island_core::{Frame, Material, Pill, Presentation};
+
+    let folder = PathBuf::from(std::env::var_os("ISLORA_LIQUID_GALLERY").unwrap());
+    let size = (920, 440);
+    let scale = 2.0;
+    let bench = Bench::new(size);
+    let media = MediaSnapshot {
+        new_position: true,
+        title: "Midnight City".into(),
+        artist: "M83".into(),
+        playing: true,
+        artwork: None,
+        position_ms: 102_000,
+        duration_ms: 243_000,
+        rate: 1.0,
+        sampled_at: 1_000,
+        shuffle: Some(true),
+        repeat: Some(RepeatMode::All),
+        is_music: true,
+        can_previous: true,
+        can_next: true,
+        can_seek: true,
+    };
+    let activity = Activity {
+        leading: "Midnight City".into(),
+        title: "Midnight City".into(),
+        detail: "M83".into(),
+        icon: Some(Icon::Music),
+        media: Some(media),
+        ..Activity::new(Kind::Media)
+    };
+    let clock = ClockText {
+        time: "14:25".into(),
+        date: "Tuesday, 22 December".into(),
+    };
+    let scene = |presentation| {
+        let frame = Frame {
+            presentation,
+            activity: Some(activity.clone()),
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: None,
+            chime: false,
+            wake_at: None,
+        };
+        let mut scene = Scene::new(&frame, &clock, 1_000, None, false);
+        scene.fit = scene.fit(|text, size, _| text.len() as f32 * size * 0.54);
+        scene
+    };
+    let compact = scene(Presentation::Compact);
+    let open = scene(Presentation::Expanded);
+    let small = Pill {
+        width: compact.fit.width,
+        ..Pill::COMPACT
+    };
+
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|end| end == "bgra"))
+        .collect();
+    pages.sort();
+    for page in pages {
+        let bytes = std::fs::read(&page).unwrap();
+        let picture: Picture = bytes.as_chunks::<4>().0.to_vec();
+        bench.put(&picture);
+        let name = page.file_stem().unwrap().to_string_lossy().into_owned();
+        for (what, scene, pill, gap, notch) in [
+            ("pill", &compact, small, None, false),
+            ("bubble", &compact, small, Some(8.0), false),
+            ("melting", &compact, small, Some(1.5), false),
+            ("open", &open, Pill::EXPANDED, None, false),
+            ("notch", &compact, small, None, true),
+        ] {
+            let pill = pill.scaled(scale);
+            let bubble = Pill::BUBBLE.scaled(scale);
+            let slide = gap.map_or(0.0, |gap| (bubble.width + gap * scale) / 2.0);
+            let left = (size.0 as f32 - pill.width) / 2.0 - slide;
+            let top = if notch { 0.0 } else { 10.0 * scale };
+            let (above, shape) = if notch {
+                pill.as_notch(pill.height)
+            } else {
+                (top, pill)
+            };
+            let beside = gap.map(|gap| left + pill.width + gap * scale);
+            let pose = Pose {
+                pill: with_foot(
+                    Rounded {
+                        left,
+                        top: above,
+                        width: shape.width,
+                        height: shape.height,
+                        radius: shape.radius,
+                    },
+                    scale,
+                ),
+                bubble: beside.map_or(Rounded::default(), |left| Rounded {
+                    left,
+                    top,
+                    width: bubble.width,
+                    height: bubble.height,
+                    radius: bubble.radius,
+                }),
+                shoulder: if notch { 8.0 * scale } else { 0.0 },
+                scale,
+                light: [0.0; 4],
+                area: [0.0, 0.0, size.0 as f32, size.1 as f32],
+                neck: 0.0,
+                fog: 0.0,
+            };
+            let out = bench.draw(&pose, &Look::default());
+            let bytes: Vec<u8> = out.into_iter().flatten().collect();
+            std::fs::write(folder.join(format!("{name}-{what}.glass")), bytes).unwrap();
+            let content =
+                scene.painting(pill, scale, shape.radius / scale, notch, Material::Liquid);
+            let camera = bubble_painting(&Bubble::Symbol(Icon::Camera), bubble.width, scale);
+            let mut layers = vec![(&content, left, top)];
+            if let Some(left) = beside {
+                layers.push((&camera, left, top));
+            }
+            let path = folder.join(format!("{name}-{what}.text.png"));
+            Painter::render_layers_to_png(
+                size.0,
+                size.1,
+                [0.0; 4],
+                &layers,
+                &path.to_string_lossy(),
+            )
+            .unwrap();
+        }
+    }
+}

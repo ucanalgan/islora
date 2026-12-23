@@ -518,7 +518,7 @@ impl Settings {
     }
     pub fn material(&self, context: RuntimeContext) -> Effective<Material> {
         let chosen = self.appearance.material.unwrap_or_default();
-        let constraint = if chosen != Material::Glass {
+        let constraint = if chosen == Material::Black {
             None
         } else if context.energy_saver {
             Some(Constraint::EnergySaver)

@@ -90,7 +90,9 @@ pub const ENTRIES: &[SearchEntry] = &[
         key: "material",
         section: Section::Appearance,
         name: "Tasarım",
-        aliases: &["material", "siyah", "cam", "glass", "black", "yüzey"],
+        aliases: &[
+            "material", "siyah", "cam", "glass", "black", "yüzey", "liquid", "sıvı",
+        ],
         description: "Adanın siyah veya buzlu cam yüzey malzemesi",
     },
     SearchEntry {

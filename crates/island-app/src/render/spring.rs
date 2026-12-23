@@ -38,6 +38,17 @@ pub const CALM: Spring = Spring {
     period: Duration::from_millis(52),
 };
 
+/// A spring as SwiftUI and Motion describe one: how long it seems to take, and
+/// how much it bounces, from 0 for none towards 1. The formula is Motion's (MIT,
+/// https://github.com/motiondivision/motion).
+pub fn perceived(seconds: f32, bounce: f32) -> Spring {
+    let rate = std::f32::consts::TAU / (seconds * 1.2);
+    Spring {
+        damping: 1.0 - bounce,
+        period: Duration::from_secs_f32(1.0 / rate),
+    }
+}
+
 /// Height lags width a little, which makes a change of shape read as one soft
 /// motion rather than a rectangle being resized.
 pub fn trailing(spring: Spring) -> Spring {

@@ -1964,12 +1964,24 @@ impl Canvas<'_> {
         if body > 0.0 {
             let fade = |color: [f32; 4]| [color[0], color[1], color[2], color[3] * body];
             let border = (outline.border[3] > 0.0).then(|| (fade(outline.border), scale));
+            let [red, green, blue, cover] = outline.fill;
             painting.shapes.push(ShapeRun {
                 bounds: shape_bounds,
                 radius,
-                fill: fade(outline.fill),
-                border,
+                fill: fade([red, green, blue, cover * (1.0 - outline.liquid)]),
+                border: None,
             });
+            if outline.liquid > 0.0 {
+                liquid_rows(painting, shape_bounds, radius, outline.liquid * body);
+            }
+            if border.is_some() {
+                painting.shapes.push(ShapeRun {
+                    bounds: shape_bounds,
+                    radius,
+                    fill: [0.0; 4],
+                    border,
+                });
+            }
         }
         if opacity <= 0.0 {
             return;
@@ -2220,6 +2232,8 @@ struct Outline {
     radius: f32,
     fill: [f32; 4],
     border: [f32; 4],
+    /// How much it is liquid glass: black at the top, clearing towards the bottom.
+    liquid: f32,
 }
 
 impl Outline {
@@ -2235,6 +2249,7 @@ impl Outline {
             radius: lerp(self.radius, other.radius, t),
             fill: lerp_color(self.fill, other.fill, t),
             border: lerp_color(self.border, other.border, t),
+            liquid: lerp(self.liquid, other.liquid, t),
         }
     }
 
@@ -2268,6 +2283,38 @@ impl Shape {
     }
 }
 
+/// Liquid glass as a picture of it: rows of ink that thin towards the bottom, where
+/// light gathers.
+fn liquid_rows(painting: &mut Painting<'_>, shape: Bounds, radius: f32, opacity: f32) {
+    let radius = radius.min(shape.height / 2.0);
+    let rows = shape.height.floor().max(1.0) as usize;
+    for row in 0..rows {
+        let y = row as f32 + 0.5;
+        // How far the round corners reach in at this height.
+        let up = (radius - y.min(shape.height - y)).max(0.0);
+        let inset = radius - (radius * radius - up * up).max(0.0).sqrt();
+        let deep = y / shape.height;
+        let clear = ((deep - 0.1) / 0.8).clamp(0.0, 1.0);
+        let ink = lerp(0.98, 0.12, clear * clear * (3.0 - 2.0 * clear));
+        let light = ((deep - 0.8) / 0.2).clamp(0.0, 1.0).powi(2);
+        for (tone, cover) in [(0.035, ink), (1.0, 0.3 * light)] {
+            if cover > 0.0 {
+                painting.shapes.push(ShapeRun {
+                    bounds: Bounds {
+                        x: shape.x + inset,
+                        y: shape.y + row as f32,
+                        width: shape.width - 2.0 * inset,
+                        height: 1.0,
+                    },
+                    radius: 0.0,
+                    fill: [tone, tone, tone, cover * opacity],
+                    border: None,
+                });
+            }
+        }
+    }
+}
+
 /// What the chosen look makes of every shape.
 struct Dress {
     top: f32,
@@ -2275,12 +2322,13 @@ struct Dress {
     notch: bool,
     fill: [f32; 4],
     border: [f32; 4],
+    liquid: f32,
 }
 
 impl Dress {
     fn new(state: &SettingsState) -> Self {
         let notch = state.style == IslandStyle::Notch;
-        let glass = state.material == Material::Glass;
+        let glass = state.material != Material::Black;
         Self {
             top: if notch { 0.0 } else { 12.0 },
             above: if notch { NOTCH_REACH } else { 0.0 },
@@ -2290,10 +2338,15 @@ impl Dress {
             } else {
                 [0.0, 0.0, 0.0, 1.0]
             },
-            border: if glass {
-                [1.0, 1.0, 1.0, 0.3]
+            border: match state.material {
+                Material::Black => [1.0, 1.0, 1.0, 0.0],
+                Material::Glass => [1.0, 1.0, 1.0, 0.3],
+                Material::Liquid => [1.0, 1.0, 1.0, 0.6],
+            },
+            liquid: if state.material == Material::Liquid {
+                1.0
             } else {
-                [1.0, 1.0, 1.0, 0.0]
+                0.0
             },
         }
     }
@@ -2320,6 +2373,7 @@ impl Dress {
             radius,
             fill: self.fill,
             border: self.border,
+            liquid: self.liquid,
         };
         Shape {
             part,
@@ -2744,7 +2798,7 @@ mod screenshot_tests {
         let state = SettingsState {
             page,
             settings_theme: SettingsTheme::Dark,
-            material: Material::Glass,
+            material: Material::Liquid,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,

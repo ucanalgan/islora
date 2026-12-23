@@ -140,12 +140,13 @@ fn initial_config_template(lang: island_core::settings::Language) -> String {
         (
             tf(
                 lang,
-                "# Surface: black is solid black and glass blurs the background. Glass appears\n\
-             # black in energy saver or when Windows transparency is off.\n",
+                "# Surface: black is solid black and glass blurs the background, and\n\
+             # liquid clears towards the bottom and bends it at the rim. Both appear black\n\
+             # with strong energy savings or when Windows transparency is off.\n",
                 "# Tasar\u{131}m: black d\u{fc}z siyah, glass arkas\u{131}n\u{131} bulan\u{131}k g\u{f6}steren camd\u{131}r. Cam, enerji\n\
              # tasarrufunda ve Windows \u{15f}effafl\u{131}\u{11f}\u{131} kapal\u{131}yken siyah g\u{f6}r\u{fc}n\u{fc}r.\n",
             ),
-            "material = \"black\"\n",
+            "material = \"liquid\"\n",
         ),
         (
             tf(

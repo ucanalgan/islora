@@ -386,11 +386,19 @@ fn pill_region(left: f32, pill: Pill, placement: &Placement) -> HRGN {
     }
 }
 
+/// Pixels the region leaves around a shape.
+const REGION_ROOM: i32 = 2;
+
 fn rounded_region(left: f32, top: f32, pill: Pill) -> HRGN {
-    let (x, y) = (left.floor() as i32, top.floor() as i32);
-    let right = x + pill.width.ceil() as i32 + 1;
-    let bottom = y + pill.height.ceil() as i32 + 1;
-    let diameter = (pill.radius * 2.0).ceil() as i32;
+    // A region has hard steps. It keeps clear of the soft edge, which it would cut
+    // into where the glass has a bright rim.
+    let (x, y) = (
+        left.floor() as i32 - REGION_ROOM,
+        top.floor() as i32 - REGION_ROOM,
+    );
+    let right = x + pill.width.ceil() as i32 + 1 + 2 * REGION_ROOM;
+    let bottom = y + pill.height.ceil() as i32 + 1 + 2 * REGION_ROOM;
+    let diameter = (pill.radius * 2.0).ceil() as i32 + 2 * REGION_ROOM;
     unsafe { CreateRoundRectRgn(x, y, right, bottom, diameter, diameter) }
 }
 

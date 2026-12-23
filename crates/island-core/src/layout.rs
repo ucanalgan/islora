@@ -95,10 +95,10 @@ impl IndicatorStyle {
 /// Size of the transparent window that hosts the pill, in DIPs. The pill can
 /// overshoot its target while springing, so this is larger than `EXPANDED`.
 pub const WINDOW_WIDTH: f32 = 460.0;
-pub const WINDOW_HEIGHT: f32 = 220.0;
+pub const WINDOW_HEIGHT: f32 = 270.0;
 
 /// Gap between the screen edge and a floating pill.
-pub const TOP_MARGIN: f32 = 8.0;
+pub const TOP_MARGIN: f32 = 10.0;
 
 /// The compact pill fits what it shows, within these widths.
 pub const COMPACT_MIN_WIDTH: f32 = 84.0;
@@ -164,10 +164,12 @@ pub const STRIP_HEIGHT: f32 = 22.0;
 /// What the pill is made of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Material {
-    #[default]
     Black,
     /// Shows a blurred view of what lies behind it.
     Glass,
+    /// Bends what lies behind it at its rim, as a lens would.
+    #[default]
+    Liquid,
 }
 
 /// How the compact music pill's bars move while music plays.
@@ -382,6 +384,7 @@ impl Material {
         match self {
             Material::Black => "black",
             Material::Glass => "glass",
+            Material::Liquid => "liquid",
         }
     }
 
@@ -952,6 +955,9 @@ mod tests {
         assert_eq!(Material::Glass.in_effect(true, true), Material::Black);
         assert_eq!(Material::Glass.in_effect(false, false), Material::Black);
         assert_eq!(Material::Black.in_effect(true, false), Material::Black);
+        assert_eq!(Material::Liquid.in_effect(true, false), Material::Liquid);
+        assert_eq!(Material::Liquid.in_effect(true, true), Material::Black);
+        assert_eq!(Material::Liquid.in_effect(false, false), Material::Black);
     }
 
     #[test]
