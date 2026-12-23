@@ -567,7 +567,7 @@ impl Feature {
                 "visible_idle",
                 "settings_theme",
             ],
-            Self::SystemIndicators => &["indicator_style", "suppress_native_osd"],
+            Self::SystemIndicators => &["indicator_style", "suppress_native_osd", "notices_off"],
             Self::MusicPlayer => &[
                 "media_layout",
                 "album_artwork_color",
@@ -584,7 +584,6 @@ impl Feature {
                 "start_mode",
             ],
             Self::SystemNotifications => &[
-                "notices_off",
                 "windows_notifications",
                 "suppress_native_toast",
                 "focus_hides_notifications",

@@ -37,6 +37,8 @@ const PRESET_STEP: u64 = 5;
 const LONGEST_PRESET: u64 = 720;
 
 /// Every notice that can be turned off: its settings key and its English and Turkish labels.
+/// They come in three groups of this many: sound and screen, connections, device.
+const NOTICES_PER_GROUP: usize = 7;
 pub const NOTICES: [(&str, (&str, &str)); 21] = [
     ("volume", ("Volume", "Ses d\u{fc}zeyi")),
     ("brightness", ("Brightness", "Parlakl\u{131}k")),
@@ -50,6 +52,7 @@ pub const NOTICES: [(&str, (&str, &str)); 21] = [
         ("Mic in use", "Mikrofon kullan\u{131}m\u{131}"),
     ),
     ("camera", ("Camera", "Kamera")),
+    ("display", ("Displays", "Ekranlar")),
     ("internet", ("Internet", "\u{130}nternet")),
     ("wifi", ("Wi-Fi", "Wi-Fi")),
     ("vpn", ("VPN", "VPN")),
@@ -57,7 +60,6 @@ pub const NOTICES: [(&str, (&str, &str)); 21] = [
     ("bluetooth_battery", ("Bluetooth battery", "Bluetooth pili")),
     ("airpods", ("AirPods", "AirPods")),
     ("usb", ("USB", "USB")),
-    ("display", ("Displays", "Ekranlar")),
     (
         "screenshot",
         ("Screenshot", "Ekran g\u{f6}r\u{fc}nt\u{fc}s\u{fc}"),
@@ -99,12 +101,10 @@ impl Page {
     pub fn label_in(self, lang: Language) -> &'static str {
         match self {
             Page::Appearance => tf(lang, "Appearance", "Görünüm"),
-            Page::SystemIndicators => tf(lang, "System Indicators", "Sistem Göstergeleri"),
+            Page::SystemIndicators => tf(lang, "Indicators", "Göstergeler"),
             Page::MusicPlayer => tf(lang, "Music Player", "Müzik Çalar"),
             Page::Activities => tf(lang, "Activities", "Etkinlikler"),
-            Page::SystemNotifications => {
-                tf(lang, "System & Notifications", "Sistem ve Bildirimler")
-            }
+            Page::SystemNotifications => tf(lang, "Notifications", "Bildirimler"),
             Page::QuickControls => tf(lang, "Quick Controls", "Hızlı Kontroller"),
             Page::General => tf(lang, "General", "Genel"),
         }
@@ -576,6 +576,57 @@ impl View {
     }
 
     /// What Tab walks through, in reading order: search (if visible), pages, then the page.
+    /// What a search result with this setting name leads to on its page. A
+    /// setting that has no effect now, or is not there, leads to the nearest one
+    /// above it, which is what it depends on.
+    pub fn focus_for_key(&self, key: &str) -> Option<Focus> {
+        if key == "calendar_ics_url" {
+            return self.address_field.map(|_| Focus::Address);
+        }
+        let body = &self.controls[self.body.controls.clone()];
+        let found = body
+            .iter()
+            .position(|control| {
+                matches!(
+                    (key, control.action),
+                    ("material", Action::Material(_))
+                        | ("island_style", Action::Style(_))
+                        | ("reduced_motion", Action::ReducedMotion)
+                        | ("visible_idle", Action::VisibleIdle)
+                        | ("settings_theme", Action::SettingsTheme(_))
+                        | ("indicator_style", Action::IndicatorStyle(_))
+                        | ("suppress_native_osd", Action::SuppressNativeOsd)
+                        | ("notices_off", Action::Notice(_))
+                        | ("media_layout", Action::MediaLayout(_))
+                        | ("album_artwork_color", Action::AlbumArtworkColor)
+                        | ("sound_wave", Action::SoundWave)
+                        | ("wave_shape", Action::WaveShape(_))
+                        | ("wave_pattern", Action::WavePattern(_))
+                        | ("wave_style", Action::WaveStyle(_))
+                        | ("airpods_ear_pause", Action::AirPodsEarPause)
+                        | ("task_layout", Action::Layout(_))
+                        | ("progress_style", Action::Progress(_))
+                        | ("timer_presets", Action::Preset { .. })
+                        | ("start_mode", Action::Mode(_))
+                        | ("windows_notifications", Action::WindowsNotifications)
+                        | ("suppress_native_toast", Action::SuppressNativeToast)
+                        | ("focus_hides_notifications", Action::FocusHidesNotifications)
+                        | ("muted_apps", Action::ClearMutedApps)
+                        | ("quick_controls_timeout", Action::QuickTimeout { .. })
+                        | ("autostart", Action::Autostart)
+                        | ("language", Action::Language(_))
+                        | ("monitor", Action::MonitorStep { .. })
+                        | ("update_check", Action::UpdateCheck)
+                        | ("backup_restore", Action::ExportBackup)
+                )
+            })
+            .map_or(body.len(), |index| index + 1);
+        body[..found]
+            .iter()
+            .rfind(|control| control.enabled)
+            .map(|control| Focus::Control(control.action))
+    }
+
     pub fn focus_order(&self, page: Page) -> Vec<Focus> {
         let mut order: Vec<Focus> = Vec::with_capacity(self.controls.len() + 2);
         if self.search_field.is_some() {
@@ -1090,35 +1141,25 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
 
 fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let preview = m.preview_rect(96.0);
+    let narrow = m.width < 540.0;
+    let gap = 14.0;
+    // Tall enough for the largest style, so that the page stays still.
+    let preview = m.preview_rect(120.0);
     view.preview = Some(preview);
-    view.caption_in(
-        tf(
-            lang,
-            "Volume, brightness, battery, Wi-Fi, CPU, and memory indicators",
-            "Ses, parlaklık, pil, Wi-Fi, işlemci ve bellek göstergeleri",
-        ),
-        m.left,
-        preview.y + preview.height + 6.0,
-        m.width,
-    );
 
-    let y0 = preview.y + preview.height + 36.0;
-    view.caption_in(
+    let mut group = Group::new(
+        view,
+        m,
+        preview.y + preview.height + gap,
+        tf(lang, "Appearance", "Görünüm"),
+    );
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Indicator style", "Sistem göstergesi görünümü"),
+            tf(lang, "Style", "Stil"),
             state.overrides.indicator_style,
             lang,
         ),
-        m.left,
-        y0,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y0 + 22.0,
-        m.width,
-        CHOICE_HEIGHT,
+        (43.0, narrow, true),
         IndicatorStyle::ALL.map(|style| {
             let lbl = match style {
                 IndicatorStyle::Ring => tf(lang, "Ring", "Halka"),
@@ -1132,48 +1173,41 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-
-    let y1 = y0 + 78.0;
-    view.control(
+    group.switch(
         Action::SuppressNativeOsd,
-        Look::Switch {
-            on: state.suppress_native_osd,
-        },
-        Rect {
-            x: m.left,
-            y: y1,
-            width: m.width,
-            height: ROW_HEIGHT,
-        },
+        state.suppress_native_osd,
         tf(
             lang,
             "Hide Windows volume & brightness flyout",
             "Windows ses ve parlaklık kutusunu gizle",
-        ),
-    );
-    view.caption_in(
-        state.native_osd_status.clone().unwrap_or_else(|| {
-            tf(
-                lang,
-                "Works only on Windows 11 builds where it was checked",
-                "Yalnızca denendiği Windows 11 sürümlerinde çalışır",
-            )
-            .to_owned()
-        }),
-        m.left,
-        y1 + ROW_HEIGHT + 8.0,
-        m.width,
-    );
-    view.caption_in(
-        tf(
+        )
+        .to_owned(),
+        state.native_osd_status.as_deref().unwrap_or(tf(
             lang,
-            "The Windows flyout comes back if something fails or Islora closes",
-            "Bir hata olursa ya da Islora kapanırsa Windows'un kutusu geri gelir",
-        ),
-        m.left,
-        y1 + ROW_HEIGHT + 28.0,
-        m.width,
+            "Works only on Windows 11 builds where it was checked",
+            "Yalnızca denendiği Windows 11 sürümlerinde çalışır",
+        )),
     );
+    let mut y = group.y + gap;
+
+    let headings = [
+        tf(lang, "Sound and screen", "Ses ve ekran"),
+        tf(lang, "Connections", "Bağlantılar"),
+        tf(lang, "Device", "Cihaz"),
+    ];
+    for (part, heading) in headings.into_iter().enumerate() {
+        let mut group = Group::new(view, m, y, heading);
+        let first = part * NOTICES_PER_GROUP;
+        let notices: Vec<_> = (first..first + NOTICES_PER_GROUP)
+            .map(|index| {
+                let (setting, (en, tr)) = NOTICES[index];
+                let on = !state.notices_off.iter().any(|name| name == setting);
+                (Action::Notice(index), on, tf(lang, en, tr))
+            })
+            .collect();
+        group.switches(&notices);
+        y = group.y + gap;
+    }
 }
 
 /// Rows of settings that belong together, under a heading, from the top down.
@@ -1232,6 +1266,69 @@ impl<'a> Group<'a> {
         if let Some(control) = self.view.controls.last_mut() {
             control.detail = Some(detail.to_owned());
         }
+    }
+
+    /// The last control added takes effect only when `enabled`.
+    fn enable_last(&mut self, enabled: bool) {
+        if let Some(control) = self.view.controls.last_mut() {
+            control.enabled = enabled;
+        }
+    }
+
+    /// Short switches, two beside each other.
+    fn switches(&mut self, items: &[(Action, bool, &str)]) {
+        const COLUMNS: usize = 2;
+        const ROW: f32 = 36.0;
+        let width = self.m.width / COLUMNS as f32;
+        for pair in items.chunks(COLUMNS) {
+            let y = self.row(ROW);
+            for (column, (action, on, label)) in pair.iter().enumerate() {
+                let bounds = Rect {
+                    x: self.m.left + column as f32 * width,
+                    y,
+                    width,
+                    height: ROW,
+                };
+                self.view
+                    .control(*action, Look::Switch { on: *on }, bounds, *label);
+            }
+        }
+    }
+
+    /// A line of text on its own.
+    fn note(&mut self, text: &str) {
+        let y = self.row(SWITCH_ROW);
+        self.text(text, y, self.m.width - GROUP_INSET * 2.0, 0.65);
+    }
+
+    /// A line of text with a button at its end.
+    fn button(&mut self, text: &str, action: Action, label: &str) {
+        const WIDTH: f32 = 130.0;
+        let y = self.row(SWITCH_ROW);
+        self.text(text, y, self.m.width - GROUP_INSET * 2.0 - WIDTH - GAP, 1.0);
+        let bounds = Rect {
+            x: self.m.left + self.m.width - 8.0 - WIDTH,
+            y: y + (SWITCH_ROW - ROW_CHOICE) / 2.0,
+            width: WIDTH,
+            height: ROW_CHOICE,
+        };
+        self.view.control(action, Look::Button, bounds, label);
+    }
+
+    fn text(&mut self, text: &str, y: f32, width: f32, opacity: f32) {
+        self.view.labels.push(Label {
+            text: text.to_owned(),
+            bounds: Rect {
+                x: self.m.left + GROUP_INSET,
+                y,
+                width,
+                height: SWITCH_ROW,
+            },
+            size: 13.5,
+            bold: false,
+            opacity,
+            centered: false,
+        });
     }
 
     /// A name with its choices beside it, or below it when `stacked`.
@@ -1642,113 +1739,85 @@ pub fn layout_note_in(layout: TaskLayout, lang: Language) -> &'static str {
 
 fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    const COLUMNS: usize = 3;
-    let col_w = (m.width - GAP * (COLUMNS - 1) as f32) / COLUMNS as f32;
-    let rows = NOTICES.len().div_ceil(COLUMNS);
-    for (index, (setting, (en, tr))) in NOTICES.into_iter().enumerate() {
-        let column = index / rows;
-        let row = index % rows;
-        let bounds = Rect {
-            x: m.left + column as f32 * (col_w + GAP),
-            y: TOP + row as f32 * 40.0,
-            width: col_w,
-            height: 34.0,
-        };
-        let on = !state.notices_off.iter().any(|name| name == setting);
-        view.control(
-            Action::Notice(index),
-            Look::Switch { on },
-            bounds,
-            tf(lang, en, tr),
-        );
-    }
-
-    let half = (m.width - GAP) / 2.0;
-    let y0 = TOP + rows as f32 * 40.0 + 8.0;
-    view.control(
-        Action::WindowsNotifications,
-        Look::Switch {
-            on: state.windows_notifications,
-        },
-        Rect {
-            x: m.left,
-            y: y0,
-            width: half,
-            height: 40.0,
-        },
+    let shown = state.windows_notifications;
+    let mut group = Group::new(
+        view,
+        m,
+        TOP,
         tf(lang, "Windows notifications", "Windows bildirimleri"),
     );
-    view.control(
-        Action::SuppressNativeToast,
-        Look::Switch {
-            on: state.suppress_native_toast,
-        },
-        Rect {
-            x: m.left + half + GAP,
-            y: y0,
-            width: half,
-            height: 40.0,
-        },
-        tf(lang, "Hide Windows banners", "Windows kartlarını gizle"),
+    group.switch(
+        Action::WindowsNotifications,
+        shown,
+        tf(lang, "Show in the island", "Adada göster").to_owned(),
+        state.notification_note.unwrap_or(tf(
+            lang,
+            "Click one to open it. Right-click it to mute its app.",
+            "Tıklayınca açılır. Sağ tıklayınca uygulamasını susturabilirsin.",
+        )),
     );
-    let y1 = y0 + 46.0;
-    view.control(
-        Action::FocusHidesNotifications,
-        Look::Switch {
-            on: state.focus_hides_notifications,
-        },
-        Rect {
-            x: m.left,
-            y: y1,
-            width: m.width,
-            height: 40.0,
-        },
+    group.switch(
+        Action::SuppressNativeToast,
+        state.suppress_native_toast,
         tf(
             lang,
-            "Hide during Focus / Do not disturb",
-            "Odak / Rahats\u{131}z etmeyin a\u{e7}\u{131}kken gizle",
-        ),
-    );
-    let mut note_y = y1 + 48.0;
-    if state.muted_app_count > 0 {
-        let label = if state.confirm_action == Some(Action::ClearMutedApps) {
-            format!(
-                "{} ({})",
-                tf(lang, "Confirm clear", "Sıfırlamayı onayla"),
-                state.muted_app_count
-            )
-        } else {
-            format!(
-                "{} ({})",
-                tf(lang, "Clear muted apps", "Sessiz uygulamaları sıfırla"),
-                state.muted_app_count
-            )
-        };
-        view.control(
-            Action::ClearMutedApps,
-            Look::Button,
-            Rect {
-                x: m.left,
-                y: note_y,
-                width: 230.0,
-                height: 34.0,
-            },
-            label,
-        );
-        note_y += 40.0;
-    }
-    view.caption_in(
-        state.notification_note.unwrap_or_else(|| {
+            "Hide Windows' own banners",
+            "Windows'un kendi kartlarını gizle",
+        )
+        .to_owned(),
+        if shown {
             tf(
                 lang,
-                "Right-click a notice to mute its app from the menu \u{b7} Banner hiding works without DND and restores on exit",
-                "Bildirimde sa\u{11f} t\u{131}k: men\u{fc}den uygulamay\u{131} sustur \u{b7} Kart gizleme DND a\u{e7}madan \u{e7}al\u{131}\u{15f}\u{131}r, \u{e7}\u{131}k\u{131}nca geri d\u{f6}ner",
+                "So nothing shows twice. They come back when Islora closes.",
+                "Aynı bildirim iki kez çıkmaz. Islora kapanınca kartlar geri gelir.",
             )
-        }),
-        m.left,
-        note_y,
-        m.width,
+        } else {
+            tf(
+                lang,
+                "Only used while notifications show in the island.",
+                "Yalnızca bildirimler adada gösterilirken kullanılır.",
+            )
+        },
     );
+    group.enable_last(shown);
+    group.switch(
+        Action::FocusHidesNotifications,
+        state.focus_hides_notifications,
+        tf(
+            lang,
+            "Hide during Focus and Do not disturb",
+            "Odak ve Rahatsız Etmeyin açıkken gizle",
+        )
+        .to_owned(),
+        tf(
+            lang,
+            "Indicators such as volume and battery still show.",
+            "Ses ve pil gibi göstergeler yine görünür.",
+        ),
+    );
+    let y = group.y + 14.0;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Muted apps", "Susturulan uygulamalar"));
+    let count = state.muted_app_count;
+    if count == 0 {
+        group.note(tf(
+            lang,
+            "None. Right-click a notification to mute its app.",
+            "Yok. Bir bildirime sağ tıklayıp uygulamasını susturabilirsin.",
+        ));
+    } else {
+        let muted = match (lang, count) {
+            (Language::English, 1) => "1 app is muted".to_owned(),
+            (Language::English, _) => format!("{count} apps are muted"),
+            (Language::Turkish, _) => format!("{count} uygulama susturuldu"),
+        };
+        let clear = if state.confirm_action == Some(Action::ClearMutedApps) {
+            tf(lang, "Confirm", "Onayla")
+        } else {
+            tf(lang, "Unmute all", "Listeyi temizle")
+        };
+        group.button(&muted, Action::ClearMutedApps, clear);
+    }
 }
 
 fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
@@ -2476,7 +2545,7 @@ mod tests {
                         "{page:?} ({width}x{height}) {rect:?}"
                     );
                     assert!(
-                        rect.y >= 0.0 && rect.y + rect.height <= height,
+                        rect.y >= 0.0 && rect.y + rect.height <= height + view.body.max,
                         "{page:?} ({width}x{height}) {rect:?}"
                     );
                     for other in &rects[index + 1..] {
@@ -2663,7 +2732,8 @@ mod tests {
             (WINDOW_WIDTH, WINDOW_HEIGHT),
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
         ] {
-            for page in Page::ALL {
+            let long = [Page::SystemIndicators];
+            for page in Page::ALL.into_iter().filter(|page| !long.contains(page)) {
                 let view = view_scrolled(&state(page), width, height, 500.0);
                 assert_eq!(view.body.max, 0.0, "{page:?} {width}x{height}");
                 assert_eq!(view, view_in(&state(page), width, height));
@@ -2759,19 +2829,22 @@ mod tests {
     }
 
     #[test]
-    fn every_music_row_is_inside_a_card() {
-        for (width, height) in [
-            (WINDOW_WIDTH, WINDOW_HEIGHT),
-            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-        ] {
-            let view = view_in(&state(Page::MusicPlayer), width, height);
-            assert_eq!(view.cards.len(), 3);
-            let below_preview = view.preview.map(|r| r.y + r.height).unwrap();
-            for control in &view.controls {
+    fn every_row_is_inside_a_card() {
+        let pages = [
+            (Page::MusicPlayer, 3),
+            (Page::SystemIndicators, 4),
+            (Page::SystemNotifications, 2),
+        ];
+        for ((page, cards), (width, height)) in pages.into_iter().flat_map(|page| {
+            [
+                (page, (WINDOW_WIDTH, WINDOW_HEIGHT)),
+                (page, (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
+            ]
+        }) {
+            let view = view_in(&state(page), width, height);
+            assert_eq!(view.cards.len(), cards);
+            for control in &view.controls[view.body.controls.clone()] {
                 let r = control.bounds;
-                if r.x < view.sidebar_width || r.y < below_preview {
-                    continue;
-                }
                 assert!(
                     view.cards.iter().any(|card| r.x >= card.x
                         && r.y >= card.y
@@ -2865,7 +2938,7 @@ mod tests {
 
     #[test]
     fn a_turned_off_notice_shows_as_off() {
-        let mut current = state(Page::SystemNotifications);
+        let mut current = state(Page::SystemIndicators);
         current.notices_off = vec![
             "wifi".to_owned(),
             "volume".to_owned(),
@@ -2897,12 +2970,94 @@ mod tests {
     }
 
     #[test]
+    fn the_indicators_page_has_every_notice_once() {
+        assert_eq!(NOTICES.len() % NOTICES_PER_GROUP, 0);
+        let view = view(&state(Page::SystemIndicators));
+        for (index, (setting, _)) in NOTICES.iter().enumerate() {
+            let shown = view
+                .controls
+                .iter()
+                .filter(|control| control.action == Action::Notice(index));
+            assert_eq!(shown.count(), 1, "{setting}");
+        }
+    }
+
+    #[test]
+    fn banners_can_only_be_hidden_while_the_island_shows_them() {
+        let mut current = state(Page::SystemNotifications);
+        for shown in [false, true] {
+            current.windows_notifications = shown;
+            let view = view(&current);
+            let enabled = |action| {
+                view.controls
+                    .iter()
+                    .find(|control| control.action == action)
+                    .unwrap()
+                    .enabled
+            };
+            assert_eq!(enabled(Action::SuppressNativeToast), shown);
+            assert!(enabled(Action::WindowsNotifications));
+            // It holds back Islora's own update notice too.
+            assert!(enabled(Action::FocusHidesNotifications));
+        }
+    }
+
+    #[test]
+    fn muted_apps_have_a_button_only_when_there_are_any() {
+        let mut current = state(Page::SystemNotifications);
+        for (count, button) in [(0, false), (3, true)] {
+            current.muted_app_count = count;
+            let view = view(&current);
+            let found = view.bounds_of(Action::ClearMutedApps).is_some();
+            assert_eq!(found, button);
+        }
+    }
+
+    #[test]
+    fn a_search_result_without_effect_leads_to_what_it_depends_on() {
+        let mut current = state(Page::SystemNotifications);
+        current.muted_app_count = 0;
+        let notices = view(&current);
+        assert_eq!(
+            notices.focus_for_key("suppress_native_toast"),
+            Some(Focus::Control(Action::WindowsNotifications))
+        );
+        assert_eq!(
+            notices.focus_for_key("muted_apps"),
+            Some(Focus::Control(Action::FocusHidesNotifications))
+        );
+        let mut music = state(Page::MusicPlayer);
+        music.sound_wave = false;
+        assert_eq!(
+            view(&music).focus_for_key("wave_pattern"),
+            Some(Focus::Control(Action::SoundWave))
+        );
+    }
+
+    #[test]
+    fn every_search_result_leads_to_its_setting() {
+        for entry in island_core::settings_search::ENTRIES {
+            let mut current = state(Page::from_section(entry.section));
+            current.windows_notifications = true;
+            current.import_preview = None;
+            let view = view(&current);
+            let focus = view.focus_for_key(entry.key);
+            assert!(focus.is_some(), "{}", entry.key);
+            assert!(
+                view.focus_order(current.page).contains(&focus.unwrap()),
+                "{}",
+                entry.key
+            );
+        }
+    }
+
+    #[test]
     fn n2_notice_labels_follow_the_settings_language() {
         let screenshot = NOTICES
             .iter()
             .position(|(setting, _)| *setting == "screenshot")
             .unwrap();
-        let mut current = state(Page::SystemNotifications);
+        let mut current = state(Page::SystemIndicators);
         for (language, expected) in [
             (Language::English, "Screenshot"),
             (Language::Turkish, "Ekran g\u{f6}r\u{fc}nt\u{fc}s\u{fc}"),
@@ -3017,8 +3172,9 @@ mod tests {
                         !control.label.trim().is_empty(),
                         "every control must expose a non-empty accessible label on {page:?}"
                     );
-                    assert!(
+                    assert_eq!(
                         order.contains(&Focus::Control(control.action)),
+                        control.enabled,
                         "control {:?} on {page:?} ({width}x{height}) must be keyboard reachable",
                         control.action
                     );

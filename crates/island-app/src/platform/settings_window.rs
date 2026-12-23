@@ -195,6 +195,7 @@ fn system_uses_dark_theme() -> bool {
 }
 
 const ICON_MUSIC: &str = "\u{E8D6}";
+const ICON_VOLUME: &str = "\u{E767}";
 
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 /// The address box, whose keys the message loop has to look at first.
@@ -916,6 +917,27 @@ impl SettingsWindow {
     pub fn leave_search_focus(&mut self) {
         self.focus = None;
         self.take_focus();
+        self.repaint();
+    }
+
+    /// Brings the setting a search found into view and puts the keyboard on it.
+    pub fn show_setting(&mut self, key: &str) {
+        let Some(focus) = self.view.focus_for_key(key) else {
+            return;
+        };
+        self.scroll_to(self.view.offset_for(focus));
+        if !self.view.focus_order(self.state.page).contains(&focus) {
+            return;
+        }
+        self.focus = Some(focus);
+        self.ring = true;
+        if focus == Focus::Address {
+            unsafe {
+                let _ = SetFocus(Some(self.address));
+            }
+        }
+        self.sync_uia();
+        self.uia.notify_focus_changed();
         self.repaint();
     }
 
@@ -1732,8 +1754,8 @@ impl Canvas<'_> {
                 let Some(detail) = &control.detail else {
                     painting
                         .colored
-                        .push(text(label, 13.5, false, 1.0, Align::Leading));
-                    self.switch(painting, bounds, on);
+                        .push(text(label, 13.5, false, strength, Align::Leading));
+                    self.switch(painting, bounds, on, strength);
                     return;
                 };
                 let line = |top: f32, height: f32| Bounds {
@@ -1743,11 +1765,11 @@ impl Canvas<'_> {
                 };
                 painting
                     .colored
-                    .push(text(line(4.0, 20.0), 13.5, false, 1.0, Align::Leading));
+                    .push(text(line(4.0, 20.0), 13.5, false, strength, Align::Leading));
                 let (mut below, rgb) = text(line(22.0, 17.0), 12.0, false, 0.65, Align::Leading);
                 below.text = detail;
                 painting.colored.push((below, rgb));
-                self.switch(painting, bounds, on);
+                self.switch(painting, bounds, on, strength);
             }
             Look::Button => {
                 let wash = if hovered { 0.17 } else { 0.11 };
@@ -1784,7 +1806,8 @@ impl Canvas<'_> {
         }
     }
 
-    fn switch(&self, painting: &mut Painting<'_>, row: Bounds, on: bool) {
+    fn switch(&self, painting: &mut Painting<'_>, row: Bounds, on: bool, strength: f32) {
+        let faded = |[r, g, b, a]: [f32; 4]| [r, g, b, a * strength];
         let scale = self.scale;
         let (width, height, knob) = (36.0 * scale, 20.0 * scale, 14.0 * scale);
         let track = Bounds {
@@ -1796,11 +1819,11 @@ impl Canvas<'_> {
         painting.shapes.push(ShapeRun {
             bounds: track,
             radius: height / 2.0,
-            fill: if on {
+            fill: faded(if on {
                 self.palette.accent
             } else {
                 self.palette.switch_off
-            },
+            }),
             border: None,
         });
         let gap = (height - knob) / 2.0;
@@ -1817,7 +1840,7 @@ impl Canvas<'_> {
                 height: knob,
             },
             radius: knob / 2.0,
-            fill: self.palette.knob,
+            fill: faded(self.palette.knob),
             border: None,
         });
     }
@@ -1847,7 +1870,7 @@ impl Canvas<'_> {
             [0.204, 0.314, 0.486, 1.0],
         ));
         // Something behind the island, which glass lets through.
-        if shown.page != Page::MusicPlayer {
+        if matches!(shown.page, Page::Appearance | Page::Activities) {
             painting.shapes.push(plain(
                 place(40.0, 26.0, 60.0, 60.0),
                 30.0,
@@ -1991,6 +2014,18 @@ impl Canvas<'_> {
                     } else {
                         painting.texts.push(run);
                     }
+                }
+                Mark::Panel {
+                    at: spot,
+                    radius,
+                    fill: [r, g, b, a],
+                } => {
+                    painting.shapes.push(ShapeRun {
+                        bounds: place(spot.x, spot.y, spot.width, spot.height),
+                        radius: radius * scale,
+                        fill: [*r, *g, *b, a * opacity],
+                        border: None,
+                    });
                 }
                 Mark::Bar {
                     at: spot,
@@ -2143,6 +2178,12 @@ enum Mark {
         radius: f32,
         width: f32,
         fraction: f32,
+    },
+    /// A part of the shape in a colour of its own.
+    Panel {
+        at: Rect,
+        radius: f32,
+        fill: [f32; 4],
     },
     /// Light along the edge of the shape, as far as the send got.
     Edge { fraction: f32 },
@@ -2488,6 +2529,69 @@ fn card_marks(state: &SettingsState) -> Vec<Mark> {
     marks
 }
 
+/// How far the volume of the sample indicator is up.
+const SAMPLE_LEVEL: f32 = 0.64;
+
+/// A volume indicator in the chosen style, laid out as on the island.
+fn indicator_marks(state: &SettingsState) -> Vec<Mark> {
+    use crate::render::tokens::{INDICATOR_TRACK, PRIMARY, SURFACE};
+    let style = state.preferences.indicator_style;
+    let layout = style.level_layout();
+    let panel = |at: Rect, radius: f32, [r, g, b]: [f32; 3]| Mark::Panel {
+        at,
+        radius,
+        fill: [r, g, b, 1.0],
+    };
+    let mut value = Mark::text(
+        crate::i18n::tf(state.language, "64%", "%64"),
+        layout.value,
+        15.0,
+        true,
+    );
+    if let Mark::Text { centered, .. } = &mut value {
+        *centered = true;
+    }
+    let bar = layout.progress;
+    let mut marks = Vec::new();
+    if style == island_core::presentation::IndicatorStyle::Ring {
+        marks.push(Mark::Ring {
+            x: bar.x + bar.width / 2.0,
+            y: bar.y + bar.height / 2.0,
+            radius: 9.0,
+            width: 3.0,
+            fraction: SAMPLE_LEVEL,
+        });
+    } else {
+        marks.push(panel(layout.icon, 11.0, SURFACE));
+        marks.push(panel(bar, bar.height / 2.0, INDICATOR_TRACK));
+        let filled = Rect {
+            width: bar.width * SAMPLE_LEVEL,
+            ..bar
+        };
+        marks.push(panel(filled, bar.height / 2.0, PRIMARY));
+        let lang = state.language;
+        marks.push(Mark::text(
+            crate::i18n::tf(lang, "Volume", "Ses"),
+            layout.title,
+            14.0,
+            true,
+        ));
+        let mut detail = Mark::text(
+            crate::i18n::tf(lang, "Speakers", "Hoparlör"),
+            layout.detail,
+            11.0,
+            false,
+        );
+        if let Mark::Text { opacity, .. } = &mut detail {
+            *opacity = 0.65;
+        }
+        marks.push(detail);
+    }
+    marks.push(Mark::icon(ICON_VOLUME, layout.icon, 18.0));
+    marks.push(value);
+    marks
+}
+
 /// The shapes of the preview on a page, for the choices in `state`.
 fn preview_shapes(state: &SettingsState, scene_width: f32) -> Vec<Shape> {
     if scene_width <= 0.0 {
@@ -2505,7 +2609,17 @@ fn preview_shapes(state: &SettingsState, scene_width: f32) -> Vec<Shape> {
     };
     match state.page {
         // The look on its own: music playing in the pill.
-        Page::Appearance | Page::SystemIndicators | Page::MusicPlayer => vec![pill(
+        Page::SystemIndicators => {
+            let pill = state.preferences.indicator_style.level_layout().pill;
+            vec![dress.shape(
+                Part::Pill,
+                (scene_width - pill.width) / 2.0,
+                (pill.width, pill.height),
+                (pill.radius, 16.0),
+                indicator_marks(state),
+            )]
+        }
+        Page::Appearance | Page::MusicPlayer => vec![pill(
             (scene_width - PILL_WIDTH) / 2.0,
             music_marks(state, false),
         )],
@@ -2724,7 +2838,8 @@ mod screenshot_tests {
             (client_width * scale).round() as u32,
             (client_height * scale).round() as u32,
             palette.background,
-            &[(&painting, 0.0, 0.0), (&body, 0.0, 0.0)],
+            // Nothing clips here, so the title goes on top of the page.
+            &[(&body, 0.0, 0.0), (&painting, 0.0, 0.0)],
             &out,
         )
         .expect("render settings screenshot");
