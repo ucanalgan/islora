@@ -1,8 +1,10 @@
 use std::mem::size_of;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use island_core::layout::{BUBBLE_GAP, NOTCH_SHOULDER, WavePattern, WaveShape, WaveStyle};
+use island_core::layout::{
+    BUBBLE_GAP, NOTCH_SHOULDER, WINDOW_HEIGHT, WINDOW_WIDTH, WavePattern, WaveShape, WaveStyle,
+};
 use island_core::{Bubble, Frame, IslandStyle, Kind, Material, Millis, Pill, Presentation};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
@@ -35,10 +37,11 @@ use windows::core::{Interface, Ref, Result, h, implement};
 use windows_numerics::{Vector2, Vector3};
 
 use super::glass;
+use super::liquid::{Liquid, Rounded};
 use super::scene::{ClockText, CompactFit, Scene, WAVE_RESERVED, bubble_painting};
 use super::spring::{
-    CALM, LIVELY, SOFT, Spring, fade, jump_scalar, spring_scalar, spring_vector2, spring_vector3,
-    trailing,
+    CALM, LIVELY, SOFT, Spring, fade, jump_scalar, perceived, spring_scalar, spring_vector2,
+    spring_vector3, trailing,
 };
 use super::text::Painter;
 
@@ -57,6 +60,11 @@ const EMERGE_FADE: Duration = Duration::from_millis(150);
 const LEAVE_FADE: Duration = Duration::from_millis(240);
 const LEAVE_DELAY: Duration = Duration::from_millis(60);
 const LEAVE_SCALE: f32 = 0.92;
+/// On liquid glass the content comes once the drop has spread, and is gone before
+/// it draws together.
+const CONTENT_ON_GLASS_DELAY: Duration = Duration::from_millis(340);
+const CONTENT_ON_GLASS_FADE: Duration = Duration::from_millis(260);
+const CONTENT_OFF_GLASS_FADE: Duration = Duration::from_millis(90);
 /// The dip the island gives under a click, as a pressed thing would.
 const PRESS_SCALE: f32 = 0.97;
 const PRESS_TIME: Duration = Duration::from_millis(280);
@@ -634,6 +642,50 @@ const RIM_NOTCH: [(f32, Color); 2] = [
 ];
 const RIM_WIDTH: f32 = 1.2;
 
+/// After the liquid glass had to stop this often in a row, the plain glass stays
+/// for a while.
+const LIQUID_TRIES: u32 = 3;
+const LIQUID_REST: Duration = Duration::from_secs(60);
+
+fn after_liquid_stop(stops: u32, has_worked: bool, now: Instant) -> (u32, Option<Instant>) {
+    // One that never got going would not do so a moment later either.
+    if !has_worked || stops + 1 >= LIQUID_TRIES {
+        (0, Some(now + LIQUID_REST))
+    } else {
+        (stops + 1, None)
+    }
+}
+
+#[cfg(test)]
+mod liquid_retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_glass_that_never_worked_rests_at_once() {
+        let now = Instant::now();
+        assert_eq!(
+            after_liquid_stop(0, false, now),
+            (0, Some(now + LIQUID_REST))
+        );
+    }
+
+    #[test]
+    fn a_glass_that_worked_is_tried_again_then_rests() {
+        let now = Instant::now();
+        let mut stops = 0;
+        for count in 1..LIQUID_TRIES {
+            let (next, rest) = after_liquid_stop(stops, true, now);
+            assert_eq!(next, count);
+            assert_eq!(rest, None);
+            stops = next;
+        }
+        assert_eq!(
+            after_liquid_stop(stops, true, now),
+            (0, Some(now + LIQUID_REST))
+        );
+    }
+}
+
 /// The compositor needs a dispatcher queue on the thread that creates it.
 pub fn create_dispatcher_queue() -> Result<DispatcherQueueController> {
     let options = DispatcherQueueOptions {
@@ -768,6 +820,15 @@ fn frost(
     visual.SetClip(&compositor.CreateGeometricClipWithGeometry(shape)?)?;
     visual.SetIsVisible(false)?;
     Ok(visual)
+}
+
+/// A bubble before it comes out of the pill, and after it went back in.
+fn nothing_at(left: f32, top: f32) -> Rounded {
+    Rounded {
+        left,
+        top,
+        ..Rounded::default()
+    }
 }
 
 /// A sprite showing painted content. Two exist so a change can cross-fade.
@@ -1249,8 +1310,14 @@ pub struct Renderer {
     surfaces: Surfaces,
     material: Material,
     material_dirty: bool,
+    /// Runs while the material is liquid and the screen can be read.
+    liquid: Option<Liquid>,
+    liquid_stops: u32,
+    liquid_rest: Option<Instant>,
     /// Left and right curve of a notch.
     shoulders: [SpriteVisual; 2],
+    /// What stands on the pill and in the bubble, each as a whole.
+    contents: [ContainerVisual; 2],
     /// Carries everything drawn on the pill, so it can slide with it.
     moving: ContainerVisual,
     bubble: BubbleShape,
@@ -1410,7 +1477,11 @@ impl Renderer {
             surfaces,
             material: Material::Black,
             material_dirty: false,
+            liquid: None,
+            liquid_stops: 0,
+            liquid_rest: None,
             shoulders,
+            contents: [content, bubble_content],
             moving,
             bubble,
             layers,
@@ -1439,7 +1510,16 @@ impl Renderer {
         self.window_width = window_width;
         self.fitted = None;
         self.scene = None;
-        self.dress_surfaces(self.material)?;
+        // A new scale or another screen takes a new swap chain and device.
+        self.liquid_stops = 0;
+        self.liquid_rest = None;
+        let had_liquid = self.liquid.is_some();
+        self.ready_liquid(self.material, true);
+        if had_liquid {
+            self.restore_content_without_liquid()?;
+        }
+        self.set_host_backdrop(self.worn(self.material))?;
+        self.dress_surfaces(self.worn(self.material))?;
         self.snap_to_hidden()
     }
 
@@ -1449,14 +1529,27 @@ impl Renderer {
         if material == self.material && !self.material_dirty {
             return Ok(());
         }
-        self.set_host_backdrop(material)?;
-        if let Err(error) = self.dress_surfaces(material) {
-            let backdrop = self.set_host_backdrop(self.material);
-            let surfaces = self.dress_surfaces(self.material);
-            let restored = backdrop.and(surfaces);
+        let had_liquid = self.liquid.is_some();
+        self.ready_liquid(material, false);
+        let dressed = self
+            .set_host_backdrop(self.worn(material))
+            .and_then(|()| self.dress_surfaces(self.worn(material)))
+            .and_then(|()| {
+                if had_liquid || self.material == Material::Liquid || self.material_dirty {
+                    self.restore_content_without_liquid()
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(error) = dressed {
+            self.ready_liquid(self.material, false);
+            let backdrop = self.set_host_backdrop(self.worn(self.material));
+            let surfaces = self.dress_surfaces(self.worn(self.material));
+            let content = self.restore_content_without_liquid();
+            let restored = backdrop.and(surfaces).and(content);
             self.material_dirty = restored.is_err();
+            self.scene = None;
             if let Err(restore_error) = restored {
-                self.scene = None;
                 eprintln!("material restore failed: {restore_error}");
             }
             return Err(error);
@@ -1465,6 +1558,164 @@ impl Renderer {
         self.material_dirty = false;
         self.scene = None;
         Ok(())
+    }
+
+    /// What the island is dressed in: where the liquid glass cannot run, the
+    /// plain one stands in for it.
+    fn worn(&self, material: Material) -> Material {
+        if material == Material::Liquid && self.liquid.is_none() {
+            Material::Glass
+        } else {
+            material
+        }
+    }
+
+    /// Starts or ends the liquid glass, as `material` asks. A failure is no error:
+    /// it leaves the plain glass on, and is tried again later.
+    fn ready_liquid(&mut self, material: Material, afresh: bool) {
+        if afresh || material != Material::Liquid {
+            self.liquid = None;
+        }
+        let resting = self.liquid_rest.is_some_and(|until| Instant::now() < until);
+        if material != Material::Liquid || self.liquid.is_some() || resting {
+            return;
+        }
+        let size = (
+            (WINDOW_WIDTH * self.scale).round() as u32,
+            (WINDOW_HEIGHT * self.scale).round() as u32,
+        );
+        let shoulder = match self.style {
+            IslandStyle::Island => 0.0,
+            IslandStyle::Notch => NOTCH_SHOULDER * self.scale,
+        };
+        match Liquid::start(self.hwnd, &self.compositor, size, self.scale, shoulder) {
+            Ok(liquid) => {
+                self.liquid = Some(liquid);
+                self.tell_liquid();
+            }
+            Err(error) => {
+                eprintln!("liquid glass did not start: {error}");
+                self.liquid_rest = Some(Instant::now() + LIQUID_REST);
+            }
+        }
+    }
+
+    /// Puts a glass that has just started where the island is now.
+    fn tell_liquid(&self) {
+        let (Some(liquid), Some(pill)) = (&self.liquid, self.pill) else {
+            return;
+        };
+        liquid.set_shown(pill != self.pill_for(Presentation::Hidden), self.hwnd);
+        liquid.move_pill(self.pill_shape(pill), None);
+        if let Some((left, _)) = self.bubble.spot.filter(|_| self.has_bubble()) {
+            liquid.move_bubble(self.bubble_shape(left, pill), None, None);
+        }
+    }
+
+    /// Keeps the glass right under the island after its window was raised.
+    pub fn raise_glass(&self) {
+        if let Some(liquid) = &self.liquid {
+            liquid.follow(self.hwnd);
+        }
+    }
+
+    /// The liquid glass `id` has left the screen.
+    pub fn liquid_rests(&self, id: usize) {
+        if let Some(liquid) = self.liquid.as_ref().filter(|liquid| liquid.id == id)
+            && self.pill == Some(self.pill_for(Presentation::Hidden))
+        {
+            liquid.put_away();
+        }
+    }
+
+    /// The liquid glass `id` is on its way in, and the content comes after it.
+    pub fn liquid_arrives(&self, id: usize) -> Result<()> {
+        let ours = self.liquid.as_ref().is_some_and(|liquid| liquid.id == id);
+        if ours && self.pill != Some(self.pill_for(Presentation::Hidden)) {
+            self.fade_content(true)?;
+        }
+        Ok(())
+    }
+
+    /// With liquid glass the island is not faded in and out as one: the glass comes
+    /// and goes by itself, and what stands on it waits for it to be there.
+    fn fade_content(&self, shown: bool) -> Result<()> {
+        let (opacity, time, delay) = if shown {
+            (1.0, CONTENT_ON_GLASS_FADE, CONTENT_ON_GLASS_DELAY)
+        } else {
+            (0.0, CONTENT_OFF_GLASS_FADE, Duration::ZERO)
+        };
+        for visual in &self.contents {
+            fade(&self.compositor, visual, opacity, time, delay)?;
+        }
+        Ok(())
+    }
+
+    /// The liquid glass `id` has stopped by itself. Returns whether that changed
+    /// what the island looks like.
+    pub fn liquid_stopped(&mut self, id: usize) -> Result<bool> {
+        let Some(stopped) = self.liquid.as_ref().filter(|liquid| liquid.id == id) else {
+            return Ok(false);
+        };
+        (self.liquid_stops, self.liquid_rest) =
+            after_liquid_stop(self.liquid_stops, stopped.has_worked(), Instant::now());
+        self.redress_liquid(true)?;
+        Ok(true)
+    }
+
+    fn redress_liquid(&mut self, afresh: bool) -> Result<()> {
+        self.ready_liquid(self.material, afresh);
+        let content = self.restore_content_without_liquid();
+        self.set_host_backdrop(self.worn(self.material))?;
+        self.dress_surfaces(self.worn(self.material))?;
+        self.scene = None;
+        content
+    }
+
+    fn restore_content_without_liquid(&self) -> Result<()> {
+        if self.liquid.is_none()
+            && self
+                .pill
+                .is_some_and(|pill| pill != self.pill_for(Presentation::Hidden))
+        {
+            // Nobody else would bring the content back that waited for the glass.
+            for visual in &self.contents {
+                fade(&self.compositor, visual, 1.0, FADE_IN, Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The pill as the glass is told of it: its place on the window.
+    fn pill_shape(&self, pill: Pill) -> Rounded {
+        let (offset, shape) = self.outline(pill);
+        let slide = if self.has_bubble() {
+            self.bubble_shift()
+        } else {
+            0.0
+        };
+        Rounded {
+            left: offset.X - slide,
+            top: offset.Y,
+            width: shape.width,
+            height: shape.height,
+            radius: shape.radius,
+        }
+    }
+
+    fn bubble_shape(&self, left: f32, pill: Pill) -> Rounded {
+        let size = Pill::BUBBLE.scaled(self.scale);
+        let (top, shape) = match self.style {
+            IslandStyle::Island => (self.style.bubble_top(self.scale, pill, size), size),
+            IslandStyle::Notch => size.as_notch(size.height),
+        };
+        Rounded {
+            left,
+            top,
+            width: shape.width,
+            height: shape.height,
+            radius: shape.radius,
+        }
     }
 
     fn set_host_backdrop(&self, material: Material) -> Result<()> {
@@ -1481,6 +1732,8 @@ impl Renderer {
 
     fn dress_surfaces(&self, material: Material) -> Result<()> {
         let glass = material == Material::Glass;
+        // Liquid glass draws every shape itself.
+        let liquid = material == Material::Liquid;
         let surfaces = &self.surfaces;
         for visual in &surfaces.frost {
             visual.SetIsVisible(glass)?;
@@ -1490,7 +1743,9 @@ impl Renderer {
             IslandStyle::Notch => &surfaces.rim_notch,
         };
         for shape in &surfaces.shapes {
-            if glass {
+            if liquid {
+                shape.SetFillBrush(None::<&CompositionBrush>)?;
+            } else if glass {
                 shape.SetFillBrush(&surfaces.tint)?;
             } else {
                 shape.SetFillBrush(&surfaces.black)?;
@@ -1503,6 +1758,7 @@ impl Renderer {
         let size = NOTCH_SHOULDER * self.scale;
         for (index, (visual, center_x)) in self.shoulders.iter().zip([0.0, 1.0]).enumerate() {
             surfaces.shoulder_tint[index].SetIsVisible(glass)?;
+            visual.SetIsVisible(self.style == IslandStyle::Notch && !liquid)?;
             if glass {
                 visual.SetBrush(&surfaces.glass)?;
                 visual.SetClip(&shoulder_clip(&self.compositor, size, center_x)?)?;
@@ -1515,7 +1771,7 @@ impl Renderer {
     }
 
     fn shows_shoulders(&self) -> bool {
-        self.style == IslandStyle::Notch
+        self.style == IslandStyle::Notch && self.worn(self.material) != Material::Liquid
     }
 
     pub fn painter(&self) -> &Painter {
@@ -1554,9 +1810,15 @@ impl Renderer {
     }
 
     pub fn set_style(&mut self, style: IslandStyle) -> Result<()> {
+        let changed = self.style != style;
         self.style = style;
         self.scene = None;
-        self.dress_surfaces(self.material)?;
+        let had_liquid = self.liquid.is_some();
+        self.ready_liquid(self.material, changed);
+        if had_liquid {
+            self.restore_content_without_liquid()?;
+        }
+        self.dress_surfaces(self.worn(self.material))?;
         self.snap_to_hidden()
     }
 
@@ -1654,6 +1916,11 @@ impl Renderer {
         })?;
         self.geometry.SetOffset(offset)?;
         self.pill = Some(pill);
+        if let Some(liquid) = &self.liquid {
+            liquid.move_pill(self.pill_shape(pill), None);
+            liquid.move_bubble(Rounded::default(), None, None);
+            liquid.set_shown(false, self.hwnd);
+        }
 
         let size = NOTCH_SHOULDER * self.scale;
         for (visual, x) in self
@@ -1703,6 +1970,9 @@ impl Renderer {
 
     /// Gives way a little under a click, which makes it feel like a real object.
     pub fn press(&self) -> Result<()> {
+        if let Some(liquid) = &self.liquid {
+            liquid.press();
+        }
         if super::spring::reduced_motion() {
             return Ok(());
         }
@@ -1728,6 +1998,9 @@ impl Renderer {
 
     /// A small hop when something finished, such as files reaching a phone.
     pub fn bounce(&self) -> Result<()> {
+        if let Some(liquid) = &self.liquid {
+            liquid.cheer();
+        }
         if super::spring::reduced_motion() {
             return Ok(());
         }
@@ -1871,29 +2144,59 @@ impl Renderer {
 
         let was_gone = self.pill == Some(self.pill_for(Presentation::Hidden));
         if !hidden && was_gone {
-            fade(
-                &self.compositor,
-                &self.root,
-                1.0,
-                EMERGE_FADE,
-                Duration::ZERO,
-            )?;
-            spring_vector3(
-                &self.compositor,
-                &self.root,
-                h!("Scale"),
-                (1.0, 1.0, 1.0),
-                LIVELY,
-            )?;
+            if self.material == Material::Liquid && self.liquid.is_none() {
+                self.redress_liquid(false)?;
+            }
+            if let Some(liquid) = &self.liquid {
+                liquid.set_shown(true, self.hwnd);
+                for property in [h!("Opacity"), h!("Scale")] {
+                    self.root.StopAnimation(property)?;
+                }
+                self.root.SetOpacity(1.0)?;
+                self.root.SetScale(Vector3 {
+                    X: 1.0,
+                    Y: 1.0,
+                    Z: 1.0,
+                })?;
+                for visual in &self.contents {
+                    visual.StopAnimation(h!("Opacity"))?;
+                    visual.SetOpacity(0.0)?;
+                }
+                // `liquid_arrives` brings the content once the glass is there.
+            } else {
+                for visual in &self.contents {
+                    visual.StopAnimation(h!("Opacity"))?;
+                    visual.SetOpacity(1.0)?;
+                }
+                fade(
+                    &self.compositor,
+                    &self.root,
+                    1.0,
+                    EMERGE_FADE,
+                    Duration::ZERO,
+                )?;
+                spring_vector3(
+                    &self.compositor,
+                    &self.root,
+                    h!("Scale"),
+                    (1.0, 1.0, 1.0),
+                    LIVELY,
+                )?;
+            }
         } else if hidden && !was_gone {
-            fade(&self.compositor, &self.root, 0.0, LEAVE_FADE, LEAVE_DELAY)?;
-            spring_vector3(
-                &self.compositor,
-                &self.root,
-                h!("Scale"),
-                (LEAVE_SCALE, LEAVE_SCALE, 1.0),
-                CALM,
-            )?;
+            if let Some(liquid) = &self.liquid {
+                liquid.set_shown(false, self.hwnd);
+                self.fade_content(false)?;
+            } else {
+                fade(&self.compositor, &self.root, 0.0, LEAVE_FADE, LEAVE_DELAY)?;
+                spring_vector3(
+                    &self.compositor,
+                    &self.root,
+                    h!("Scale"),
+                    (LEAVE_SCALE, LEAVE_SCALE, 1.0),
+                    CALM,
+                )?;
+            }
         }
 
         if resized || bubble_changed {
@@ -1902,6 +2205,8 @@ impl Renderer {
                 .is_some_and(|shown| pill.width * pill.height < shown.width * shown.height);
             let spring = match (hidden, shrinking) {
                 (true, _) => CALM,
+                (false, true) if self.liquid.is_some() => perceived(0.32, 0.12),
+                (false, false) if self.liquid.is_some() => perceived(0.36, 0.24),
                 (false, true) => SOFT,
                 (false, false) => LIVELY,
             };
@@ -2014,6 +2319,9 @@ impl Renderer {
             0.0
         };
         let tall = trailing(spring);
+        if let Some(liquid) = &self.liquid {
+            liquid.move_pill(self.pill_shape(pill), Some((spring, tall)));
+        }
         spring_scalar(compositor, geometry, h!("Size.X"), shape.width, spring)?;
         spring_scalar(
             compositor,
@@ -2055,6 +2363,9 @@ impl Renderer {
         let Some(content) = wanted else {
             if self.bubble.shown.take().is_some() {
                 let edge = (self.window_width + pill.width) / 2.0 - size.width / 2.0;
+                if let Some(liquid) = &self.liquid {
+                    liquid.move_bubble(nothing_at(edge, top + size.height / 2.0), Some(CALM), None);
+                }
                 spring_vector2(&compositor, geometry, h!("Size"), (0.0, 0.0), CALM)?;
                 spring_vector2(
                     &compositor,
@@ -2117,6 +2428,13 @@ impl Renderer {
         {
             let geometry = &self.bubble.geometry;
             let edge = left - BUBBLE_GAP * self.scale - size.width / 2.0;
+            if let Some(liquid) = &self.liquid {
+                liquid.move_bubble(
+                    self.bubble_shape(left, pill),
+                    Some(spring),
+                    Some(nothing_at(edge, top + size.height / 2.0)),
+                );
+            }
             let (shape_top, shape) = match self.style {
                 IslandStyle::Island => (top, size),
                 IslandStyle::Notch => size.as_notch(size.height),
@@ -2176,6 +2494,9 @@ impl Renderer {
         }
         self.bubble.spot = Some(spot);
         let (left, top) = spot;
+        if let Some(liquid) = &self.liquid {
+            liquid.move_bubble(self.bubble_shape(left, pill), Some(spring), None);
+        }
         let shape_top = match self.style {
             IslandStyle::Island => top,
             IslandStyle::Notch => size.as_notch(size.height).0,
@@ -2217,7 +2538,7 @@ impl Renderer {
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
-            self.material,
+            self.worn(self.material),
         );
         match &self.layers[self.front].surface {
             Some(surface) => self.painter.draw(surface, &painting),
@@ -2241,7 +2562,7 @@ impl Renderer {
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
-            self.material,
+            self.worn(self.material),
         );
         let surface = self.painter.create_surface(pill.width, pill.height)?;
         self.painter.draw(&surface, &painting)?;

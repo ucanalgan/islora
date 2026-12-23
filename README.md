@@ -39,11 +39,11 @@ One small exe, free and open source. No installer, no account, no telemetry. In 
   </tr>
   <tr>
     <td><img src="assets/screenshots/quick_controls.png" alt="Quick Controls with Wi-Fi, Bluetooth, volume, brightness, timer and calendar"></td>
-    <td><img src="assets/screenshots/glass.png" alt="The island in the glass material"></td>
+    <td><img src="assets/screenshots/liquid.png" alt="The island in liquid glass, clearing towards the bottom"></td>
   </tr>
   <tr>
     <td><b>Quick Controls.</b> Wi-Fi, Bluetooth, volume, brightness, timer and calendar in one place.</td>
-    <td><b>Your look.</b> Black or glass, floating or attached to the screen edge, with four sound wave shapes.</td>
+    <td><b>Your look.</b> Black, glass or liquid glass, floating or attached to the screen edge, with four sound wave shapes.</td>
   </tr>
 </table>
 
