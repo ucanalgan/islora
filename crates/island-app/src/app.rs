@@ -346,6 +346,8 @@ struct App {
     wave_shape: WaveShape,
     wave_pattern: WavePattern,
     battery_saver: bool,
+    /// Which of the two sources asks for more than standard savings.
+    strict_savers: [bool; 2],
     media: MediaSource,
     calendar: CalendarSource,
     events: Vec<Event>,
@@ -666,6 +668,7 @@ pub fn run() -> Result<()> {
         wave_shape,
         wave_pattern,
         battery_saver: false,
+        strict_savers: [false; 2],
         media: MediaSource::start(island_window, started, argument_after("--only-session")),
         calendar: CalendarSource::start(
             island_window,
@@ -5434,9 +5437,12 @@ impl App {
                     shown
                 }
             }
-            PowerEvent::Saver { source, on } => {
+            PowerEvent::Saver { source, on, strict } => {
                 let indicator = self.tracker.saver_changed(source, on, now);
-                self.battery_saver = self.tracker.saver_on();
+                // Standard savings leave the look alone. Only more than that takes the
+                // glass and the wave away.
+                self.strict_savers[source as usize] = strict;
+                self.battery_saver = self.strict_savers.contains(&true);
                 self.apply_material();
                 self.apply_wave();
                 if let Some(page) = self.settings.as_ref().map(|window| window.state().page) {
