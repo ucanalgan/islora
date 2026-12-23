@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::settings_view::{
     Action, Control, DISABLED_OPACITY, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page,
-    Rect, SettingsState, View, WINDOW_HEIGHT, WINDOW_WIDTH, view_in,
+    Rect, SettingsState, View, WINDOW_HEIGHT, WINDOW_WIDTH, view_scrolled,
 };
 use island_core::presentation::MediaLayout;
 use island_core::settings::{SettingsTheme, WindowBounds};
@@ -18,27 +18,30 @@ use windows::Win32::Foundation::{
     COLORREF, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1HwndRenderTarget,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1HwndRenderTarget,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH,
-    HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT, SetBkColor, SetTextColor,
+    BeginPaint, CreateFontW, CreateRectRgn, CreateSolidBrush, DeleteObject, EndPaint,
+    GetMonitorInfoW, HBRUSH, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SetBkColor, SetTextColor,
+    SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, Interface, PCWSTR, Result, w};
@@ -68,6 +71,8 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(
 const FIELD_INSET: f32 = 12.0;
 const FIELD_TEXT_HEIGHT: f32 = 20.0;
 const FIELD_FONT_SIZE: f32 = 14.0;
+/// Further up than any field is high.
+const OUT_OF_SIGHT: f32 = 1_000.0;
 
 #[derive(Clone, Copy, PartialEq)]
 struct ThemePalette {
@@ -230,6 +235,10 @@ pub struct SettingsWindow {
     shapes: Vec<Shape>,
     /// The shapes it is moving from, and since when, after a change.
     transition: Option<(Vec<Shape>, Instant)>,
+    /// How far the page is scrolled.
+    scroll: f32,
+    /// Where the pointer took hold of the scroll bar, and the offset then.
+    scroll_grab: Option<(f32, f32)>,
     uia: UiaHost,
 }
 
@@ -363,7 +372,7 @@ impl SettingsWindow {
             let (search, search_label) = create_search_field(hwnd, instance.into())?;
             SEARCH_FIELD.store(search.0 as isize, Ordering::Relaxed);
             let field_brush = CreateSolidBrush(palette.field_bg);
-            let view = view_in(&state, client_width, client_height);
+            let view = view_scrolled(&state, client_width, client_height, 0.0);
             let shapes = preview_shapes(&state, view.preview.map_or(0.0, |r| r.width));
             let mut window = Self {
                 hwnd,
@@ -390,6 +399,8 @@ impl SettingsWindow {
                 focus: None,
                 ring: false,
                 transition: None,
+                scroll: 0.0,
+                scroll_grab: None,
                 uia: UiaHost::new(hwnd, title_text, "IsloraSettingsRoot"),
             };
             window.fit_address_field();
@@ -450,6 +461,83 @@ impl SettingsWindow {
         &self.state
     }
 
+    fn lay_out(&mut self) {
+        self.view = view_scrolled(
+            &self.state,
+            self.client_width,
+            self.client_height,
+            self.scroll,
+        );
+        self.scroll = self.view.body.offset;
+    }
+
+    /// Moves the page, if it can go there. The pointer is then over something else.
+    fn scroll_to(&mut self, offset: f32) {
+        let before = self.scroll;
+        self.scroll = offset;
+        self.lay_out();
+        if self.scroll == before {
+            return;
+        }
+        self.fit_address_field();
+        self.sync_uia();
+        self.repaint();
+    }
+
+    /// Returns what the pointer is on now if that changed, as `on_pointer` does.
+    pub fn on_wheel(&mut self, turned: i16) -> Option<Option<Action>> {
+        let mut lines = 3u32;
+        // SAFETY: Windows writes one u32, which `lines` has room for.
+        let asked = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWHEELSCROLLLINES,
+                0,
+                Some((&raw mut lines).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        if asked.is_err() {
+            lines = 3;
+        }
+        let page = self.view.body.area.height * 0.9;
+        // The largest number stands for a whole page at a time.
+        let notch = (lines as f32 * WHEEL_LINE).min(page);
+        let turned = f32::from(turned) / WHEEL_DELTA as f32;
+        self.scroll_to(self.scroll - turned * notch);
+        let mut pointer = POINT::default();
+        unsafe {
+            GetCursorPos(&mut pointer).ok()?;
+            ScreenToClient(self.hwnd, &mut pointer).ok().ok()?;
+        }
+        self.on_pointer(pointer.x, pointer.y)
+    }
+
+    /// Takes hold of the scroll bar if the pointer is on it.
+    pub fn grab_scroll_bar(&mut self, x: i32, y: i32) {
+        let (x, y) = (x as f32 / self.scale, y as f32 / self.scale);
+        if self.view.body.grabs(x, y) {
+            self.scroll_grab = Some((y, self.scroll));
+            unsafe { SetCapture(self.hwnd) };
+        }
+    }
+
+    /// Returns whether the scroll bar was being dragged, so that letting go of
+    /// it does not count as a click.
+    pub fn release_scroll_bar(&mut self) -> bool {
+        let held = self.scroll_grab.take().is_some();
+        if held {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        held
+    }
+
+    /// Something else took the mouse, which is not to be let go of here.
+    pub fn lose_scroll_bar(&mut self) {
+        self.scroll_grab = None;
+    }
+
     /// One step of the preview's move to a new choice. The timer stops with it.
     pub fn on_timer(&mut self) {
         let done = self
@@ -471,7 +559,13 @@ impl SettingsWindow {
         if palette != self.palette {
             self.apply_palette(palette);
         }
-        self.view = view_in(&state, self.client_width, self.client_height);
+        // Another page, and the results of a search, start at the top.
+        let searching = |state: &SettingsState| !state.search_query.trim().is_empty();
+        if state.page != self.state.page || searching(&state) != searching(&self.state) {
+            self.scroll = 0.0;
+        }
+        self.view = view_scrolled(&state, self.client_width, self.client_height, self.scroll);
+        self.scroll = self.view.body.offset;
         let shapes = preview_shapes(&state, self.view.preview.map_or(0.0, |r| r.width));
         // A new choice on the same page moves the preview there. Another page
         // simply shows its own.
@@ -539,7 +633,7 @@ impl SettingsWindow {
                 height: height_px,
             });
         }
-        self.view = view_in(&self.state, self.client_width, self.client_height);
+        self.lay_out();
         self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
         self.transition = None;
         self.reconcile_focus();
@@ -588,6 +682,10 @@ impl SettingsWindow {
             VK_TAB => self.move_focus(!shift),
             VK_DOWN | VK_RIGHT => self.move_focus(true),
             VK_UP | VK_LEFT => self.move_focus(false),
+            VK_NEXT => self.scroll_to(self.scroll + self.view.body.area.height * 0.9),
+            VK_PRIOR => self.scroll_to(self.scroll - self.view.body.area.height * 0.9),
+            VK_END => self.scroll_to(f32::MAX),
+            VK_HOME => self.scroll_to(0.0),
             VK_RETURN | VK_SPACE => {
                 if self.search_has_focus() {
                     return if key == VK_RETURN {
@@ -627,6 +725,9 @@ impl SettingsWindow {
         };
         self.focus = self.view.step_focus(self.state.page, current, forward);
         self.ring = true;
+        if let Some(focus) = self.focus {
+            self.scroll_to(self.view.offset_for(focus));
+        }
         let target = match self.focus {
             Some(Focus::Address) => self.address,
             Some(Focus::Search) => self.search,
@@ -693,13 +794,15 @@ impl SettingsWindow {
                 Look::Choice { selected } => (A11yRole::Button, Some(selected)),
                 Look::Button | Look::Step => (A11yRole::Button, None),
             };
+            let visible = self.view.visible(index);
+            let bounds = visible.unwrap_or(control.bounds);
             let (left, top, width, height) = uia::dip_rect_to_screen(
                 self.hwnd,
                 self.scale,
-                control.bounds.x,
-                control.bounds.y,
-                control.bounds.width,
-                control.bounds.height,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
             );
             let name = match control.action {
                 Action::MonitorStep { next: false } => {
@@ -720,12 +823,15 @@ impl SettingsWindow {
                 width,
                 height,
                 enabled: control.enabled,
+                offscreen: visible.is_none(),
                 focused: self.focus == Some(Focus::Control(control.action)),
                 toggled,
                 value_text: None,
             });
         }
         if let Some((ref banner, rect)) = self.view.status_banner {
+            let visible = self.view.body.visible(rect);
+            let rect = visible.unwrap_or(rect);
             let (left, top, width, height) = uia::dip_rect_to_screen(
                 self.hwnd,
                 self.scale,
@@ -744,6 +850,7 @@ impl SettingsWindow {
                 width,
                 height,
                 enabled: true,
+                offscreen: visible.is_none(),
                 focused: false,
                 toggled: None,
                 value_text: None,
@@ -827,6 +934,11 @@ impl SettingsWindow {
     }
 
     pub fn on_pointer(&mut self, x: i32, y: i32) -> Option<Option<Action>> {
+        if let Some((from, offset)) = self.scroll_grab {
+            let by = y as f32 / self.scale - from;
+            self.scroll_to(self.view.body.dragged(offset, by));
+            return None;
+        }
         if !self.tracking_pointer {
             let mut leave = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -919,7 +1031,7 @@ impl SettingsWindow {
             self.client_height = (height as f32 / self.scale).max(MIN_WINDOW_HEIGHT);
             let _ = self.target.Resize(&D2D_SIZE_U { width, height });
         }
-        self.view = view_in(&self.state, self.client_width, self.client_height);
+        self.lay_out();
         self.shapes = preview_shapes(&self.state, self.view.preview.map_or(0.0, |r| r.width));
         self.reconcile_focus();
         self.fit_address_field();
@@ -976,15 +1088,40 @@ impl SettingsWindow {
                 self.address_font_scale = scaled_font;
             }
             if let Some(field) = self.view.address_field {
+                // The box is a window of its own and would show on top of the
+                // title row. What reaches in there is cut off, and once all of
+                // it does, the box goes outside the window, where it keeps the
+                // keyboard and what was typed.
+                let top = field.y + (field.height - FIELD_TEXT_HEIGHT) / 2.0;
+                let hidden = (self.view.body.area.y - top).clamp(0.0, FIELD_TEXT_HEIGHT);
+                let top = if hidden >= FIELD_TEXT_HEIGHT {
+                    -OUT_OF_SIGHT
+                } else {
+                    top
+                };
                 let _ = SetWindowPos(
                     self.address,
                     None,
                     ((field.x + FIELD_INSET) * scale) as i32,
-                    ((field.y + (field.height - FIELD_TEXT_HEIGHT) / 2.0) * scale) as i32,
+                    (top * scale) as i32,
                     ((field.width - FIELD_INSET * 2.0).max(40.0) * scale) as i32,
                     (FIELD_TEXT_HEIGHT * scale) as i32,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                let region = (hidden > 0.0).then(|| {
+                    CreateRectRgn(
+                        0,
+                        (hidden * scale).ceil() as i32,
+                        (field.width * scale) as i32,
+                        (FIELD_TEXT_HEIGHT * scale) as i32,
+                    )
+                });
+                // Windows owns the region from here on, unless it refuses it.
+                if SetWindowRgn(self.address, region, true) == 0
+                    && let Some(region) = region
+                {
+                    let _ = DeleteObject(region.into());
+                }
             }
             if let Some(search) = self.view.search_field {
                 let inset = 10.0;
@@ -1020,7 +1157,24 @@ impl SettingsWindow {
             let [r, g, b, a] = self.palette.background;
             self.target.BeginDraw();
             self.target.Clear(Some(&D2D1_COLOR_F { r, g, b, a }));
-            if let Err(error) = painter.draw_on(&self.context, &self.painting()) {
+            let area = self.view.body.area;
+            let [fixed, body] = self.painting();
+            let drawn = painter.draw_on(&self.context, &fixed).and_then(|()| {
+                // What scrolls must not show on top of the title row.
+                self.context.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: area.x * self.scale,
+                        top: area.y * self.scale,
+                        right: (area.x + area.width) * self.scale,
+                        bottom: (area.y + area.height) * self.scale,
+                    },
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+                let drawn = painter.draw_on(&self.context, &body);
+                self.context.PopAxisAlignedClip();
+                drawn
+            });
+            if let Err(error) = drawn {
                 eprintln!("settings paint failed: {error}");
             }
             let ended = self.target.EndDraw(None, None);
@@ -1050,7 +1204,8 @@ impl SettingsWindow {
         }
     }
 
-    fn painting(&self) -> Painting<'_> {
+    /// What stays in place, and what scrolls.
+    fn painting(&self) -> [Painting<'_>; 2] {
         let canvas = self.canvas();
         let progress = self.transition.as_ref().map(|(from, started)| {
             (
@@ -1063,7 +1218,8 @@ impl SettingsWindow {
             shapes: &self.shapes,
             progress,
         };
-        let mut painting = canvas.page(&self.view, self.client_height, &scene, self.hovered);
+        let [mut fixed, mut body] =
+            canvas.page(&self.view, self.client_height, &scene, self.hovered);
         let focused = match self.focus {
             Some(Focus::Control(action)) => self.view.bounds_of(action),
             Some(Focus::Address) => self.view.address_field,
@@ -1078,6 +1234,17 @@ impl SettingsWindow {
                 width: rect.width + GAP * 2.0,
                 height: rect.height + GAP * 2.0,
             };
+            let scrolls = match self.focus {
+                Some(Focus::Address) => true,
+                Some(Focus::Control(action)) => self
+                    .view
+                    .controls
+                    .iter()
+                    .position(|control| control.action == action)
+                    .is_some_and(|index| self.view.body.controls.contains(&index)),
+                _ => false,
+            };
+            let painting = if scrolls { &mut body } else { &mut fixed };
             painting.shapes.push(ShapeRun {
                 bounds: canvas.bounds(around),
                 radius: 12.0 * self.scale,
@@ -1085,7 +1252,7 @@ impl SettingsWindow {
                 border: Some((self.palette.focus_ring, 2.0 * self.scale)),
             });
         }
-        painting
+        [fixed, body]
     }
 }
 
@@ -1108,7 +1275,8 @@ pub fn is_dialog_key(message: &MSG) -> bool {
     let hwnd = message.hwnd.0 as isize;
     ((field != 0 && hwnd == field) || (search != 0 && hwnd == search))
         && message.message == WM_KEYDOWN
-        && [VK_TAB, VK_RETURN, VK_ESCAPE]
+        // Home and End stay with the text, as in any other box.
+        && [VK_TAB, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT]
             .iter()
             .any(|key| key.0 as usize == message.wParam.0)
 }
@@ -1333,16 +1501,18 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
-    /// The whole page but the outline of what the keyboard is on.
+    /// The whole page but the outline of what the keyboard is on: what stays in
+    /// place, and what scrolls.
     fn page<'v>(
         &self,
         view: &'v View,
         height: f32,
         scene: &Scene<'_>,
         hovered: Option<Action>,
-    ) -> Painting<'v> {
-        let mut painting = Painting::default();
-        painting.shapes.push(ShapeRun {
+    ) -> [Painting<'v>; 2] {
+        let mut fixed = Painting::default();
+        let mut body = Painting::default();
+        fixed.shapes.push(ShapeRun {
             bounds: self.bounds(Rect {
                 x: 0.0,
                 y: 0.0,
@@ -1354,10 +1524,10 @@ impl Canvas<'_> {
             border: None,
         });
         if let Some(area) = view.preview {
-            self.preview(&mut painting, area, scene);
+            self.preview(&mut body, area, scene);
         }
         if let Some(search_rect) = view.search_field {
-            painting.shapes.push(ShapeRun {
+            fixed.shapes.push(ShapeRun {
                 bounds: self.bounds(search_rect),
                 radius: 8.0 * self.scale,
                 fill: self.palette.surface,
@@ -1365,7 +1535,7 @@ impl Canvas<'_> {
             });
         }
         if let Some(address_rect) = view.address_field {
-            painting.shapes.push(ShapeRun {
+            body.shapes.push(ShapeRun {
                 bounds: self.bounds(address_rect),
                 radius: 10.0 * self.scale,
                 fill: self.palette.surface,
@@ -1373,25 +1543,35 @@ impl Canvas<'_> {
             });
         }
         for card in &view.cards {
-            painting.shapes.push(ShapeRun {
+            body.shapes.push(ShapeRun {
                 bounds: self.bounds(*card),
                 radius: 10.0 * self.scale,
                 fill: self.palette.surface,
                 border: None,
             });
         }
-        for control in &view.controls {
-            self.control(&mut painting, control, hovered == Some(control.action));
+        for (index, control) in view.controls.iter().enumerate() {
+            let painting = if view.body.controls.contains(&index) {
+                &mut body
+            } else {
+                &mut fixed
+            };
+            self.control(painting, control, hovered == Some(control.action));
         }
         for line in &view.lines {
-            painting.shapes.push(ShapeRun {
+            body.shapes.push(ShapeRun {
                 bounds: self.bounds(*line),
                 radius: 0.0,
                 fill: self.palette.hairline,
                 border: None,
             });
         }
-        for label in &view.labels {
+        for (index, label) in view.labels.iter().enumerate() {
+            let painting = if view.body.labels.contains(&index) {
+                &mut body
+            } else {
+                &mut fixed
+            };
             painting.colored.push((
                 TextRun {
                     text: &label.text,
@@ -1410,7 +1590,15 @@ impl Canvas<'_> {
                 self.palette.text_rgb,
             ));
         }
-        painting
+        if let Some(thumb) = view.body.thumb() {
+            body.shapes.push(ShapeRun {
+                bounds: self.bounds(thumb),
+                radius: thumb.width / 2.0 * self.scale,
+                fill: self.palette.wash(0.35),
+                border: None,
+            });
+        }
+        [fixed, body]
     }
 
     fn bounds(&self, rect: Rect) -> Bounds {
@@ -1876,6 +2064,9 @@ impl Canvas<'_> {
         }
     }
 }
+
+/// How far the page moves for one of the lines Windows says a wheel turns.
+const WHEEL_LINE: f32 = 18.0;
 
 /// How long the preview takes to move to a new choice.
 const TRANSITION: Duration = Duration::from_millis(260);
@@ -2490,7 +2681,7 @@ mod screenshot_tests {
         };
         let scale = 1.25_f32;
         let (client_width, client_height) = (WINDOW_WIDTH, WINDOW_HEIGHT);
-        let view = view_in(&state, client_width, client_height);
+        let view = view_scrolled(&state, client_width, client_height, 0.0);
         let shapes = preview_shapes(&state, view.preview.map_or(0.0, |r| r.width));
         let palette = ThemePalette::dark();
 
@@ -2503,7 +2694,7 @@ mod screenshot_tests {
             shapes: &shapes,
             progress: None,
         };
-        let mut painting = canvas.page(&view, client_height, &scene, None);
+        let [mut painting, body] = canvas.page(&view, client_height, &scene, None);
         // The search box is a control of Windows, so its hint is added here.
         if let Some(search) = view.search_field {
             painting.colored.push((
@@ -2529,11 +2720,11 @@ mod screenshot_tests {
             "{}/../../assets/screenshots/{filename}",
             env!("CARGO_MANIFEST_DIR")
         );
-        Painter::render_to_png(
+        Painter::render_layers_to_png(
             (client_width * scale).round() as u32,
             (client_height * scale).round() as u32,
             palette.background,
-            &painting,
+            &[(&painting, 0.0, 0.0), (&body, 0.0, 0.0)],
             &out,
         )
         .expect("render settings screenshot");
