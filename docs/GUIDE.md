@@ -71,7 +71,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 |---|---|---|
 | `language` | `en` or `tr`. | Windows display language |
 | `settings_theme` | Settings window theme: `system`, `dark` or `light`. High Contrast overrides it. | `system` |
-| `material` | `black`, or `glass` for a frosted view of what is behind the pill. Glass turns black in Energy Saver and with Windows transparency off. | `black` |
+| `material` | `liquid` for glass that clears towards the bottom and bends what is behind it at its rim, `glass` for a frosted view, or `black`. Both kinds of glass turn black in Battery Saver, with the high savings of Energy Saver and with Windows transparency off. Where the screen cannot be read, liquid looks like `glass`. | `liquid` |
 | `island_style` | `island` floats below the top edge, `notch` is attached to it. | `island` |
 | `ui_density` | `minimal`, `balanced` or `detailed`. | `balanced` |
 | `reduced_motion` | `on` minimizes transitions and keeps the sound wave still. | `off` |
@@ -82,7 +82,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `notices_off` | Islora notices to hide, separated by commas, including `volume` and `brightness`. The file lists the names. | `cpu, memory` |
 | `media_layout` | Music view: `compact`, `standard` or `informative`. | `standard` |
 | `album_artwork_color` | `on` colours the sound wave and the progress bar like the album cover. Covers without a clear colour stay white. | `off` |
-| `sound_wave` | `off` removes the decorative music wave. Energy Saver hides it too. | `on` |
+| `sound_wave` | `off` removes the decorative music wave. Battery Saver and the high savings of Energy Saver hide it too. | `on` |
 | `wave_shape` | `classic_bars`, `fluid_wave`, `pulse_dots` or `micro_spectrum`. | `fluid_wave` |
 | `wave_pattern` | `breathe`, `drift` or `ripple`. | `drift` |
 | `wave_style` | The wave's pace and height: `calm`, `normal` or `lively`. | `normal` |
@@ -102,6 +102,18 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `autostart` | `on` starts Islora with Windows. | `on` |
 | `update_check` | `off` stops the daily look for a new version and its notice. Islora keeps the time of the last check and the newer version it found in the same file. | `on` |
 
+### Liquid glass
+
+![Liquid glass on a wallpaper, a white and a dark page: pill, bubble, notch and open view](../assets/screenshots/liquid_surfaces.png)
+
+A drop comes out of the edge of the screen, spreads into the island and goes back the same way:
+
+![The island dropping in, opening and leaving](../assets/screenshots/liquid_motion.png)
+
+For comparison, this is `glass`:
+
+![The island in glass](../assets/screenshots/glass.png)
+
 ## Privacy in detail
 
 On its own Islora makes two kinds of network request:
@@ -120,6 +132,7 @@ To start with Windows, Islora adds itself to your account's startup list, the on
 The shelf keeps where your files are, never copies, and forgets them when Islora quits. Converted pictures are saved next to the original, which is left as it was.
 
 Islora never reads what you copy, only whether it was text, an image or a file, and it skips copies marked by password managers. Of the keyboard it notices only Caps Lock, Num Lock, the language shortcut and the screen clip shortcuts, and keeps nothing you type. From the Clock app's settings it reads the timers and nothing else. When you click a Windows notification on the island, Islora looks up what the click should open in the list of notifications Windows keeps on your computer. It reads that one entry, stores nothing and sends nothing.
+Liquid glass reads the part of the screen behind the island to draw it bent. It does so on your graphics card, only while the island is visible. The picture is never saved or sent.
 
 ## System load
 
@@ -128,6 +141,7 @@ Islora is written in Rust with no runtime or web view. Almost every source waits
 There are exceptions:
 
 - The **sound wave** is a decorative animation, not an analysis of the audio. Because it loops, the compositor (`dwm.exe`) redraws it on every frame, which costs about half a CPU core at 144 Hz. Turn it off under **Settings > Music Player**; it also disappears in Energy Saver.
+- **Liquid glass** is drawn again when something moves behind the visible island, which costs a few percent of one CPU core. Over a still page it draws nothing.
 - **CPU and RAM alerts** use one timer every 5 seconds, only while at least one of the two notices is on.
 - **Windows notifications**, when turned on, are looked for about every 5 seconds.
 
