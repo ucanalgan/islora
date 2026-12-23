@@ -1288,8 +1288,8 @@ impl<'a> Group<'a> {
         &mut self,
         label: &str,
         value: String,
-        (back, before, back_name): (Action, &'static str, &'static str),
-        (on, after, on_name): (Action, &'static str, &'static str),
+        (back, before, back_name): (Action, &'static str, String),
+        (on, after, on_name): (Action, &'static str, String),
     ) {
         let y = self.row(SWITCH_ROW);
         let x = self.m.left + NAME;
@@ -1301,10 +1301,10 @@ impl<'a> Group<'a> {
             height: STEP_SIZE,
         };
         self.view.control(back, Look::Step, step(x), before);
-        self.spoken(back_name.to_owned());
+        self.spoken(back_name);
         self.view
             .control(on, Look::Step, step(right - STEP_SIZE), after);
-        self.spoken(on_name.to_owned());
+        self.spoken(on_name);
         let mut text = |text, x, width, centered| {
             self.view.labels.push(Label {
                 text,
@@ -1781,19 +1781,18 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
     } else {
         format!("{} {}", state.quick_timeout, tf(lang, "s", "sn"))
     };
+    // The times go round, so "sooner" and "later" would not always be true.
+    let leads_to = |next| match (stepped_timeout(state.quick_timeout, next), lang) {
+        (0, Language::English) => "Never close by itself".to_owned(),
+        (0, Language::Turkish) => "Kendiliğinden kapanmasın".to_owned(),
+        (seconds, Language::English) => format!("Close after {seconds} seconds"),
+        (seconds, Language::Turkish) => format!("{seconds} saniye sonra kapansın"),
+    };
     group.stepper(
         tf(lang, "Close after", "Kapanma"),
         timeout,
-        (
-            Action::QuickTimeout { next: false },
-            "−",
-            tf(lang, "Close sooner", "Daha erken kapansın"),
-        ),
-        (
-            Action::QuickTimeout { next: true },
-            "+",
-            tf(lang, "Close later", "Daha geç kapansın"),
-        ),
+        (Action::QuickTimeout { next: false }, "−", leads_to(false)),
+        (Action::QuickTimeout { next: true }, "+", leads_to(true)),
     );
     group.hint(tf(
         lang,
@@ -1945,12 +1944,12 @@ fn general(view: &mut View, state: &SettingsState, m: Metrics) {
         (
             Action::MonitorStep { next: false },
             "‹",
-            tf(lang, "Previous display", "Önceki ekran"),
+            tf(lang, "Previous display", "Önceki ekran").to_owned(),
         ),
         (
             Action::MonitorStep { next: true },
             "›",
-            tf(lang, "Next display", "Sonraki ekran"),
+            tf(lang, "Next display", "Sonraki ekran").to_owned(),
         ),
     );
     let y = group.y + gap;
@@ -2193,6 +2192,18 @@ fn update_caption(status: UpdateStatus, lang: Language) -> (String, bool) {
             true,
         ),
     }
+}
+
+/// The next of the times Quick Controls can close after. They go round, with
+/// "never" between the longest and the shortest.
+pub fn stepped_timeout(seconds: u64, next: bool) -> u64 {
+    let choices = island_core::config::QUICK_TIMEOUTS;
+    let current = choices
+        .iter()
+        .position(|value| *value == seconds)
+        .unwrap_or(2);
+    let step = if next { 1 } else { choices.len() - 1 };
+    choices[(current + step) % choices.len()]
 }
 
 /// The next duration in that direction, always on a whole step.
@@ -3007,6 +3018,27 @@ mod tests {
         assert_eq!(Page::from_id("quick_controls"), Some(Page::Activities));
         let view = view(&state(Page::Activities));
         assert!(view.focus_for_key("quick_controls_timeout").is_some());
+    }
+
+    #[test]
+    fn the_timeout_buttons_say_what_comes_next() {
+        let mut current = state(Page::Activities);
+        for (seconds, back, on) in [
+            (5, "Kendiliğinden kapanmasın", "8 saniye sonra kapansın"),
+            (0, "60 saniye sonra kapansın", "5 saniye sonra kapansın"),
+            (60, "30 saniye sonra kapansın", "Kendiliğinden kapanmasın"),
+        ] {
+            current.quick_timeout = seconds;
+            let view = view(&current);
+            for (next, name) in [(false, back), (true, on)] {
+                let control = view
+                    .controls
+                    .iter()
+                    .find(|control| control.action == Action::QuickTimeout { next })
+                    .unwrap();
+                assert_eq!(control.spoken.as_deref(), Some(name), "{seconds}");
+            }
+        }
     }
 
     #[test]

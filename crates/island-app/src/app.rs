@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::i18n::{t, tf};
 use crate::settings_view::{
-    Action, NOTICES, Page, SettingsState, is_calendar_address, stepped_preset, toggled_notice,
+    Action, NOTICES, Page, SettingsState, is_calendar_address, stepped_preset, stepped_timeout,
+    toggled_notice,
 };
 use island_core::clock_timer::{self, ClockTimer};
 use island_core::config;
@@ -3132,18 +3133,8 @@ impl App {
                 self.refresh();
             }
             Action::QuickTimeout { next } => {
-                let choices = config::QUICK_TIMEOUTS;
-                let current = choices
-                    .iter()
-                    .position(|value| *value == self.quick_timeout)
-                    .unwrap_or(2);
-                let index = if next {
-                    (current + 1) % choices.len()
-                } else {
-                    (current + choices.len() - 1) % choices.len()
-                };
                 let previous = self.quick_timeout;
-                self.quick_timeout = choices[index];
+                self.quick_timeout = stepped_timeout(previous, next);
                 settings::persist_or_rollback(
                     "quick_controls_timeout",
                     &self.quick_timeout.to_string(),
