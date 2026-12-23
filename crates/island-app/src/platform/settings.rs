@@ -82,14 +82,14 @@ fn initial_config_template(lang: island_core::settings::Language) -> String {
              # volume, brightness, audio_output, microphone, microphone_use, camera, internet,\n\
              # wifi, vpn, airplane,\n\
              # bluetooth_battery, usb, display, screenshot, clipboard, track_change,\n\
-             # battery_saver, keyboard_language\n",
+             # battery_saver, keyboard_language, cpu, memory\n",
                 "# G\u{f6}rmek istemedi\u{11f}in bildirimler, virg\u{fc}lle ayr\u{131}lm\u{131}\u{15f} olarak. Se\u{e7}enekler:\n\
              # volume, brightness, audio_output, microphone, microphone_use, camera, internet,\n\
              # wifi, vpn, airplane,\n\
              # bluetooth_battery, usb, display, screenshot, clipboard, track_change,\n\
-             # battery_saver, keyboard_language\n",
+             # battery_saver, keyboard_language, cpu, memory\n",
             ),
-            "notices_off = \"\"\n",
+            "notices_off = \"cpu, memory\"\n",
         ),
         (
             tf(

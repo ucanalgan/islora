@@ -2151,6 +2151,7 @@ impl App {
         let updates: Vec<_> = source.updates().collect();
         let mut reader_health_changed = false;
         let mut settings_health_changed = false;
+        let mut ask_for_access = false;
         for update in updates {
             match update {
                 NotificationUpdate::Seed(ids) => self.notification_queue.seed(ids),
@@ -2172,8 +2173,13 @@ impl App {
                 }
                 NotificationUpdate::Health(health) => {
                     reader_health_changed = true;
+                    ask_for_access |= health == NotificationHealth::AccessUnspecified;
                     let note = match health {
-                        NotificationHealth::Ok | NotificationHealth::AccessUnspecified => None,
+                        NotificationHealth::Ok => None,
+                        NotificationHealth::AccessUnspecified => Some(crate::i18n::t(
+                            "Waiting for you to allow this in Windows. If nothing appears, turn it off and on.",
+                            "Windows'ta izin vermen bekleniyor. Bir \u{15f}ey \u{e7}\u{131}kmazsa kapat\u{131}p a\u{e7}.",
+                        )),
                         NotificationHealth::AccessDenied => Some(crate::i18n::t(
                             "Windows notification access was denied. Grant access in Windows Settings.",
                             "Windows bildirim eri\u{15f}imi reddedildi. Windows Ayarlar\u{131}'ndan izin verin.",
@@ -2208,6 +2214,26 @@ impl App {
         self.refresh();
         if settings_health_changed {
             self.sync_settings_window();
+        }
+        if ask_for_access
+            && windows_notifications_by_default(config_store::text().as_deref(), is_test_copy())
+        {
+            self.ask_for_notifications();
+        }
+    }
+
+    /// Asks Windows once. That the setting is then written down keeps every
+    /// later start from asking again.
+    fn ask_for_notifications(&mut self) {
+        let Some(source) = &self.notification_source else {
+            return;
+        };
+        if let Err(error) = settings::try_remember("windows_notifications", "on") {
+            eprintln!("notification access not requested: {error}");
+            return;
+        }
+        if let Err(error) = source.request_access() {
+            eprintln!("notification access request failed: {error}");
         }
     }
 
@@ -6131,14 +6157,22 @@ fn read_memory_percent() -> Option<u8> {
 }
 
 fn stored_notices_off() -> Vec<String> {
-    config_store::text().map_or_else(Vec::new, |text| config::read_notices_off(&text))
+    config::read_notices_off(&config_store::text().unwrap_or_default())
 }
 
 fn stored_windows_notifications() -> bool {
-    config_store::text()
-        .and_then(|text| config::read_value(&text, "windows_notifications"))
-        .as_deref()
-        == Some("on")
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .notifications
+            .windows_notifications()
+    })
+}
+
+/// Nobody has chosen yet whether Windows notifications show, so they do, and
+/// Windows has to be asked for them once.
+fn windows_notifications_by_default(text: Option<&str>, test_copy: bool) -> bool {
+    !test_copy
+        && text.is_some_and(|text| config::read_value(text, "windows_notifications").is_none())
 }
 
 fn stored_monitor() -> Option<String> {
@@ -6525,11 +6559,14 @@ fn change_start_mode(
     ))
 }
 
+fn is_test_copy() -> bool {
+    std::env::args().any(|a| a == "--only-session" || a == "--second-copy")
+}
+
 /// Islora starts with Windows unless the user said otherwise once. Copies run
 /// by tests and for pictures never touch the real list.
 fn start_with_windows_by_default() {
-    let testing = std::env::args().any(|a| a == "--only-session" || a == "--second-copy");
-    if testing {
+    if is_test_copy() {
         return;
     }
     let result = settings::locked_update(|text, save| {
@@ -7461,6 +7498,18 @@ mod tests {
             Some(MigrationReport::NotNeeded)
         );
         assert_eq!(report_after_reload(current.clone(), &repaired), current);
+    }
+
+    #[test]
+    fn windows_is_asked_for_notifications_once_and_never_by_test_copies() {
+        let asks = |text| windows_notifications_by_default(text, false);
+        assert!(asks(Some("")));
+        assert!(!asks(None));
+        assert!(!asks(Some("windows_notifications = \"off\"\n")));
+        assert!(!windows_notifications_by_default(Some(""), true));
+        // What is written before the question keeps the next start from asking.
+        let written = config::write_value("", "windows_notifications", "on");
+        assert!(!asks(Some(&written)));
     }
 
     const AUTOSTART_PREVIOUS: &str = "autostart = \"off\"\n";

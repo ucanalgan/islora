@@ -115,15 +115,25 @@ pub fn read_presets(text: &str) -> Option<[u64; TIMER_PRESETS.len()]> {
         .then_some(presets)
 }
 
-/// The notices the user turned off, such as `wifi, usb`.
+/// The load notices are for the few who watch their computer, so they start off.
+pub const DEFAULT_NOTICES_OFF: &str = "cpu, memory";
+
+/// The notices the user turned off, such as `wifi, usb`. An empty list is a
+/// choice too: files made up to 1.3 have one, and turning all on leaves one.
 pub fn read_notices_off(text: &str) -> Vec<String> {
-    read_value(text, "notices_off").map_or_else(Vec::new, |value| {
-        value
-            .split(',')
-            .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty())
-            .collect()
-    })
+    let chosen = read_value(text, "notices_off");
+    let missing = if contains_setting(text, "notices_off") {
+        ""
+    } else {
+        DEFAULT_NOTICES_OFF
+    };
+    chosen
+        .as_deref()
+        .unwrap_or(missing)
+        .split(',')
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// Only an explicit `off` stills the wave, which runs by default.
@@ -356,7 +366,7 @@ mod tests {
             vec!["wifi", "usb"]
         );
         assert_eq!(read_notices_off("notices_off = \"\""), Vec::<String>::new());
-        assert_eq!(read_notices_off(""), Vec::<String>::new());
+        assert_eq!(read_notices_off(""), vec!["cpu", "memory"]);
     }
 
     #[test]
