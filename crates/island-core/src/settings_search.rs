@@ -1,4 +1,4 @@
-//! Deterministic local ranked search across all seven Settings sections.
+//! Deterministic local ranked search across all Settings sections.
 //!
 //! Ranking priority:
 //! 1. Exact setting name match
@@ -14,8 +14,8 @@ pub enum Section {
     MusicPlayer,
     Activities,
     SystemNotifications,
-    QuickControls,
     General,
+    Updates,
 }
 
 impl Section {
@@ -25,8 +25,8 @@ impl Section {
         Self::MusicPlayer,
         Self::Activities,
         Self::SystemNotifications,
-        Self::QuickControls,
         Self::General,
+        Self::Updates,
     ];
 
     pub fn id(self) -> &'static str {
@@ -36,24 +36,28 @@ impl Section {
             Self::MusicPlayer => "music",
             Self::Activities => "activities",
             Self::SystemNotifications => "notifications",
-            Self::QuickControls => "quick_controls",
             Self::General => "general",
+            Self::Updates => "updates",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+        match id.trim() {
+            // A page of its own up to 1.3.
+            "quick_controls" => Some(Self::Activities),
+            id => Self::ALL.into_iter().find(|s| s.id() == id),
+        }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Görünüm",
-            Self::SystemIndicators => "Sistem Göstergeleri",
+            Self::SystemIndicators => "Göstergeler",
             Self::MusicPlayer => "Müzik Çalar",
             Self::Activities => "Etkinlikler",
-            Self::SystemNotifications => "Sistem ve Bildirimler",
-            Self::QuickControls => "Hızlı Kontroller",
+            Self::SystemNotifications => "Bildirimler",
             Self::General => "Genel",
+            Self::Updates => "Güncelleme ve Yedek",
         }
     }
 }
@@ -106,13 +110,13 @@ pub const ENTRIES: &[SearchEntry] = &[
     SearchEntry {
         key: "visible_idle",
         section: Section::Appearance,
-        name: "Boşta görünür",
-        aliases: &["idle", "saat", "visible", "bekleme"],
+        name: "Boşta saat göster",
+        aliases: &["boşta görünür", "idle", "saat", "visible", "bekleme"],
         description: "Etkinlik yokken kompakt saat hapını ekranda tutar",
     },
     SearchEntry {
         key: "settings_theme",
-        section: Section::Appearance,
+        section: Section::General,
         name: "Ayarlar teması",
         aliases: &["tema", "theme", "koyu", "açık", "sistem", "dark", "light"],
         description: "Ayarlar penceresi için Sistem, Koyu veya Açık tema",
@@ -148,8 +152,16 @@ pub const ENTRIES: &[SearchEntry] = &[
     SearchEntry {
         key: "media_layout",
         section: Section::MusicPlayer,
-        name: "Müzik görünümü",
-        aliases: &["müzik", "media", "kompakt", "standart", "detaylı", "şarkı"],
+        name: "Müzik düzeni",
+        aliases: &[
+            "müzik",
+            "müzik görünümü",
+            "media",
+            "kompakt",
+            "standart",
+            "detaylı",
+            "şarkı",
+        ],
         description: "Müzik oynatıcının kompakt, standart veya bilgi odaklı düzeni",
     },
     SearchEntry {
@@ -263,9 +275,12 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "notices_off",
-        section: Section::SystemNotifications,
-        name: "Sistem bildirimleri",
+        section: Section::SystemIndicators,
+        name: "Göstergeler",
         aliases: &[
+            "sistem bildirimleri",
+            "indicators",
+            "pil",
             "ses",
             "parlaklık",
             "wifi",
@@ -321,7 +336,7 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "quick_controls_timeout",
-        section: Section::QuickControls,
+        section: Section::Activities,
         name: "Hızlı Kontroller kapanma süresi",
         aliases: &[
             "hızlı kontroller",
@@ -357,7 +372,7 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "update_check",
-        section: Section::General,
+        section: Section::Updates,
         name: "Güncellemeler",
         aliases: &[
             "güncelle",
@@ -371,7 +386,7 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "backup_restore",
-        section: Section::General,
+        section: Section::Updates,
         name: "Yedekleme ve Kurtarma",
         aliases: &[
             "yedek",
@@ -511,7 +526,7 @@ mod tests {
         assert!(search("   ").is_empty());
         let hits = search("İŞLEMCİ");
         assert_eq!(hits[0].entry.key, "notices_off");
-        assert_eq!(hits[0].entry.section, Section::SystemNotifications);
+        assert_eq!(hits[0].entry.section, Section::SystemIndicators);
     }
 
     #[test]
@@ -538,8 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_sections_round_trip_ids() {
-        assert_eq!(Section::ALL.len(), 7);
+    fn all_sections_round_trip_ids() {
         for section in Section::ALL {
             assert_eq!(Section::from_id(section.id()), Some(section));
         }

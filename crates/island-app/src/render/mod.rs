@@ -3,7 +3,7 @@ mod glass;
 mod scene;
 mod spring;
 mod text;
-mod tokens;
+pub(crate) mod tokens;
 
 pub use compositor::{Renderer, WaveConfig, WaveMotion, create_dispatcher_queue};
 pub use scene::{ClockText, TASK_RESERVED};

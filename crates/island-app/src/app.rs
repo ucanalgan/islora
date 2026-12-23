@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::i18n::{t, tf};
 use crate::settings_view::{
-    Action, NOTICES, Page, SettingsState, is_calendar_address, stepped_preset, toggled_notice,
+    Action, NOTICES, Page, SettingsState, is_calendar_address, stepped_preset, stepped_timeout,
+    toggled_notice,
 };
 use island_core::clock_timer::{self, ClockTimer};
 use island_core::config;
@@ -1385,7 +1386,7 @@ impl App {
         }
         if std::mem::take(&mut self.alert_opens_update) {
             self.island.remove(Kind::Notification);
-            self.open_settings_on(Page::General);
+            self.open_settings_on(Page::Updates);
             self.refresh();
             return;
         }
@@ -2150,6 +2151,7 @@ impl App {
         let updates: Vec<_> = source.updates().collect();
         let mut reader_health_changed = false;
         let mut settings_health_changed = false;
+        let mut ask_for_access = false;
         for update in updates {
             match update {
                 NotificationUpdate::Seed(ids) => self.notification_queue.seed(ids),
@@ -2171,8 +2173,13 @@ impl App {
                 }
                 NotificationUpdate::Health(health) => {
                     reader_health_changed = true;
+                    ask_for_access |= health == NotificationHealth::AccessUnspecified;
                     let note = match health {
-                        NotificationHealth::Ok | NotificationHealth::AccessUnspecified => None,
+                        NotificationHealth::Ok => None,
+                        NotificationHealth::AccessUnspecified => Some(crate::i18n::t(
+                            "Waiting for you to allow this in Windows. If nothing appears, turn it off and on.",
+                            "Windows'ta izin vermen bekleniyor. Bir \u{15f}ey \u{e7}\u{131}kmazsa kapat\u{131}p a\u{e7}.",
+                        )),
                         NotificationHealth::AccessDenied => Some(crate::i18n::t(
                             "Windows notification access was denied. Grant access in Windows Settings.",
                             "Windows bildirim eri\u{15f}imi reddedildi. Windows Ayarlar\u{131}'ndan izin verin.",
@@ -2182,8 +2189,8 @@ impl App {
                             "Windows bildirimleri okunamad\u{131}. Islora tekrar deneyecek.",
                         )),
                         NotificationHealth::WorkerFailed => Some(crate::i18n::t(
-                            "The notification reader stopped. Try turning Windows notifications off and on again.",
-                            "Bildirim dinleyicisi durdu. Windows bildirimlerini kapat\u{131}p yeniden a\u{e7}may\u{131} deneyin.",
+                            "Notifications stopped. Turn this off and on again.",
+                            "Bildirimler durdu. Bunu kapat\u{131}p yeniden a\u{e7}.",
                         )),
                     };
                     if self.notification_note != note {
@@ -2207,6 +2214,26 @@ impl App {
         self.refresh();
         if settings_health_changed {
             self.sync_settings_window();
+        }
+        if ask_for_access
+            && windows_notifications_by_default(config_store::text().as_deref(), is_test_copy())
+        {
+            self.ask_for_notifications();
+        }
+    }
+
+    /// Asks Windows once. That the setting is then written down keeps every
+    /// later start from asking again.
+    fn ask_for_notifications(&mut self) {
+        let Some(source) = &self.notification_source else {
+            return;
+        };
+        if let Err(error) = settings::try_remember("windows_notifications", "on") {
+            eprintln!("notification access not requested: {error}");
+            return;
+        }
+        if let Err(error) = source.request_access() {
+            eprintln!("notification access request failed: {error}");
         }
     }
 
@@ -2674,13 +2701,13 @@ impl App {
                         ),
                         BackupError::UnsupportedKey(_) => tf(
                             self.language,
-                            "The backup contains a setting that isn't supported or can't be transferred.",
-                            "Yedek desteklenmeyen veya ta\u{15f}\u{131}namaz bir anahtar i\u{e7}eriyor.",
+                            "The backup contains a setting that isn't supported.",
+                            "Yedek desteklenmeyen bir ayar i\u{e7}eriyor.",
                         ),
                         BackupError::InvalidValue(_) => tf(
                             self.language,
-                            "The backup contains an invalid value or a value with prohibited characters.",
-                            "Yedek ge\u{e7}ersiz veya yasakl\u{131} karakter i\u{e7}eren bir de\u{11f}er bar\u{131}nd\u{131}r\u{131}yor.",
+                            "The backup contains an invalid value.",
+                            "Yedek ge\u{e7}ersiz bir de\u{11f}er i\u{e7}eriyor.",
                         ),
                     };
                     self.backup_note = Some(msg.to_owned());
@@ -2877,6 +2904,7 @@ impl App {
             return;
         };
         let mut calendar_note = None;
+        let mut found = None;
         self.escape_warned_calendar = false;
         if self.confirm_action.is_some() && self.confirm_action != Some(action) {
             self.confirm_action = None;
@@ -2892,8 +2920,9 @@ impl App {
                     }
                 }
             }
-            Action::SearchJump { section, .. } => {
+            Action::SearchJump { section, key } => {
                 page = Page::from_section(section);
+                found = Some(key);
                 self.last_settings_page = page;
                 self.search_query.clear();
                 if let Some(window) = &mut self.settings {
@@ -3130,18 +3159,8 @@ impl App {
                 self.refresh();
             }
             Action::QuickTimeout { next } => {
-                let choices = config::QUICK_TIMEOUTS;
-                let current = choices
-                    .iter()
-                    .position(|value| *value == self.quick_timeout)
-                    .unwrap_or(2);
-                let index = if next {
-                    (current + 1) % choices.len()
-                } else {
-                    (current + choices.len() - 1) % choices.len()
-                };
                 let previous = self.quick_timeout;
-                self.quick_timeout = choices[index];
+                self.quick_timeout = stepped_timeout(previous, next);
                 settings::persist_or_rollback(
                     "quick_controls_timeout",
                     &self.quick_timeout.to_string(),
@@ -3445,6 +3464,10 @@ impl App {
                     if settings::transform_or_report(|text| {
                         island_core::settings::reset_feature(text, feature)
                     }) {
+                        if feature == island_core::settings::Feature::General {
+                            // Its default is on, which otherwise waits for the next start.
+                            start_with_windows_by_default();
+                        }
                         self.reload();
                     }
                 }
@@ -3476,6 +3499,9 @@ impl App {
         };
         if let Some(window) = &mut self.settings {
             window.update(state);
+            if let Some(key) = found {
+                window.show_setting(key);
+            }
         }
     }
 
@@ -3624,7 +3650,7 @@ impl App {
         ) {
             self.start_update_check(false);
         }
-        self.open_settings_on(Page::General);
+        self.open_settings_on(Page::Updates);
         self.sync_settings_window();
     }
 
@@ -3654,7 +3680,7 @@ impl App {
         if announce {
             self.announce_updated();
         }
-        self.open_settings_on(Page::General);
+        self.open_settings_on(Page::Updates);
     }
 
     fn announce_updated(&mut self) {
@@ -3894,46 +3920,36 @@ impl App {
         }
     }
 
+    /// One line under the switch that hides the Windows flyout.
     fn native_osd_status_text(&self) -> String {
         let lang = self.language;
         if native_osd::is_self_disabled() {
             return crate::i18n::tf(
                 lang,
-                "Status: Auto-disabled (fail-open) after hide verification failed",
-                "Durum: Gizleme doğrulaması başarısız olduğu için otomatik kapatıldı (fail-open)",
+                "It turned itself off because hiding did not work.",
+                "Gizleme çalışmadığı için kendiliğinden kapandı.",
             )
             .to_owned();
         }
         match native_osd::check_support() {
-            native_osd::OsdSupport::Supported(build) => {
-                if self.native_osd.is_some() {
-                    format!(
-                        "{} (Windows 11 build {build})",
-                        crate::i18n::tf(lang, "Status: Active", "Durum: Aktif")
-                    )
-                } else {
-                    format!(
-                        "{} (Windows 11 build {build})",
-                        crate::i18n::tf(
-                            lang,
-                            "Status: Supported, currently off",
-                            "Durum: Destekleniyor, kapalı"
-                        )
-                    )
-                }
-            }
+            native_osd::OsdSupport::Supported(_) => crate::i18n::tf(
+                lang,
+                "The Windows flyout comes back when Islora closes.",
+                "Islora kapanınca Windows'un kutusu geri gelir.",
+            )
+            .to_owned(),
             native_osd::OsdSupport::UnsupportedBuild(build) => format!(
                 "{} (build {build})",
                 crate::i18n::tf(
                     lang,
-                    "Status: Unsupported Windows build",
-                    "Durum: Desteklenmeyen Windows derlemesi"
+                    "Does not work on this version of Windows",
+                    "Bu Windows sürümünde çalışmaz"
                 )
             ),
             native_osd::OsdSupport::UnknownBuild => crate::i18n::tf(
                 lang,
-                "Status: Windows build unknown",
-                "Durum: Windows derlemesi okunamadı",
+                "Does not work: the version of Windows is unknown.",
+                "Çalışmıyor: Windows sürümü okunamadı.",
             )
             .to_owned(),
         }
@@ -5202,6 +5218,7 @@ impl App {
                     width,
                     height,
                     enabled: true,
+                    offscreen: false,
                     focused: focused == Some(target),
                     toggled,
                     value_text,
@@ -5233,6 +5250,7 @@ impl App {
                     width,
                     height,
                     enabled: true,
+                    offscreen: false,
                     focused: false,
                     toggled: None,
                     value_text: (!activity.detail.is_empty()).then(|| activity.detail.clone()),
@@ -6139,14 +6157,22 @@ fn read_memory_percent() -> Option<u8> {
 }
 
 fn stored_notices_off() -> Vec<String> {
-    config_store::text().map_or_else(Vec::new, |text| config::read_notices_off(&text))
+    config::read_notices_off(&config_store::text().unwrap_or_default())
 }
 
 fn stored_windows_notifications() -> bool {
-    config_store::text()
-        .and_then(|text| config::read_value(&text, "windows_notifications"))
-        .as_deref()
-        == Some("on")
+    config_store::text().is_some_and(|text| {
+        island_core::settings::Settings::read(&text)
+            .notifications
+            .windows_notifications()
+    })
+}
+
+/// Nobody has chosen yet whether Windows notifications show, so they do, and
+/// Windows has to be asked for them once.
+fn windows_notifications_by_default(text: Option<&str>, test_copy: bool) -> bool {
+    !test_copy
+        && text.is_some_and(|text| config::read_value(text, "windows_notifications").is_none())
 }
 
 fn stored_monitor() -> Option<String> {
@@ -6533,11 +6559,14 @@ fn change_start_mode(
     ))
 }
 
+fn is_test_copy() -> bool {
+    std::env::args().any(|a| a == "--only-session" || a == "--second-copy")
+}
+
 /// Islora starts with Windows unless the user said otherwise once. Copies run
 /// by tests and for pictures never touch the real list.
 fn start_with_windows_by_default() {
-    let testing = std::env::args().any(|a| a == "--only-session" || a == "--second-copy");
-    if testing {
+    if is_test_copy() {
         return;
     }
     let result = settings::locked_update(|text, save| {
@@ -7172,11 +7201,41 @@ unsafe extern "system" fn settings_proc(
             });
         }
         WM_LBUTTONDOWN => {
-            with_app(|app| app.settings.as_ref().map(SettingsWindow::take_focus));
+            let (x, y) = pointer_position(lparam);
+            with_app(|app| {
+                if let Some(window) = &mut app.settings {
+                    window.take_focus();
+                    window.grab_scroll_bar(x, y);
+                }
+            });
         }
         WM_LBUTTONUP => {
             let (x, y) = pointer_position(lparam);
-            with_app(|app| app.on_settings_click(x, y));
+            with_app(|app| {
+                let dragged = app
+                    .settings
+                    .as_mut()
+                    .is_some_and(SettingsWindow::release_scroll_bar);
+                if !dragged {
+                    app.on_settings_click(x, y);
+                }
+            });
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| app.settings.as_mut().map(SettingsWindow::lose_scroll_bar));
+        }
+        WM_MOUSEWHEEL => {
+            let turned = (wparam.0 >> 16) as i16;
+            with_app(|app| {
+                let changed = app
+                    .settings
+                    .as_mut()
+                    .and_then(|window| window.on_wheel(turned));
+                if let Some(hovered) = changed {
+                    app.on_settings_hover(hovered);
+                }
+            });
+            return LRESULT(0);
         }
         WM_COMMAND => {
             let control_id = wparam.0 & 0xFFFF;
@@ -7439,6 +7498,18 @@ mod tests {
             Some(MigrationReport::NotNeeded)
         );
         assert_eq!(report_after_reload(current.clone(), &repaired), current);
+    }
+
+    #[test]
+    fn windows_is_asked_for_notifications_once_and_never_by_test_copies() {
+        let asks = |text| windows_notifications_by_default(text, false);
+        assert!(asks(Some("")));
+        assert!(!asks(None));
+        assert!(!asks(Some("windows_notifications = \"off\"\n")));
+        assert!(!windows_notifications_by_default(Some(""), true));
+        // What is written before the question keeps the next start from asking.
+        let written = config::write_value("", "windows_notifications", "on");
+        assert!(!asks(Some(&written)));
     }
 
     const AUTOSTART_PREVIOUS: &str = "autostart = \"off\"\n";

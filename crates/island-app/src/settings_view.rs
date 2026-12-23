@@ -24,15 +24,19 @@ pub const SIDEBAR_COLLAPSED: f32 = 64.0;
 const MARGIN: f32 = 24.0;
 const TOP: f32 = 66.0;
 const GAP: f32 = 10.0;
-const ROW_HEIGHT: f32 = 42.0;
-const CHOICE_HEIGHT: f32 = 38.0;
 const STEP_SIZE: f32 = 32.0;
+/// What stays free below the last thing on a page.
+const BODY_END: f32 = 12.0;
+/// How strong a choice looks that has no effect at the moment.
+pub const DISABLED_OPACITY: f32 = 0.4;
 
 /// How far one press of a duration's buttons moves it, in minutes.
 const PRESET_STEP: u64 = 5;
 const LONGEST_PRESET: u64 = 720;
 
 /// Every notice that can be turned off: its settings key and its English and Turkish labels.
+/// They come in three groups of this many: sound and screen, connections, device.
+const NOTICES_PER_GROUP: usize = 7;
 pub const NOTICES: [(&str, (&str, &str)); 21] = [
     ("volume", ("Volume", "Ses d\u{fc}zeyi")),
     ("brightness", ("Brightness", "Parlakl\u{131}k")),
@@ -46,6 +50,7 @@ pub const NOTICES: [(&str, (&str, &str)); 21] = [
         ("Mic in use", "Mikrofon kullan\u{131}m\u{131}"),
     ),
     ("camera", ("Camera", "Kamera")),
+    ("display", ("Displays", "Ekranlar")),
     ("internet", ("Internet", "\u{130}nternet")),
     ("wifi", ("Wi-Fi", "Wi-Fi")),
     ("vpn", ("VPN", "VPN")),
@@ -53,7 +58,6 @@ pub const NOTICES: [(&str, (&str, &str)); 21] = [
     ("bluetooth_battery", ("Bluetooth battery", "Bluetooth pili")),
     ("airpods", ("AirPods", "AirPods")),
     ("usb", ("USB", "USB")),
-    ("display", ("Displays", "Ekranlar")),
     (
         "screenshot",
         ("Screenshot", "Ekran g\u{f6}r\u{fc}nt\u{fc}s\u{fc}"),
@@ -77,32 +81,30 @@ pub enum Page {
     MusicPlayer,
     Activities,
     SystemNotifications,
-    QuickControls,
     General,
+    Updates,
 }
 
 impl Page {
     pub const ALL: [Page; 7] = [
-        Page::Appearance,
-        Page::SystemIndicators,
-        Page::MusicPlayer,
-        Page::Activities,
-        Page::SystemNotifications,
-        Page::QuickControls,
         Page::General,
+        Page::Appearance,
+        Page::MusicPlayer,
+        Page::SystemIndicators,
+        Page::SystemNotifications,
+        Page::Activities,
+        Page::Updates,
     ];
 
     pub fn label_in(self, lang: Language) -> &'static str {
         match self {
             Page::Appearance => tf(lang, "Appearance", "Görünüm"),
-            Page::SystemIndicators => tf(lang, "System Indicators", "Sistem Göstergeleri"),
+            Page::SystemIndicators => tf(lang, "Indicators", "Göstergeler"),
             Page::MusicPlayer => tf(lang, "Music Player", "Müzik Çalar"),
             Page::Activities => tf(lang, "Activities", "Etkinlikler"),
-            Page::SystemNotifications => {
-                tf(lang, "System & Notifications", "Sistem ve Bildirimler")
-            }
-            Page::QuickControls => tf(lang, "Quick Controls", "Hızlı Kontroller"),
+            Page::SystemNotifications => tf(lang, "Notifications", "Bildirimler"),
             Page::General => tf(lang, "General", "Genel"),
+            Page::Updates => tf(lang, "Updates & Backup", "Güncelleme ve Yedek"),
         }
     }
 
@@ -121,8 +123,8 @@ impl Page {
             Page::MusicPlayer => Section::MusicPlayer,
             Page::Activities => Section::Activities,
             Page::SystemNotifications => Section::SystemNotifications,
-            Page::QuickControls => Section::QuickControls,
             Page::General => Section::General,
+            Page::Updates => Section::Updates,
         }
     }
 
@@ -133,8 +135,8 @@ impl Page {
             Section::MusicPlayer => Page::MusicPlayer,
             Section::Activities => Page::Activities,
             Section::SystemNotifications => Page::SystemNotifications,
-            Section::QuickControls => Page::QuickControls,
             Section::General => Page::General,
+            Section::Updates => Page::Updates,
         }
     }
 
@@ -146,8 +148,8 @@ impl Page {
             Page::MusicPlayer => "\u{E8D6}",
             Page::Activities => "\u{E916}",
             Page::SystemNotifications => "\u{EA8F}",
-            Page::QuickControls => "\u{E9E9}",
             Page::General => "\u{E713}",
+            Page::Updates => "\u{E895}",
         }
     }
 
@@ -162,8 +164,8 @@ impl Page {
             Page::MusicPlayer => Feature::MusicPlayer,
             Page::Activities => Feature::Activities,
             Page::SystemNotifications => Feature::SystemNotifications,
-            Page::QuickControls => Feature::QuickControls,
             Page::General => Feature::General,
+            Page::Updates => Feature::Updates,
         }
     }
 }
@@ -206,10 +208,11 @@ impl Default for OverrideBadges {
     }
 }
 
+/// Says so when Windows or the battery decides instead of the user. Which
+/// settings the user has changed is not marked, as that says nothing they need.
 pub fn caption_with_source_in(base: &str, source: PreferenceSource, lang: Language) -> String {
     match source {
-        PreferenceSource::Default => base.to_owned(),
-        PreferenceSource::Custom => format!("{base} · {}", tf(lang, "Custom", "Özel")),
+        PreferenceSource::Default | PreferenceSource::Custom => base.to_owned(),
         PreferenceSource::Automatic => format!("{base} · {}", tf(lang, "Automatic", "Otomatik")),
     }
 }
@@ -306,6 +309,12 @@ pub struct Control {
     pub look: Look,
     pub bounds: Rect,
     pub label: String,
+    /// A line below the label, for a switch that needs explaining.
+    pub detail: Option<String>,
+    /// What a screen reader says, where the label needs its row to make sense.
+    pub spoken: Option<String>,
+    /// Off for a choice that has no effect at the moment.
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -375,10 +384,100 @@ pub struct SettingsState {
     pub update: UpdateStatus,
 }
 
+/// The part of a page that scrolls: everything between its title and the
+/// bottom of the window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Body {
+    /// Where it shows.
+    pub area: Rect,
+    /// How far it is scrolled, and how far it can be.
+    pub offset: f32,
+    pub max: f32,
+    /// Which of the view's controls and labels belong to it.
+    pub controls: std::ops::Range<usize>,
+    pub labels: std::ops::Range<usize>,
+}
+
+/// The bar that shows how far a page is scrolled, and where it can be grabbed.
+const SCROLL_BAR: f32 = 5.0;
+const SCROLL_GRAB: f32 = 16.0;
+const SHORTEST_THUMB: f32 = 32.0;
+/// Room kept around a control the page scrolls to. Above it there may be the
+/// heading of its group.
+const REVEAL_ABOVE: f32 = 34.0;
+const REVEAL_BELOW: f32 = 16.0;
+
+impl Body {
+    /// The part of the bar that moves, if there is anything to scroll.
+    pub fn thumb(&self) -> Option<Rect> {
+        if self.max <= 0.0 {
+            return None;
+        }
+        let track = self.area.height - 8.0;
+        let height = (track * self.area.height / (self.area.height + self.max))
+            .max(SHORTEST_THUMB)
+            .min(track);
+        Some(Rect {
+            x: self.area.x + self.area.width - SCROLL_BAR - 5.0,
+            y: self.area.y + 4.0 + (track - height) * self.offset / self.max,
+            width: SCROLL_BAR,
+            height,
+        })
+    }
+
+    /// Whether the pointer can take hold of the bar there.
+    pub fn grabs(&self, x: f32, y: f32) -> bool {
+        self.thumb().is_some_and(|thumb| {
+            x >= self.area.x + self.area.width - SCROLL_GRAB
+                && x < self.area.x + self.area.width
+                && y >= thumb.y
+                && y < thumb.y + thumb.height
+        })
+    }
+
+    /// How far to be scrolled once the bar has been dragged `by`, starting at
+    /// the offset `from`.
+    pub fn dragged(&self, from: f32, by: f32) -> f32 {
+        let room = self
+            .thumb()
+            .map_or(0.0, |thumb| self.area.height - 8.0 - thumb.height);
+        if room <= 0.0 {
+            return from;
+        }
+        (from + by * self.max / room).clamp(0.0, self.max)
+    }
+
+    /// How far to be scrolled for all of `rect` to show.
+    pub fn revealing(&self, rect: Rect) -> f32 {
+        let above = rect.y - REVEAL_ABOVE - self.area.y;
+        let below = rect.y + rect.height + REVEAL_BELOW - (self.area.y + self.area.height);
+        let by = if above < 0.0 { above } else { below.max(0.0) };
+        (self.offset + by).clamp(0.0, self.max)
+    }
+
+    /// The part of `rect` that is not scrolled away.
+    pub fn visible(&self, rect: Rect) -> Option<Rect> {
+        let top = rect.y.max(self.area.y);
+        let bottom = (rect.y + rect.height).min(self.area.y + self.area.height);
+        (bottom > top).then_some(Rect {
+            y: top,
+            height: bottom - top,
+            ..rect
+        })
+    }
+
+    fn shows(&self, y: f32) -> bool {
+        y >= self.area.y && y < self.area.y + self.area.height
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub controls: Vec<Control>,
     pub labels: Vec<Label>,
+    /// What holds the rows of one group, and the lines between its rows.
+    pub cards: Vec<Rect>,
+    pub lines: Vec<Rect>,
     pub sidebar_width: f32,
     pub sidebar_compact: bool,
     pub search_field: Option<Rect>,
@@ -386,14 +485,87 @@ pub struct View {
     pub address_field: Option<Rect>,
     /// Persistent config health/status message on the General page for UIA.
     pub status_banner: Option<(String, Rect)>,
+    pub body: Body,
 }
 
 impl View {
+    /// Makes what a page added since `controls` and `labels` its scrolling part
+    /// and moves it up by `offset`, as far as that goes.
+    fn scroll_from(&mut self, controls: usize, labels: usize, area: Rect, offset: f32) {
+        let controls = controls..self.controls.len();
+        let labels = labels..self.labels.len();
+        let end = |rect: &Rect| rect.y + rect.height;
+        let bottom = self.controls[controls.clone()]
+            .iter()
+            .map(|control| end(&control.bounds))
+            .chain(
+                self.labels[labels.clone()]
+                    .iter()
+                    .map(|label| end(&label.bounds)),
+            )
+            .chain(self.cards.iter().map(end))
+            .chain(self.address_field.iter().map(end))
+            .fold(area.y, f32::max);
+        let max = (bottom + BODY_END - (area.y + area.height)).max(0.0);
+        let offset = offset.clamp(0.0, max);
+        for control in &mut self.controls[controls.clone()] {
+            control.bounds.y -= offset;
+        }
+        for label in &mut self.labels[labels.clone()] {
+            label.bounds.y -= offset;
+        }
+        let rest = self
+            .cards
+            .iter_mut()
+            .chain(&mut self.lines)
+            .chain(&mut self.preview)
+            .chain(&mut self.address_field)
+            .chain(self.status_banner.iter_mut().map(|(_, rect)| rect));
+        for rect in rest {
+            rect.y -= offset;
+        }
+        self.body = Body {
+            area,
+            offset,
+            max,
+            controls,
+            labels,
+        };
+    }
+
+    /// The part of a control that can be seen, which scrolling can change.
+    pub fn visible(&self, index: usize) -> Option<Rect> {
+        let bounds = self.controls.get(index)?.bounds;
+        if self.body.controls.contains(&index) {
+            self.body.visible(bounds)
+        } else {
+            Some(bounds)
+        }
+    }
+
+    /// Where the page has to be scrolled to for the keyboard to be seen.
+    pub fn offset_for(&self, focus: Focus) -> f32 {
+        let rect = match focus {
+            Focus::Search => None,
+            Focus::Address => self.address_field,
+            Focus::Control(action) => self
+                .controls
+                .iter()
+                .enumerate()
+                .find(|(_, control)| control.action == action)
+                .filter(|(index, _)| self.body.controls.contains(index))
+                .map(|(_, control)| control.bounds),
+        };
+        rect.map_or(self.body.offset, |rect| self.body.revealing(rect))
+    }
+
     pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
         self.controls
             .iter()
-            .find(|control| control.bounds.contains(x, y))
-            .map(|control| control.action)
+            .enumerate()
+            .filter(|(index, _)| !self.body.controls.contains(index) || self.body.shows(y))
+            .find(|(_, control)| control.enabled && control.bounds.contains(x, y))
+            .map(|(_, control)| control.action)
     }
 
     pub fn bounds_of(&self, action: Action) -> Option<Rect> {
@@ -404,6 +576,57 @@ impl View {
     }
 
     /// What Tab walks through, in reading order: search (if visible), pages, then the page.
+    /// What a search result with this setting name leads to on its page. A
+    /// setting that has no effect now, or is not there, leads to the nearest one
+    /// above it, which is what it depends on.
+    pub fn focus_for_key(&self, key: &str) -> Option<Focus> {
+        if key == "calendar_ics_url" {
+            return self.address_field.map(|_| Focus::Address);
+        }
+        let body = &self.controls[self.body.controls.clone()];
+        let found = body
+            .iter()
+            .position(|control| {
+                matches!(
+                    (key, control.action),
+                    ("material", Action::Material(_))
+                        | ("island_style", Action::Style(_))
+                        | ("reduced_motion", Action::ReducedMotion)
+                        | ("visible_idle", Action::VisibleIdle)
+                        | ("settings_theme", Action::SettingsTheme(_))
+                        | ("indicator_style", Action::IndicatorStyle(_))
+                        | ("suppress_native_osd", Action::SuppressNativeOsd)
+                        | ("notices_off", Action::Notice(_))
+                        | ("media_layout", Action::MediaLayout(_))
+                        | ("album_artwork_color", Action::AlbumArtworkColor)
+                        | ("sound_wave", Action::SoundWave)
+                        | ("wave_shape", Action::WaveShape(_))
+                        | ("wave_pattern", Action::WavePattern(_))
+                        | ("wave_style", Action::WaveStyle(_))
+                        | ("airpods_ear_pause", Action::AirPodsEarPause)
+                        | ("task_layout", Action::Layout(_))
+                        | ("progress_style", Action::Progress(_))
+                        | ("timer_presets", Action::Preset { .. })
+                        | ("start_mode", Action::Mode(_))
+                        | ("windows_notifications", Action::WindowsNotifications)
+                        | ("suppress_native_toast", Action::SuppressNativeToast)
+                        | ("focus_hides_notifications", Action::FocusHidesNotifications)
+                        | ("muted_apps", Action::ClearMutedApps)
+                        | ("quick_controls_timeout", Action::QuickTimeout { .. })
+                        | ("autostart", Action::Autostart)
+                        | ("language", Action::Language(_))
+                        | ("monitor", Action::MonitorStep { .. })
+                        | ("update_check", Action::UpdateCheck)
+                        | ("backup_restore", Action::ExportBackup)
+                )
+            })
+            .map_or(body.len(), |index| index + 1);
+        body[..found]
+            .iter()
+            .rfind(|control| control.enabled)
+            .map(|control| Focus::Control(control.action))
+    }
+
     pub fn focus_order(&self, page: Page) -> Vec<Focus> {
         let mut order: Vec<Focus> = Vec::with_capacity(self.controls.len() + 2);
         if self.search_field.is_some() {
@@ -412,6 +635,7 @@ impl View {
         order.extend(
             self.controls
                 .iter()
+                .filter(|control| control.enabled)
                 .map(|control| Focus::Control(control.action)),
         );
         if page.has_address_field() && self.address_field.is_some() {
@@ -445,6 +669,9 @@ impl View {
             look,
             bounds,
             label: label.into(),
+            detail: None,
+            spoken: None,
+            enabled: true,
         });
     }
 
@@ -465,16 +692,18 @@ impl View {
         });
     }
 
-    /// Equal choices side by side within an arbitrary horizontal band.
-    fn choices_in<const N: usize>(
+    fn choices_with_gap<const N: usize>(
         &mut self,
-        x: f32,
-        y: f32,
-        total_width: f32,
-        height: f32,
+        area: Rect,
+        gap: f32,
         items: [(Action, bool, &str); N],
     ) {
-        let gap = 8.0;
+        let Rect {
+            x,
+            y,
+            width: total_width,
+            height,
+        } = area;
         let width = (total_width - gap * (N - 1) as f32) / N as f32;
         for (index, (action, selected, label)) in items.into_iter().enumerate() {
             let bounds = Rect {
@@ -511,7 +740,18 @@ pub fn view(state: &SettingsState) -> View {
     view_in(state, WINDOW_WIDTH, WINDOW_HEIGHT)
 }
 
+#[cfg(test)]
 pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> View {
+    view_scrolled(state, window_width, window_height, 0.0)
+}
+
+/// `offset` is how far the page should be scrolled; the view says how far it is.
+pub fn view_scrolled(
+    state: &SettingsState,
+    window_width: f32,
+    window_height: f32,
+    offset: f32,
+) -> View {
     let window_width = window_width.max(MIN_WINDOW_WIDTH);
     let window_height = window_height.max(MIN_WINDOW_HEIGHT);
     let sidebar_compact = window_width < SIDEBAR_COLLAPSE_WIDTH;
@@ -635,43 +875,44 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
         centered: false,
     });
 
+    let (controls, labels) = (view.controls.len(), view.labels.len());
     match state.page {
         Page::Appearance => appearance(&mut view, state, metrics),
         Page::SystemIndicators => system_indicators(&mut view, state, metrics),
         Page::MusicPlayer => music_player(&mut view, state, metrics),
         Page::Activities => activities(&mut view, state, metrics),
         Page::SystemNotifications => system_notifications(&mut view, state, metrics),
-        Page::QuickControls => quick_controls(&mut view, state, metrics),
         Page::General => general(&mut view, state, metrics),
+        Page::Updates => updates(&mut view, state, metrics),
     }
+    let area = Rect {
+        x: sidebar_width,
+        y: TOP - 6.0,
+        width: window_width - sidebar_width,
+        height: window_height - (TOP - 6.0),
+    };
+    view.scroll_from(controls, labels, area, offset);
 
-    let (reset_action, reset_label) = if state.page == Page::General {
-        let label = if state.confirm_action == Some(Action::ResetAll) {
-            tf(lang, "Confirm reset all", "Tümünü sıfırla (onayla)")
-        } else {
-            tf(lang, "Reset all settings", "Tüm ayarları sıfırla")
-        };
-        (Action::ResetAll, label)
-    } else {
+    // The last page has a button that resets everything instead.
+    if state.page != Page::Updates {
         let action = Action::ResetFeature(state.page.feature());
         let label = if state.confirm_action == Some(action) {
             tf(lang, "Confirm reset", "Sıfırlamayı onayla")
         } else {
             tf(lang, "Reset section", "Bölümü sıfırla")
         };
-        (action, label)
-    };
-    view.control(
-        reset_action,
-        Look::Button,
-        Rect {
-            x: left + width - reset_w,
-            y: 22.0,
-            width: reset_w,
-            height: 30.0,
-        },
-        reset_label,
-    );
+        view.control(
+            action,
+            Look::Button,
+            Rect {
+                x: left + width - reset_w,
+                y: 22.0,
+                width: reset_w,
+                height: 30.0,
+            },
+            label,
+        );
+    }
 
     view
 }
@@ -729,37 +970,19 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
 
 fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
+    let gap = 14.0;
     let preview = m.preview_rect(96.0);
     view.preview = Some(preview);
-    view.caption_in(
-        tf(
-            lang,
-            "Your choices apply live to the island",
-            "Seçimlerin gerçek island'a da hemen uygulanır",
-        ),
-        m.left,
-        preview.y + preview.height + 6.0,
-        m.width,
-    );
 
-    let half = (m.width - GAP) / 2.0;
-    let right_x = m.left + half + GAP;
-    let y0 = preview.y + preview.height + 32.0;
-    view.caption_in(
+    let y = preview.y + preview.height + gap;
+    let mut group = Group::new(view, m, y, tf(lang, "Island", "Ada"));
+    group.choices(
         caption_with_source_in(
             tf(lang, "Surface", "Tasarım"),
             state.overrides.material,
             lang,
         ),
-        m.left,
-        y0,
-        half,
-    );
-    view.choices_in(
-        m.left,
-        y0 + 20.0,
-        half,
-        CHOICE_HEIGHT,
+        (43.0, false, true),
         [
             (
                 Action::Material(Material::Black),
@@ -773,21 +996,13 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             ),
         ],
     );
-    view.caption_in(
+    group.choices(
         caption_with_source_in(
             tf(lang, "Shape", "Biçim"),
             state.overrides.island_style,
             lang,
         ),
-        right_x,
-        y0,
-        half,
-    );
-    view.choices_in(
-        right_x,
-        y0 + 20.0,
-        half,
-        CHOICE_HEIGHT,
+        (43.0, false, true),
         [
             (
                 Action::Style(IslandStyle::Island),
@@ -801,107 +1016,52 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             ),
         ],
     );
-
-    let y1 = y0 + 70.0;
-    view.caption_in(
-        caption_with_source_in(
-            tf(lang, "Settings window theme", "Ayarlar penceresi teması"),
-            state.overrides.settings_theme,
-            lang,
-        ),
-        m.left,
-        y1,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y1 + 20.0,
-        m.width,
-        CHOICE_HEIGHT,
-        SettingsTheme::ALL.map(|theme| {
-            let lbl = match theme {
-                SettingsTheme::System => tf(lang, "System", "Sistem"),
-                SettingsTheme::Dark => tf(lang, "Dark", "Koyu"),
-                SettingsTheme::Light => tf(lang, "Light", "Açık"),
-            };
-            (
-                Action::SettingsTheme(theme),
-                state.settings_theme == theme,
-                lbl,
-            )
-        }),
-    );
-
-    let y2 = y1 + 74.0;
-    view.control(
-        Action::ReducedMotion,
-        Look::Switch {
-            on: state.reduced_motion,
-        },
-        Rect {
-            x: m.left,
-            y: y2,
-            width: half,
-            height: ROW_HEIGHT,
-        },
-        tf(lang, "Reduce motion", "Hareketi azalt"),
-    );
-    view.control(
+    group.switch(
         Action::VisibleIdle,
-        Look::Switch {
-            on: state.visible_idle,
-        },
-        Rect {
-            x: right_x,
-            y: y2,
-            width: half,
-            height: ROW_HEIGHT,
-        },
-        tf(lang, "Visible idle", "Boşta görünür"),
-    );
-    view.caption_in(
+        state.visible_idle,
+        tf(lang, "Show a clock when idle", "Boşta saat göster").to_owned(),
         tf(
             lang,
-            "Shows a compact clock pill when no activity is running",
-            "Boşta görünür açıkken etkinlik olmadığında kompakt saat gösterilir",
+            "The island stays on screen as a small clock.",
+            "Gösterecek bir şey yokken ada küçük bir saat olarak kalır.",
         ),
-        m.left,
-        y2 + ROW_HEIGHT + 8.0,
-        m.width,
+    );
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Motion", "Hareket"));
+    group.switch(
+        Action::ReducedMotion,
+        state.reduced_motion,
+        tf(lang, "Reduce motion", "Hareketi azalt").to_owned(),
+        tf(
+            lang,
+            "Shorter transitions and a still sound wave.",
+            "Geçişler kısalır, ses dalgası durağan kalır.",
+        ),
     );
 }
 
 fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let preview = m.preview_rect(96.0);
+    let narrow = m.width < 540.0;
+    let gap = 14.0;
+    // Tall enough for the largest style, so that the page stays still.
+    let preview = m.preview_rect(120.0);
     view.preview = Some(preview);
-    view.caption_in(
-        tf(
-            lang,
-            "Volume, brightness, battery, Wi-Fi, CPU, and memory indicators",
-            "Ses, parlaklık, pil, Wi-Fi, işlemci ve bellek göstergeleri",
-        ),
-        m.left,
-        preview.y + preview.height + 6.0,
-        m.width,
-    );
 
-    let y0 = preview.y + preview.height + 36.0;
-    view.caption_in(
+    let mut group = Group::new(
+        view,
+        m,
+        preview.y + preview.height + gap,
+        tf(lang, "Appearance", "Görünüm"),
+    );
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Indicator style", "Sistem göstergesi görünümü"),
+            tf(lang, "Style", "Stil"),
             state.overrides.indicator_style,
             lang,
         ),
-        m.left,
-        y0,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y0 + 22.0,
-        m.width,
-        CHOICE_HEIGHT,
+        (43.0, narrow, true),
         IndicatorStyle::ALL.map(|style| {
             let lbl = match style {
                 IndicatorStyle::Ring => tf(lang, "Ring", "Halka"),
@@ -915,81 +1075,487 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-
-    let y1 = y0 + 78.0;
-    view.control(
+    group.switch(
         Action::SuppressNativeOsd,
-        Look::Switch {
-            on: state.suppress_native_osd,
-        },
-        Rect {
-            x: m.left,
-            y: y1,
-            width: m.width,
-            height: ROW_HEIGHT,
-        },
+        state.suppress_native_osd,
         tf(
             lang,
             "Hide Windows volume & brightness flyout",
             "Windows ses ve parlaklık kutusunu gizle",
-        ),
-    );
-    view.caption_in(
-        state.native_osd_status.clone().unwrap_or_else(|| {
-            tf(
-                lang,
-                "Works only on Windows 11 builds where it was checked",
-                "Yalnızca denendiği Windows 11 sürümlerinde çalışır",
-            )
-            .to_owned()
-        }),
-        m.left,
-        y1 + ROW_HEIGHT + 8.0,
-        m.width,
-    );
-    view.caption_in(
-        tf(
+        )
+        .to_owned(),
+        state.native_osd_status.as_deref().unwrap_or(tf(
             lang,
-            "The Windows flyout comes back if something fails or Islora closes",
-            "Bir hata olursa ya da Islora kapanırsa Windows'un kutusu geri gelir",
-        ),
-        m.left,
-        y1 + ROW_HEIGHT + 28.0,
-        m.width,
+            "Works only on Windows 11 builds where it was checked",
+            "Yalnızca denendiği Windows 11 sürümlerinde çalışır",
+        )),
     );
+    let mut y = group.y + gap;
+
+    let headings = [
+        tf(lang, "Sound and screen", "Ses ve ekran"),
+        tf(lang, "Connections", "Bağlantılar"),
+        tf(lang, "Device", "Cihaz"),
+    ];
+    for (part, heading) in headings.into_iter().enumerate() {
+        let mut group = Group::new(view, m, y, heading);
+        let first = part * NOTICES_PER_GROUP;
+        let notices: Vec<_> = (first..first + NOTICES_PER_GROUP)
+            .map(|index| {
+                let (setting, (en, tr)) = NOTICES[index];
+                let on = !state.notices_off.iter().any(|name| name == setting);
+                (Action::Notice(index), on, tf(lang, en, tr))
+            })
+            .collect();
+        group.switches(&notices);
+        y = group.y + gap;
+    }
+}
+
+/// Rows of settings that belong together, under a heading, from the top down.
+struct Group<'a> {
+    view: &'a mut View,
+    m: Metrics,
+    y: f32,
+    card: usize,
+}
+
+const GROUP_INSET: f32 = 12.0;
+const SWITCH_ROW: f32 = 44.0;
+const ROW_CHOICE: f32 = 30.0;
+/// The column of the names beside choices.
+const NAME: f32 = 104.0;
+
+impl<'a> Group<'a> {
+    fn new(view: &'a mut View, m: Metrics, y: f32, heading: &str) -> Self {
+        view.caption_in(heading, m.left + 2.0, y, m.width - 4.0);
+        let y = y + 20.0;
+        view.cards.push(Rect {
+            x: m.left,
+            y,
+            width: m.width,
+            height: 0.0,
+        });
+        let card = view.cards.len() - 1;
+        Self { view, m, y, card }
+    }
+
+    /// Room for one more row. Returns where it starts.
+    fn row(&mut self, height: f32) -> f32 {
+        let card = &mut self.view.cards[self.card];
+        if card.height > 0.0 {
+            self.view.lines.push(Rect {
+                x: self.m.left + GROUP_INSET,
+                y: self.y,
+                width: self.m.width - GROUP_INSET * 2.0,
+                height: 1.0,
+            });
+        }
+        card.height += height;
+        let top = self.y;
+        self.y += height;
+        top
+    }
+
+    fn switch(&mut self, action: Action, on: bool, label: String, detail: &str) {
+        let y = self.row(SWITCH_ROW);
+        let bounds = Rect {
+            x: self.m.left,
+            y,
+            width: self.m.width,
+            height: SWITCH_ROW,
+        };
+        self.view
+            .control(action, Look::Switch { on }, bounds, label);
+        if let Some(control) = self.view.controls.last_mut() {
+            control.detail = Some(detail.to_owned());
+        }
+    }
+
+    /// The last control added takes effect only when `enabled`.
+    fn enable_last(&mut self, enabled: bool) {
+        if let Some(control) = self.view.controls.last_mut() {
+            control.enabled = enabled;
+        }
+    }
+
+    /// Short switches, two beside each other.
+    fn switches(&mut self, items: &[(Action, bool, &str)]) {
+        const COLUMNS: usize = 2;
+        const ROW: f32 = 36.0;
+        let width = self.m.width / COLUMNS as f32;
+        for pair in items.chunks(COLUMNS) {
+            let y = self.row(ROW);
+            for (column, (action, on, label)) in pair.iter().enumerate() {
+                let bounds = Rect {
+                    x: self.m.left + column as f32 * width,
+                    y,
+                    width,
+                    height: ROW,
+                };
+                self.view
+                    .control(*action, Look::Switch { on: *on }, bounds, *label);
+            }
+        }
+    }
+
+    /// A name with buttons at the end of its row. A short button also has a name
+    /// that says enough on its own.
+    fn buttons(
+        &mut self,
+        title: &str,
+        detail: &str,
+        items: &[(Action, &'static str, Option<&'static str>)],
+    ) {
+        let y = self.y;
+        let mut right = self.m.left + self.m.width - 8.0;
+        let width_of = |label: &str| (label.chars().count() as f32 * 7.0 + 26.0).max(92.0);
+        let taken: f32 = items
+            .iter()
+            .map(|(_, label, _)| width_of(label) + 8.0)
+            .sum();
+        self.lines(
+            title,
+            detail,
+            self.m.width - GROUP_INSET * 2.0 - taken,
+            false,
+        );
+        let first = self.view.controls.len();
+        for (action, label, spoken) in items.iter().rev() {
+            let width = width_of(label);
+            right -= width;
+            let bounds = Rect {
+                x: right,
+                y: y + (SWITCH_ROW - ROW_CHOICE) / 2.0,
+                width,
+                height: ROW_CHOICE,
+            };
+            right -= 8.0;
+            self.view.control(*action, Look::Button, bounds, *label);
+            if let Some(control) = self.view.controls.last_mut() {
+                control.spoken = spoken.map(str::to_owned);
+            }
+        }
+        // The keyboard goes from left to right.
+        self.view.controls[first..].reverse();
+    }
+
+    /// A row of its own with a line of text and, if there is any, one below it.
+    /// Returns the row.
+    fn lines(&mut self, title: &str, detail: &str, width: f32, bold: bool) -> Rect {
+        let y = self.row(SWITCH_ROW);
+        let x = self.m.left + GROUP_INSET;
+        let title_height = if detail.is_empty() { SWITCH_ROW } else { 20.0 };
+        let top = if detail.is_empty() { y } else { y + 4.0 };
+        self.view.labels.push(Label {
+            text: title.to_owned(),
+            bounds: Rect {
+                x,
+                y: top,
+                width,
+                height: title_height,
+            },
+            size: 13.5,
+            bold,
+            opacity: 1.0,
+            centered: false,
+        });
+        if !detail.is_empty() {
+            self.view.labels.push(Label {
+                text: detail.to_owned(),
+                bounds: Rect {
+                    x,
+                    y: y + 24.0,
+                    width,
+                    height: 16.0,
+                },
+                size: 12.0,
+                bold: false,
+                opacity: 0.65,
+                centered: false,
+            });
+        }
+        Rect {
+            x,
+            y,
+            width,
+            height: SWITCH_ROW,
+        }
+    }
+
+    /// A name with a value that steps back and forth.
+    fn stepper(
+        &mut self,
+        label: &str,
+        value: String,
+        (back, before, back_name): (Action, &'static str, String),
+        (on, after, on_name): (Action, &'static str, String),
+    ) {
+        let y = self.row(SWITCH_ROW);
+        let x = self.m.left + NAME;
+        let right = self.m.left + self.m.width - 8.0;
+        let step = |x| Rect {
+            x,
+            y: y + (SWITCH_ROW - STEP_SIZE) / 2.0,
+            width: STEP_SIZE,
+            height: STEP_SIZE,
+        };
+        self.view.control(back, Look::Step, step(x), before);
+        self.spoken(back_name);
+        self.view
+            .control(on, Look::Step, step(right - STEP_SIZE), after);
+        self.spoken(on_name);
+        let mut text = |text, x, width, centered| {
+            self.view.labels.push(Label {
+                text,
+                bounds: Rect {
+                    x,
+                    y,
+                    width,
+                    height: SWITCH_ROW,
+                },
+                size: 13.5,
+                bold: centered,
+                opacity: 1.0,
+                centered,
+            });
+        };
+        text(
+            label.to_owned(),
+            self.m.left + GROUP_INSET,
+            NAME - GROUP_INSET - 4.0,
+            false,
+        );
+        text(value, x + STEP_SIZE, right - x - STEP_SIZE * 2.0, true);
+    }
+
+    /// A line that explains the row above it, in the same row.
+    fn hint(&mut self, text: &str) {
+        const HEIGHT: f32 = 22.0;
+        let y = self.y;
+        self.view.labels.push(Label {
+            text: text.to_owned(),
+            bounds: Rect {
+                x: self.m.left + GROUP_INSET,
+                y,
+                width: self.m.width - GROUP_INSET * 2.0,
+                height: 18.0,
+            },
+            size: 12.0,
+            bold: false,
+            opacity: 0.65,
+            centered: false,
+        });
+        self.more(HEIGHT);
+    }
+
+    /// Makes the last row higher.
+    fn more(&mut self, height: f32) {
+        self.view.cards[self.card].height += height;
+        self.y += height;
+    }
+
+    /// The four durations of the home view beside each other, below their name.
+    fn presets(&mut self, title: &str, presets: [u64; 4], lang: Language) {
+        const NAME_HEIGHT: f32 = 24.0;
+        const ROW: f32 = 40.0;
+        let y = self.row(NAME_HEIGHT + ROW);
+        self.view.labels.push(Label {
+            text: title.to_owned(),
+            bounds: Rect {
+                x: self.m.left + GROUP_INSET,
+                y: y + 4.0,
+                width: self.m.width - GROUP_INSET * 2.0,
+                height: NAME_HEIGHT - 4.0,
+            },
+            size: 13.5,
+            bold: false,
+            opacity: 1.0,
+            centered: false,
+        });
+        let y = y + NAME_HEIGHT + 2.0;
+        let width = (self.m.width - 16.0 - GAP * 3.0) / 4.0;
+        for (index, minutes) in presets.into_iter().enumerate() {
+            let x = self.m.left + 8.0 + index as f32 * (width + GAP);
+            let value = format!("{minutes} {}", tf(lang, "min", "dk"));
+            for (longer, sign, spoken, x) in [
+                (false, "−", tf(lang, "shorter", "azalt"), x),
+                (
+                    true,
+                    "+",
+                    tf(lang, "longer", "artır"),
+                    x + width - STEP_SIZE,
+                ),
+            ] {
+                let bounds = Rect {
+                    x,
+                    y,
+                    width: STEP_SIZE,
+                    height: STEP_SIZE,
+                };
+                self.view
+                    .control(Action::Preset { index, longer }, Look::Step, bounds, sign);
+                self.spoken(format!("{value}: {spoken}"));
+            }
+            self.view.labels.push(Label {
+                text: value,
+                bounds: Rect {
+                    x: x + STEP_SIZE,
+                    y,
+                    width: width - STEP_SIZE * 2.0,
+                    height: STEP_SIZE,
+                },
+                size: 13.5,
+                bold: true,
+                opacity: 1.0,
+                centered: true,
+            });
+        }
+    }
+
+    /// The box for the calendar address with its button, below its name.
+    fn address(&mut self, title: &str, detail: &str, save: &str) {
+        const BUTTON: f32 = 138.0;
+        const FIELD: f32 = 34.0;
+        self.lines(title, detail, self.m.width - GROUP_INSET * 2.0, false);
+        let y = self.y + 2.0;
+        self.more(FIELD + 10.0);
+        let left = self.m.left + 8.0;
+        let width = self.m.width - 16.0;
+        self.view.address_field = Some(Rect {
+            x: left,
+            y,
+            width: width - BUTTON - GAP,
+            height: FIELD,
+        });
+        let bounds = Rect {
+            x: left + width - BUTTON,
+            y,
+            width: BUTTON,
+            height: FIELD,
+        };
+        self.view
+            .control(Action::SaveCalendar, Look::Button, bounds, save);
+    }
+
+    /// The name of the last control for a screen reader.
+    fn spoken(&mut self, name: String) {
+        if let Some(control) = self.view.controls.last_mut() {
+            control.spoken = Some(name);
+        }
+    }
+
+    /// A line of text on its own.
+    fn note(&mut self, text: &str) {
+        let y = self.row(SWITCH_ROW);
+        self.text(text, y, self.m.width - GROUP_INSET * 2.0, 0.65);
+    }
+
+    /// A line of text with a button at its end.
+    fn button(&mut self, text: &str, action: Action, label: &str) {
+        const WIDTH: f32 = 130.0;
+        let y = self.row(SWITCH_ROW);
+        self.text(text, y, self.m.width - GROUP_INSET * 2.0 - WIDTH - GAP, 1.0);
+        let bounds = Rect {
+            x: self.m.left + self.m.width - 8.0 - WIDTH,
+            y: y + (SWITCH_ROW - ROW_CHOICE) / 2.0,
+            width: WIDTH,
+            height: ROW_CHOICE,
+        };
+        self.view.control(action, Look::Button, bounds, label);
+    }
+
+    fn text(&mut self, text: &str, y: f32, width: f32, opacity: f32) {
+        self.view.labels.push(Label {
+            text: text.to_owned(),
+            bounds: Rect {
+                x: self.m.left + GROUP_INSET,
+                y,
+                width,
+                height: SWITCH_ROW,
+            },
+            size: 13.5,
+            bold: false,
+            opacity,
+            centered: false,
+        });
+    }
+
+    /// A name with its choices beside it, or below it when `stacked`.
+    fn choices<const N: usize>(
+        &mut self,
+        label: String,
+        (height, stacked, enabled): (f32, bool, bool),
+        items: [(Action, bool, &str); N],
+    ) {
+        const NAME_HEIGHT: f32 = 22.0;
+        // A name that says who decides does not fit in its column.
+        let stacked = stacked || label.contains(" · ");
+        let above = if stacked { NAME_HEIGHT } else { 0.0 };
+        let y = self.row(height + above);
+        let left = self.m.left + GROUP_INSET;
+        let (name, x) = if stacked {
+            let name = Rect {
+                x: left,
+                y: y + 5.0,
+                width: self.m.width - GROUP_INSET * 2.0,
+                height: NAME_HEIGHT - 3.0,
+            };
+            (name, self.m.left + 8.0)
+        } else {
+            let name = Rect {
+                x: left,
+                y,
+                width: NAME - GROUP_INSET - 4.0,
+                height,
+            };
+            (name, self.m.left + NAME)
+        };
+        self.view.labels.push(Label {
+            text: label,
+            bounds: name,
+            size: 13.5,
+            bold: false,
+            opacity: if enabled { 1.0 } else { DISABLED_OPACITY },
+            centered: false,
+        });
+        let area = Rect {
+            x,
+            y: y + above + (height - ROW_CHOICE) / 2.0,
+            width: self.m.left + self.m.width - 8.0 - x,
+            height: ROW_CHOICE,
+        };
+        self.view.choices_with_gap(area, 6.0, items);
+        let first = self.view.controls.len() - N;
+        for control in &mut self.view.controls[first..] {
+            control.enabled = enabled;
+        }
+    }
 }
 
 fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let preview = m.preview_rect(80.0);
+    // From the smallest window up to the usual one, everything gets more air.
+    let room = ((m.height - MIN_WINDOW_HEIGHT) / 60.0).clamp(0.0, 1.0);
+    let narrow = m.width < 540.0;
+    let gap = 10.0 + 4.0 * room;
+    let row = 40.0 + 3.0 * room;
+    let preview = m.preview_rect(if narrow { 56.0 } else { 64.0 } + 20.0 * room);
     view.preview = Some(preview);
-    view.caption_in(
-        tf(
-            lang,
-            "Music layout and decorative sound wave settings",
-            "Müzik görünümü ve dekoratif ses dalgası ayarları",
-        ),
-        m.left,
-        preview.y + preview.height + 4.0,
-        m.width,
-    );
 
-    let y0 = preview.y + preview.height + 26.0;
-    view.caption_in(
+    let mut group = Group::new(
+        view,
+        m,
+        preview.y + preview.height + gap,
+        tf(lang, "Appearance", "Görünüm"),
+    );
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Music layout", "Müzik görünümü"),
+            tf(lang, "Music layout", "Müzik düzeni"),
             state.overrides.media_layout,
             lang,
         ),
-        m.left,
-        y0,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y0 + 19.0,
-        m.width,
-        36.0,
+        (row, false, true),
         MediaLayout::ALL.map(|layout| {
             let lbl = match layout {
                 MediaLayout::Compact => tf(lang, "Compact", "Kompakt"),
@@ -1003,81 +1569,50 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-
-    let y1 = y0 + 62.0;
-    view.control(
+    group.switch(
         Action::AlbumArtworkColor,
-        Look::Switch {
-            on: state.album_artwork_color,
-        },
-        Rect {
-            x: m.left,
-            y: y1,
-            width: m.width,
-            height: 36.0,
-        },
+        state.album_artwork_color,
         caption_with_source_in(
             tf(lang, "Album artwork color", "Albüm kapağı rengi"),
             state.overrides.album_artwork_color,
             lang,
         ),
-    );
-    view.caption_in(
         tf(
             lang,
             "Matches the sound wave and progress bar to the album artwork.",
             "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
         ),
-        m.left,
-        y1 + 38.0,
-        m.width,
     );
+    let y = group.y + gap;
 
-    let y2 = y1 + 62.0;
-    view.control(
+    let shown = state.sound_wave;
+    let mut group = Group::new(view, m, y, tf(lang, "Sound wave", "Ses dalgası"));
+    group.switch(
         Action::SoundWave,
-        Look::Switch {
-            on: state.sound_wave,
-        },
-        Rect {
-            x: m.left,
-            y: y2,
-            width: m.width,
-            height: 36.0,
-        },
+        shown,
         caption_with_source_in(
-            tf(lang, "Sound wave", "Ses dalgası"),
+            tf(lang, "Show the sound wave", "Ses dalgasını göster"),
             state.overrides.sound_wave,
             lang,
         ),
+        if shown {
+            tf(
+                lang,
+                "Decorative playback indicator; does not analyze audio.",
+                "Dekoratif müzik göstergesi; ses analizi yapmaz.",
+            )
+        } else {
+            tf(
+                lang,
+                "While this is off, shape, pattern and motion are not used.",
+                "Bu kapalıyken şekil, desen ve hareket kullanılmaz.",
+            )
+        },
     );
-    view.caption_in(
-        tf(
-            lang,
-            "Decorative playback indicator; does not analyze audio",
-            "Dekoratif müzik göstergesi; ses analizi yapmaz",
-        ),
-        m.left,
-        y2 + 38.0,
-        m.width,
-    );
-
-    let y3 = y2 + 62.0;
-    view.caption_in(
-        caption_with_source_in(
-            tf(lang, "Wave shape", "Dalga şekli"),
-            state.overrides.wave_shape,
-            lang,
-        ),
-        m.left,
-        y3,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y3 + 19.0,
-        m.width,
-        36.0,
+    group.choices(
+        caption_with_source_in(tf(lang, "Shape", "Şekil"), state.overrides.wave_shape, lang),
+        // Four long names need the whole width of a narrow window.
+        (row, narrow, shown),
         WaveShape::ALL.map(|shape| {
             let lbl = match shape {
                 WaveShape::ClassicBars => tf(lang, "Classic Bars", "Klasik Çubuk"),
@@ -1088,25 +1623,13 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             (Action::WaveShape(shape), state.wave_shape == shape, lbl)
         }),
     );
-
-    let half = (m.width - GAP) / 2.0;
-    let right_x = m.left + half + GAP;
-    let y4 = y3 + 61.0;
-    view.caption_in(
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Wave pattern", "Dalga deseni"),
+            tf(lang, "Pattern", "Desen"),
             state.overrides.wave_pattern,
             lang,
         ),
-        m.left,
-        y4,
-        half,
-    );
-    view.choices_in(
-        m.left,
-        y4 + 19.0,
-        half,
-        36.0,
+        (row, false, shown),
         WavePattern::ALL.map(|pattern| {
             let lbl = match pattern {
                 WavePattern::Breathe => tf(lang, "Breathe", "Nefes"),
@@ -1120,21 +1643,13 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             )
         }),
     );
-    view.caption_in(
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Wave motion", "Dalga hareketi"),
+            tf(lang, "Motion", "Hareket"),
             state.overrides.wave_style,
             lang,
         ),
-        right_x,
-        y4,
-        half,
-    );
-    view.choices_in(
-        right_x,
-        y4 + 19.0,
-        half,
-        36.0,
+        (row, false, shown),
         WaveStyle::ALL.map(|style| {
             let lbl = match style {
                 WaveStyle::Calm => tf(lang, "Calm", "Sakin"),
@@ -1144,49 +1659,41 @@ fn music_player(view: &mut View, state: &SettingsState, m: Metrics) {
             (Action::WaveStyle(style), state.wave_style == style, lbl)
         }),
     );
-    let y5 = y4 + 63.0;
-    view.control(
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Earbuds", "Kulaklık"));
+    group.switch(
         Action::AirPodsEarPause,
-        Look::Switch {
-            on: state.airpods_ear_pause,
-        },
-        Rect {
-            x: m.left,
-            y: y5,
-            width: m.width,
-            height: 36.0,
-        },
+        state.airpods_ear_pause,
         tf(
             lang,
             "Pause when earbud removed",
             "Kulaklık çıkınca duraklat",
+        )
+        .to_owned(),
+        tf(
+            lang,
+            "The music goes on when you put it back.",
+            "Geri takınca müzik devam eder.",
         ),
     );
 }
 
 fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let preview = m.preview_rect(76.0);
+    let gap = 14.0;
+    let preview = m.preview_rect(88.0);
     view.preview = Some(preview);
 
-    let half = (m.width - GAP) / 2.0;
-    let right_x = m.left + half + GAP;
-    let y0 = preview.y + preview.height + 10.0;
-    view.caption_in(
+    let y = preview.y + preview.height + gap;
+    let mut group = Group::new(view, m, y, tf(lang, "Appearance", "Görünüm"));
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Task layout", "Görev düzeni"),
+            tf(lang, "Layout", "Düzen"),
             state.overrides.task_layout,
             lang,
         ),
-        m.left,
-        y0,
-        half,
-    );
-    view.choices_in(
-        m.left,
-        y0 + 18.0,
-        half,
-        34.0,
+        (43.0, false, true),
         TaskLayout::ALL.map(|layout| {
             let lbl = match layout {
                 TaskLayout::Bubble => tf(lang, "Bubble", "Baloncuk"),
@@ -1196,21 +1703,14 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
             (Action::Layout(layout), state.layout == layout, lbl)
         }),
     );
-    view.caption_in(
+    group.hint(layout_note_in(state.layout, lang));
+    group.choices(
         caption_with_source_in(
-            tf(lang, "Transfer progress", "Gönderim ilerlemesi"),
+            tf(lang, "Sending", "Gönderim"),
             state.overrides.progress_style,
             lang,
         ),
-        right_x,
-        y0,
-        half,
-    );
-    view.choices_in(
-        right_x,
-        y0 + 18.0,
-        half,
-        34.0,
+        (43.0, false, true),
         ProgressStyle::ALL.map(|style| {
             let lbl = match style {
                 ProgressStyle::Ring => tf(lang, "Ring", "Halka"),
@@ -1220,83 +1720,31 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
             (Action::Progress(style), state.progress == style, lbl)
         }),
     );
-    view.caption_in(
-        layout_note_in(state.layout, lang),
-        m.left,
-        y0 + 56.0,
-        m.width,
-    );
+    group.hint(tf(
+        lang,
+        "How the island shows a file on its way to your phone.",
+        "Telefona dosya giderken ilerleme böyle görünür.",
+    ));
+    let y = group.y + gap;
 
-    let y1 = y0 + 80.0;
-    view.caption_in(
+    let mut group = Group::new(
+        view,
+        m,
+        y,
+        tf(lang, "Focus and timer", "Odak ve zamanlayıcı"),
+    );
+    group.presets(
         tf(
             lang,
-            "Home view timer presets",
+            "Durations in the home view",
             "Ana görünümdeki süre düğmeleri",
         ),
-        m.left,
-        y1,
-        m.width,
+        state.presets,
+        lang,
     );
-    let preset_w = (m.width - GAP * 3.0) / 4.0;
-    for (index, minutes) in state.presets.into_iter().enumerate() {
-        let x = m.left + index as f32 * (preset_w + GAP);
-        let y = y1 + 20.0;
-        view.control(
-            Action::Preset {
-                index,
-                longer: false,
-            },
-            Look::Step,
-            Rect {
-                x,
-                y,
-                width: STEP_SIZE,
-                height: STEP_SIZE,
-            },
-            "−",
-        );
-        view.control(
-            Action::Preset {
-                index,
-                longer: true,
-            },
-            Look::Step,
-            Rect {
-                x: x + preset_w - STEP_SIZE,
-                y,
-                width: STEP_SIZE,
-                height: STEP_SIZE,
-            },
-            "+",
-        );
-        view.labels.push(Label {
-            text: format!("{minutes} {}", tf(lang, "min", "dk")),
-            bounds: Rect {
-                x: x + STEP_SIZE,
-                y,
-                width: preset_w - STEP_SIZE * 2.0,
-                height: STEP_SIZE,
-            },
-            size: 13.5,
-            bold: true,
-            opacity: 1.0,
-            centered: true,
-        });
-    }
-
-    let y2 = y1 + 60.0;
-    view.caption_in(
-        tf(lang, "Quick preset starts", "Düğmeler ne başlatsın"),
-        m.left,
-        y2,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y2 + 18.0,
-        m.width,
-        34.0,
+    group.choices(
+        tf(lang, "They start", "Süre seçince").to_owned(),
+        (43.0, false, true),
         [
             (
                 Action::Mode(StartMode::Focus),
@@ -1310,46 +1758,52 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
             ),
         ],
     );
+    let y = group.y + gap;
 
-    let y3 = y2 + 60.0;
-    view.caption_in(
+    let mut group = Group::new(view, m, y, tf(lang, "Calendar", "Takvim"));
+    group.address(
+        tf(lang, "Calendar address", "Takvim adresi"),
         tf(
             lang,
-            "Calendar address (private iCal link — keep secret)",
-            "Takvim adresi (iCal gizli bağlantısı — kimseyle paylaşma)",
+            "Your private iCal link. Do not share it.",
+            "Sana özel iCal bağlantısı. Kimseyle paylaşma.",
         ),
-        m.left,
-        y3,
-        m.width,
-    );
-    let address = Rect {
-        x: m.left,
-        y: y3 + 20.0,
-        width: m.width,
-        height: 36.0,
-    };
-    view.address_field = Some(address);
-    let save_y = address.y + address.height + 8.0;
-    let save_w = 180.0;
-    view.control(
-        Action::SaveCalendar,
-        Look::Button,
-        Rect {
-            x: m.left,
-            y: save_y,
-            width: save_w,
-            height: 34.0,
-        },
         tf(lang, "Save & refresh", "Kaydet ve yenile"),
     );
     if let Some(note) = state.calendar_note {
-        view.caption_in(
-            note,
-            m.left + save_w + 12.0,
-            save_y + 8.0,
-            (m.width - save_w - 12.0).max(80.0),
-        );
+        group.hint(note);
     }
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Quick Controls", "Hızlı Kontroller"));
+    let timeout = if state.quick_timeout == 0 {
+        tf(lang, "Never", "Hiçbir zaman").to_owned()
+    } else {
+        format!("{} {}", state.quick_timeout, tf(lang, "s", "sn"))
+    };
+    // The times go round, so "sooner" and "later" would not always be true.
+    let leads_to = |next| match (stepped_timeout(state.quick_timeout, next), lang) {
+        (0, Language::English) => "Never close by itself".to_owned(),
+        (0, Language::Turkish) => "Kendiliğinden kapanmasın".to_owned(),
+        (seconds, Language::English) => format!("Close after {seconds} seconds"),
+        (seconds, Language::Turkish) => format!("{seconds} saniye sonra kapansın"),
+    };
+    group.stepper(
+        tf(lang, "Close after", "Kapanma"),
+        timeout,
+        (Action::QuickTimeout { next: false }, "−", leads_to(false)),
+        (Action::QuickTimeout { next: true }, "+", leads_to(true)),
+    );
+    group.hint(tf(
+        lang,
+        "They stay open while the pointer is on them.",
+        "İmleç üzerindeyken kapanmaz.",
+    ));
+    group.hint(tf(
+        lang,
+        "Right-click Wi-Fi or Bluetooth there for Windows Settings.",
+        "Wi-Fi ve Bluetooth'a sağ tıklayınca Windows Ayarları açılır.",
+    ));
 }
 
 /// One line on what the chosen layout does.
@@ -1357,512 +1811,399 @@ pub fn layout_note_in(layout: TaskLayout, lang: Language) -> &'static str {
     match layout {
         TaskLayout::Bubble => tf(
             lang,
-            "Music stays in the pill; the task sits in a bubble beside it",
-            "Müzik pill'de kalır, iş yanındaki baloncukta görünür",
+            "Music stays in the island; the task is in a bubble beside it.",
+            "Müzik adada kalır, iş yanındaki baloncukta görünür.",
         ),
         TaskLayout::Shared => tf(
             lang,
-            "One pill shows both: music on the left, task on the right",
-            "Tek pill ikisini gösterir: solda müzik, sağda iş",
+            "The island shows both: music on the left, the task on the right.",
+            "Ada ikisini gösterir: solda müzik, sağda iş.",
         ),
         TaskLayout::Front => tf(
             lang,
-            "The task takes the pill; music moves to the side bubble",
-            "İş pill'i alır, müzik yandaki baloncuğa geçer",
+            "The task takes the island; music moves to the bubble.",
+            "İş adaya geçer, müzik yandaki baloncukta görünür.",
         ),
     }
 }
 
 fn system_notifications(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    const COLUMNS: usize = 3;
-    let col_w = (m.width - GAP * (COLUMNS - 1) as f32) / COLUMNS as f32;
-    let rows = NOTICES.len().div_ceil(COLUMNS);
-    for (index, (setting, (en, tr))) in NOTICES.into_iter().enumerate() {
-        let column = index / rows;
-        let row = index % rows;
-        let bounds = Rect {
-            x: m.left + column as f32 * (col_w + GAP),
-            y: TOP + row as f32 * 40.0,
-            width: col_w,
-            height: 34.0,
-        };
-        let on = !state.notices_off.iter().any(|name| name == setting);
-        view.control(
-            Action::Notice(index),
-            Look::Switch { on },
-            bounds,
-            tf(lang, en, tr),
-        );
-    }
-
-    let half = (m.width - GAP) / 2.0;
-    let y0 = TOP + rows as f32 * 40.0 + 8.0;
-    view.control(
-        Action::WindowsNotifications,
-        Look::Switch {
-            on: state.windows_notifications,
-        },
-        Rect {
-            x: m.left,
-            y: y0,
-            width: half,
-            height: 40.0,
-        },
+    let shown = state.windows_notifications;
+    let mut group = Group::new(
+        view,
+        m,
+        TOP,
         tf(lang, "Windows notifications", "Windows bildirimleri"),
     );
-    view.control(
-        Action::SuppressNativeToast,
-        Look::Switch {
-            on: state.suppress_native_toast,
-        },
-        Rect {
-            x: m.left + half + GAP,
-            y: y0,
-            width: half,
-            height: 40.0,
-        },
-        tf(lang, "Hide Windows banners", "Windows kartlarını gizle"),
+    group.switch(
+        Action::WindowsNotifications,
+        shown,
+        tf(lang, "Show in the island", "Adada göster").to_owned(),
+        state.notification_note.unwrap_or(tf(
+            lang,
+            "Click one to open it. Right-click it to mute its app.",
+            "Tıklayınca açılır. Sağ tıklayınca uygulamasını susturabilirsin.",
+        )),
     );
-    let y1 = y0 + 46.0;
-    view.control(
-        Action::FocusHidesNotifications,
-        Look::Switch {
-            on: state.focus_hides_notifications,
-        },
-        Rect {
-            x: m.left,
-            y: y1,
-            width: m.width,
-            height: 40.0,
-        },
+    group.switch(
+        Action::SuppressNativeToast,
+        state.suppress_native_toast,
         tf(
             lang,
-            "Hide during Focus / Do not disturb",
-            "Odak / Rahats\u{131}z etmeyin a\u{e7}\u{131}kken gizle",
-        ),
-    );
-    let mut note_y = y1 + 48.0;
-    if state.muted_app_count > 0 {
-        let label = if state.confirm_action == Some(Action::ClearMutedApps) {
-            format!(
-                "{} ({})",
-                tf(lang, "Confirm clear", "Sıfırlamayı onayla"),
-                state.muted_app_count
+            "Hide Windows' own banners",
+            "Windows'un kendi kartlarını gizle",
+        )
+        .to_owned(),
+        if shown {
+            tf(
+                lang,
+                "So nothing shows twice. They come back when Islora closes.",
+                "Aynı bildirim iki kez çıkmaz. Islora kapanınca kartlar geri gelir.",
             )
         } else {
-            format!(
-                "{} ({})",
-                tf(lang, "Clear muted apps", "Sessiz uygulamaları sıfırla"),
-                state.muted_app_count
-            )
-        };
-        view.control(
-            Action::ClearMutedApps,
-            Look::Button,
-            Rect {
-                x: m.left,
-                y: note_y,
-                width: 230.0,
-                height: 34.0,
-            },
-            label,
-        );
-        note_y += 40.0;
-    }
-    view.caption_in(
-        state.notification_note.unwrap_or_else(|| {
             tf(
                 lang,
-                "Right-click a notice to mute its app from the menu \u{b7} Banner hiding works without DND and restores on exit",
-                "Bildirimde sa\u{11f} t\u{131}k: men\u{fc}den uygulamay\u{131} sustur \u{b7} Kart gizleme DND a\u{e7}madan \u{e7}al\u{131}\u{15f}\u{131}r, \u{e7}\u{131}k\u{131}nca geri d\u{f6}ner",
+                "Only used while notifications show in the island.",
+                "Yalnızca bildirimler adada gösterilirken kullanılır.",
             )
-        }),
-        m.left,
-        note_y,
-        m.width,
+        },
     );
-}
+    group.enable_last(shown);
+    group.switch(
+        Action::FocusHidesNotifications,
+        state.focus_hides_notifications,
+        tf(
+            lang,
+            "Hide during Focus and Do not disturb",
+            "Odak ve Rahatsız Etmeyin açıkken gizle",
+        )
+        .to_owned(),
+        tf(
+            lang,
+            "Indicators such as volume and battery still show.",
+            "Ses ve pil gibi göstergeler yine görünür.",
+        ),
+    );
+    let y = group.y + 14.0;
 
-fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
-    let lang = state.language;
-    view.caption_in(
-        caption_with_source_in(
-            tf(
-                lang,
-                "Quick Controls auto-collapse timeout",
-                "Hızlı Kontroller otomatik kapanma süresi",
-            ),
-            state.overrides.quick_timeout,
+    let mut group = Group::new(view, m, y, tf(lang, "Muted apps", "Susturulan uygulamalar"));
+    let count = state.muted_app_count;
+    if count == 0 {
+        group.note(tf(
             lang,
-        ),
-        m.left,
-        TOP,
-        m.width,
-    );
-    let y = TOP + 26.0;
-    view.control(
-        Action::QuickTimeout { next: false },
-        Look::Step,
-        Rect {
-            x: m.left,
-            y,
-            width: STEP_SIZE,
-            height: STEP_SIZE,
-        },
-        "−",
-    );
-    view.control(
-        Action::QuickTimeout { next: true },
-        Look::Step,
-        Rect {
-            x: m.left + m.width - STEP_SIZE,
-            y,
-            width: STEP_SIZE,
-            height: STEP_SIZE,
-        },
-        "+",
-    );
-    let timeout = if state.quick_timeout == 0 {
-        tf(lang, "Off", "Kapalı").to_owned()
+            "None. Right-click a notification to mute its app.",
+            "Yok. Bir bildirime sağ tıklayıp uygulamasını susturabilirsin.",
+        ));
     } else {
-        format!("{} {}", state.quick_timeout, tf(lang, "s", "sn"))
-    };
-    view.labels.push(Label {
-        text: timeout,
-        bounds: Rect {
-            x: m.left + STEP_SIZE,
-            y,
-            width: m.width - STEP_SIZE * 2.0,
-            height: STEP_SIZE,
-        },
-        size: 14.0,
-        bold: true,
-        opacity: 1.0,
-        centered: true,
-    });
-    view.caption_in(
-        tf(
-            lang,
-            "Hovering keeps Quick Controls open; leaving restarts the timeout.",
-            "İmleç Hızlı Kontroller üzerindeyken panel otomatik kapanmaz; ayrıldığında süre yeniden başlar.",
-        ),
-        m.left,
-        y + 48.0,
-        m.width,
-    );
-    view.caption_in(
-        tf(
-            lang,
-            "Wi-Fi & Bluetooth: left-click toggles inline, right-click opens Windows Settings.",
-            "Wi-Fi ve Bluetooth: sol tık doğrudan açar/kapatır, sağ tık Windows Ayarları'nı açar.",
-        ),
-        m.left,
-        y + 72.0,
-        m.width,
-    );
+        let muted = match (lang, count) {
+            (Language::English, 1) => "1 app is muted".to_owned(),
+            (Language::English, _) => format!("{count} apps are muted"),
+            (Language::Turkish, _) => format!("{count} uygulama susturuldu"),
+        };
+        let clear = if state.confirm_action == Some(Action::ClearMutedApps) {
+            tf(lang, "Confirm", "Onayla")
+        } else {
+            tf(lang, "Unmute all", "Listeyi temizle")
+        };
+        group.button(&muted, Action::ClearMutedApps, clear);
+    }
 }
 
 fn general(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let half = (m.width - GAP) / 2.0;
-    view.control(
-        Action::Autostart,
-        Look::Switch {
-            on: state.autostart,
-        },
-        Rect {
-            x: m.left,
-            y: TOP,
-            width: half,
-            height: 38.0,
-        },
-        tf(lang, "Start with Windows", "Windows ile başlat"),
-    );
-    view.choices_in(
-        m.left + half + GAP,
+    let narrow = m.width < 540.0;
+    let gap = 14.0;
+    let mut group = Group::new(
+        view,
+        m,
         TOP,
-        half,
-        38.0,
+        tf(lang, "Startup and language", "Başlangıç ve dil"),
+    );
+    group.switch(
+        Action::Autostart,
+        state.autostart,
+        tf(lang, "Start with Windows", "Windows ile başlat").to_owned(),
+        tf(
+            lang,
+            "Islora is ready as soon as you sign in.",
+            "Oturum açınca Islora kendiliğinden çalışır.",
+        ),
+    );
+    group.choices(
+        tf(lang, "Language", "Dil").to_owned(),
+        (43.0, narrow, true),
         Language::ALL.map(|l| (Action::Language(l), state.language == l, l.label())),
     );
+    let y = group.y + gap;
 
-    let mon_y = TOP + 48.0;
-    view.caption_in(
-        tf(lang, "Display for Island", "Island'ın görüneceği ekran"),
-        m.left,
-        mon_y,
-        m.width,
-    );
-    let step_y = mon_y + 20.0;
-    view.control(
-        Action::MonitorStep { next: false },
-        Look::Step,
-        Rect {
-            x: m.left,
-            y: step_y,
-            width: STEP_SIZE,
-            height: STEP_SIZE,
-        },
-        "‹",
-    );
-    view.control(
-        Action::MonitorStep { next: true },
-        Look::Step,
-        Rect {
-            x: m.left + m.width - STEP_SIZE,
-            y: step_y,
-            width: STEP_SIZE,
-            height: STEP_SIZE,
-        },
-        "›",
-    );
-    view.labels.push(Label {
-        text: state.monitor_label.clone(),
-        bounds: Rect {
-            x: m.left + STEP_SIZE,
-            y: step_y,
-            width: m.width - STEP_SIZE * 2.0,
-            height: STEP_SIZE,
-        },
-        size: 14.0,
-        bold: true,
-        opacity: 1.0,
-        centered: true,
-    });
-
-    let btn_y = step_y + STEP_SIZE + 14.0;
-    let demo = if state.demo_running {
-        tf(lang, "Stop demo", "Demoyu durdur")
-    } else {
-        tf(lang, "Start demo", "Demoyu başlat")
-    };
-    let buttons = [
-        (Action::Demo, demo),
+    let mut group = Group::new(view, m, y, tf(lang, "Island", "Ada"));
+    group.stepper(
+        tf(lang, "Display", "Ekran"),
+        state.monitor_label.clone(),
         (
-            Action::Reload,
-            tf(
-                lang,
-                "Reload calendar & settings",
-                "Takvimi ve ayarları yenile",
-            ),
+            Action::MonitorStep { next: false },
+            "‹",
+            tf(lang, "Previous display", "Önceki ekran").to_owned(),
         ),
         (
-            Action::EditFile,
-            tf(lang, "Open settings file", "Ayar dosyasını aç"),
+            Action::MonitorStep { next: true },
+            "›",
+            tf(lang, "Next display", "Sonraki ekran").to_owned(),
         ),
-        (Action::Quit, tf(lang, "Quit Islora", "Islora'dan çık")),
-    ];
-    for (index, (action, label)) in buttons.into_iter().enumerate() {
-        let col = index % 2;
-        let row = index / 2;
-        let bounds = Rect {
-            x: m.left + col as f32 * (half + GAP),
-            y: btn_y + row as f32 * 42.0,
-            width: half,
-            height: 34.0,
-        };
-        view.control(action, Look::Button, bounds, label);
-    }
-
-    let data_y = btn_y + 92.0;
-    let health_label = match state.health {
-        HealthState::Healthy => tf(lang, "Healthy", "Sağlıklı"),
-        HealthState::Limited => tf(lang, "Limited", "Kısıtlı"),
-        HealthState::ReadOnly => tf(lang, "Read-only", "Salt okunur"),
-        HealthState::NotReady => tf(lang, "Not ready", "Hazır değil"),
-        HealthState::RecoveryRequired => tf(lang, "Recovery required", "Kurtarma gerekli"),
-    };
-    view.caption_in(
-        format!(
-            "{} · {}: {}",
-            tf(lang, "Data & Recovery", "Veri ve Kurtarma"),
-            tf(lang, "Status", "Durum"),
-            health_label
-        ),
-        m.left,
-        data_y,
-        m.width,
     );
-    let io_y = data_y + 22.0;
-    view.control(
-        Action::ExportBackup,
-        Look::Button,
-        Rect {
-            x: m.left,
-            y: io_y,
-            width: half,
-            height: 36.0,
-        },
-        tf(lang, "Export backup (JSON)", "Yedeği dışa aktar (JSON)"),
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Settings window", "Ayarlar penceresi"));
+    group.choices(
+        tf(lang, "Theme", "Tema").to_owned(),
+        (43.0, narrow, true),
+        SettingsTheme::ALL.map(|theme| {
+            let lbl = match theme {
+                SettingsTheme::System => tf(lang, "System", "Sistem"),
+                SettingsTheme::Dark => tf(lang, "Dark", "Koyu"),
+                SettingsTheme::Light => tf(lang, "Light", "Açık"),
+            };
+            (
+                Action::SettingsTheme(theme),
+                state.settings_theme == theme,
+                lbl,
+            )
+        }),
     );
-    view.control(
-        Action::ImportBackup,
-        Look::Button,
-        Rect {
-            x: m.left + half + GAP,
-            y: io_y,
-            width: half,
-            height: 36.0,
-        },
-        tf(lang, "Import backup", "Yedekten içe aktar"),
-    );
+}
 
-    if let Some(summary) = &state.import_preview {
-        view.caption_in(summary.clone(), m.left, io_y + 42.0, m.width);
-        let confirm_y = io_y + 64.0;
-        view.control(
-            Action::ConfirmImport,
-            Look::Button,
-            Rect {
-                x: m.left,
-                y: confirm_y,
-                width: half,
-                height: 34.0,
-            },
-            tf(lang, "Confirm import", "İçe aktarmayı onayla"),
-        );
-        view.control(
-            Action::CancelImport,
-            Look::Button,
-            Rect {
-                x: m.left + half + GAP,
-                y: confirm_y,
-                width: half,
-                height: 34.0,
-            },
-            tf(lang, "Cancel", "İptal"),
-        );
-    } else if let Some(note) = &state.backup_note {
-        view.caption_in(note.clone(), m.left, io_y + 42.0, m.width);
-    }
+/// The version and its updates, then everything about the settings as a whole.
+fn updates(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
+    let gap = 14.0;
+    let mut y = TOP;
 
-    // Below whatever the backup rows are showing, and clear of the status lines.
-    let below_backup = if state.import_preview.is_some() {
-        102.0
-    } else if state.backup_note.is_some() {
-        68.0
-    } else {
-        46.0
-    };
-    updates(view, state, m, io_y + below_backup);
-
-    let version_y = m.height - 34.0;
+    // Something is wrong with the settings file, which comes before the rest.
     if let Some((what, todo)) = state.config_status {
-        let status_y1 = version_y - 44.0;
-        let status_y2 = version_y - 24.0;
+        let mut group = Group::new(view, m, y, tf(lang, "Status", "Durum"));
+        let row = group.lines(what, todo, m.width - GROUP_INSET * 2.0, true);
+        y = group.y + gap;
         let banner = if what.ends_with('.') {
             format!("{what} {todo}")
         } else {
             format!("{what}. {todo}")
         };
-        view.status_banner = Some((
-            banner,
-            Rect {
-                x: m.left,
-                y: status_y1,
-                width: m.width,
-                height: 38.0,
-            },
-        ));
-        for (text, y, bold, opacity) in
-            [(what, status_y1, true, 0.9), (todo, status_y2, false, 0.65)]
-        {
-            view.labels.push(Label {
-                text: text.to_owned(),
-                bounds: Rect {
-                    x: m.left,
-                    y,
-                    width: m.width,
-                    height: 18.0,
-                },
-                size: 12.5,
-                bold,
-                opacity,
-                centered: false,
-            });
-        }
-    }
-    view.caption_in(
-        format!("Islora {}", env!("CARGO_PKG_VERSION")),
-        m.left,
-        version_y,
-        m.width,
-    );
-}
-
-/// The switch and where the update stands, then what can be done about it.
-fn updates(view: &mut View, state: &SettingsState, m: Metrics, y: f32) {
-    let lang = state.language;
-    let half = (m.width - GAP) / 2.0;
-    let row = |x, y| Rect {
-        x,
-        y,
-        width: half,
-        height: 30.0,
-    };
-    let right_x = m.left + half + GAP;
-    view.control(
-        Action::UpdateCheck,
-        Look::Switch {
-            on: state.update_check,
-        },
-        row(m.left, y),
-        tf(
-            lang,
-            "Tell me about new versions",
-            "Yeni sürümleri haber ver",
-        ),
-    );
-
-    let (caption, newer) = match state.update {
-        UpdateStatus::Idle => (None, false),
-        UpdateStatus::Checking => (
-            Some(tf(lang, "Checking…", "Denetleniyor…").to_owned()),
-            false,
-        ),
-        UpdateStatus::UpToDate => (Some(tf(lang, "Up to date", "Güncelsin").to_owned()), false),
-        UpdateStatus::Available(version) => (
-            Some(match lang {
-                Language::English => format!("{version} is available"),
-                Language::Turkish => format!("{version} hazır"),
-            }),
-            true,
-        ),
-        UpdateStatus::Downloading(_) => (
-            Some(tf(lang, "Downloading…", "İndiriliyor…").to_owned()),
-            true,
-        ),
-        UpdateStatus::Failed => (
-            Some(tf(lang, "Could not check", "Denetlenemedi").to_owned()),
-            false,
-        ),
-        UpdateStatus::NotWritable(_) => (
-            Some(tf(lang, "The folder is not writable", "Klasöre yazılamıyor").to_owned()),
-            true,
-        ),
-    };
-    if let Some(caption) = caption {
-        view.caption_in(caption, right_x, y + 6.0, half);
+        view.status_banner = Some((banner, row));
     }
 
-    let (action, label) = if matches!(state.update, UpdateStatus::Available(_)) {
-        (Action::InstallUpdate, tf(lang, "Update", "Güncelle"))
+    let mut group = Group::new(view, m, y, tf(lang, "Updates", "Güncelleme"));
+    let (caption, newer) = update_caption(state.update, lang);
+    let main = if matches!(state.update, UpdateStatus::Available(_)) {
+        (Action::InstallUpdate, tf(lang, "Update", "Güncelle"), None)
     } else {
         (
             Action::CheckForUpdate,
             tf(lang, "Check for updates", "Güncellemeleri denetle"),
+            None,
         )
     };
-    view.control(action, Look::Button, row(m.left, y + 34.0), label);
-    if newer {
-        view.control(
-            Action::UpdateNotes,
-            Look::Button,
-            row(right_x, y + 34.0),
-            tf(lang, "Release notes", "Sürüm notları"),
+    let notes = (
+        Action::UpdateNotes,
+        tf(lang, "Release notes", "Sürüm notları"),
+        None,
+    );
+    let buttons = [main, notes];
+    group.buttons(
+        &format!("Islora {}", env!("CARGO_PKG_VERSION")),
+        &caption,
+        if newer { &buttons } else { &buttons[..1] },
+    );
+    group.switch(
+        Action::UpdateCheck,
+        state.update_check,
+        tf(
+            lang,
+            "Tell me about new versions",
+            "Yeni sürümleri haber ver",
+        )
+        .to_owned(),
+        tf(
+            lang,
+            "Checks once a day. Nothing is installed without you.",
+            "Günde bir kez bakar. Sen istemeden bir şey kurulmaz.",
+        ),
+    );
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Backup", "Yedek"));
+    group.buttons(
+        tf(lang, "Settings backup", "Ayarların yedeği"),
+        tf(
+            lang,
+            "Without calendar address, display and startup.",
+            "Takvim adresi, ekran ve başlangıç hariç.",
+        ),
+        &[
+            (
+                Action::ExportBackup,
+                tf(lang, "Export", "Dışa aktar"),
+                Some(tf(lang, "Export backup", "Yedeği dışa aktar")),
+            ),
+            (
+                Action::ImportBackup,
+                tf(lang, "Import", "İçe aktar"),
+                Some(tf(lang, "Import backup", "Yedekten içe aktar")),
+            ),
+        ],
+    );
+    if let Some(summary) = &state.import_preview {
+        group.note(summary);
+        group.buttons(
+            tf(lang, "Import these settings?", "Bu ayarlar alınsın mı?"),
+            "",
+            &[
+                (
+                    Action::ConfirmImport,
+                    tf(lang, "Import", "İçe aktar"),
+                    Some(tf(lang, "Confirm import", "İçe aktarmayı onayla")),
+                ),
+                (
+                    Action::CancelImport,
+                    tf(lang, "Cancel", "Vazgeç"),
+                    Some(tf(lang, "Cancel import", "İçe aktarmaktan vazgeç")),
+                ),
+            ],
         );
+    } else if let Some(note) = &state.backup_note {
+        group.note(note);
     }
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Settings", "Ayarlar"));
+    let health = match state.health {
+        HealthState::Healthy => tf(lang, "Status: healthy", "Durum: sağlıklı"),
+        HealthState::Limited => tf(lang, "Status: limited", "Durum: kısıtlı"),
+        HealthState::ReadOnly => tf(lang, "Status: read-only", "Durum: salt okunur"),
+        HealthState::NotReady => tf(lang, "Status: not ready", "Durum: hazır değil"),
+        HealthState::RecoveryRequired => {
+            tf(lang, "Status: recovery required", "Durum: kurtarma gerekli")
+        }
+    };
+    group.buttons(
+        tf(lang, "Settings file", "Ayar dosyası"),
+        health,
+        &[(
+            Action::EditFile,
+            tf(lang, "Open", "Aç"),
+            Some(tf(lang, "Open settings file", "Ayar dosyasını aç")),
+        )],
+    );
+    group.buttons(
+        tf(
+            lang,
+            "Reload calendar & settings",
+            "Takvimi ve ayarları yenile",
+        ),
+        tf(
+            lang,
+            "After a change in the file.",
+            "Dosyada değişiklik yaptıysan.",
+        ),
+        &[(
+            Action::Reload,
+            tf(lang, "Reload", "Yenile"),
+            Some(tf(
+                lang,
+                "Reload calendar & settings",
+                "Takvimi ve ayarları yenile",
+            )),
+        )],
+    );
+    let (reset, spoken) = if state.confirm_action == Some(Action::ResetAll) {
+        (
+            tf(lang, "Confirm", "Onayla"),
+            tf(lang, "Confirm reset all", "Tümünü sıfırla (onayla)"),
+        )
+    } else {
+        (
+            tf(lang, "Reset", "Sıfırla"),
+            tf(lang, "Reset all settings", "Tüm ayarları sıfırla"),
+        )
+    };
+    group.buttons(
+        tf(lang, "Reset all settings", "Tüm ayarları sıfırla"),
+        tf(
+            lang,
+            "Your calendar address stays.",
+            "Takvim adresin kalır.",
+        ),
+        &[(Action::ResetAll, reset, Some(spoken))],
+    );
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, "Islora");
+    let (demo, spoken) = if state.demo_running {
+        (
+            tf(lang, "Stop", "Durdur"),
+            tf(lang, "Stop demo", "Demoyu durdur"),
+        )
+    } else {
+        (
+            tf(lang, "Start", "Başlat"),
+            tf(lang, "Start demo", "Demoyu başlat"),
+        )
+    };
+    group.buttons(
+        "Demo",
+        tf(
+            lang,
+            "Shows what the island can do.",
+            "Adanın neler yapabildiğini gösterir.",
+        ),
+        &[(Action::Demo, demo, Some(spoken))],
+    );
+    group.buttons(
+        tf(lang, "Quit Islora", "Islora'dan çık"),
+        "",
+        &[(
+            Action::Quit,
+            tf(lang, "Quit", "Çık"),
+            Some(tf(lang, "Quit Islora", "Islora'dan çık")),
+        )],
+    );
+}
+
+/// Where the update stands, and whether there is a newer version to read about.
+fn update_caption(status: UpdateStatus, lang: Language) -> (String, bool) {
+    match status {
+        UpdateStatus::Idle => (String::new(), false),
+        UpdateStatus::Checking => (tf(lang, "Checking…", "Denetleniyor…").to_owned(), false),
+        UpdateStatus::UpToDate => (tf(lang, "Up to date", "Güncelsin").to_owned(), false),
+        UpdateStatus::Available(version) => (
+            match lang {
+                Language::English => format!("{version} is available"),
+                Language::Turkish => format!("{version} hazır"),
+            },
+            true,
+        ),
+        UpdateStatus::Downloading(_) => (tf(lang, "Downloading…", "İndiriliyor…").to_owned(), true),
+        UpdateStatus::Failed => (
+            tf(lang, "Could not check", "Denetlenemedi").to_owned(),
+            false,
+        ),
+        UpdateStatus::NotWritable(_) => (
+            tf(lang, "The folder is not writable", "Klasöre yazılamıyor").to_owned(),
+            true,
+        ),
+    }
+}
+
+/// The next of the times Quick Controls can close after. They go round, with
+/// "never" between the longest and the shortest.
+pub fn stepped_timeout(seconds: u64, next: bool) -> u64 {
+    let choices = island_core::config::QUICK_TIMEOUTS;
+    let current = choices
+        .iter()
+        .position(|value| *value == seconds)
+        .unwrap_or(2);
+    let step = if next { 1 } else { choices.len() - 1 };
+    choices[(current + step) % choices.len()]
 }
 
 /// The next duration in that direction, always on a whole step.
@@ -1962,7 +2303,7 @@ mod tests {
     ];
 
     #[test]
-    fn general_shows_the_update_controls_for_each_status() {
+    fn the_page_shows_the_update_controls_for_each_status() {
         use Action::{CheckForUpdate, InstallUpdate};
         for (status, button, caption, notes) in [
             (UpdateStatus::Idle, CheckForUpdate, None, false),
@@ -2003,14 +2344,14 @@ mod tests {
                 true,
             ),
         ] {
-            let mut current = state(Page::General);
+            let mut current = state(Page::Updates);
             current.update = status;
             let view = view(&current);
             let label_of = |action| {
                 view.controls
                     .iter()
                     .find(|control| control.action == action)
-                    .map(|control| control.label.as_str())
+                    .map(|control| control.spoken.as_deref().unwrap_or(&control.label))
             };
             let other = if button == InstallUpdate {
                 CheckForUpdate
@@ -2050,7 +2391,7 @@ mod tests {
             (true, Language::Turkish, "Yeni sürümleri haber ver"),
             (false, Language::English, "Tell me about new versions"),
         ] {
-            let mut current = state(Page::General);
+            let mut current = state(Page::Updates);
             current.update_check = on;
             current.language = language;
             let view = view(&current);
@@ -2065,7 +2406,7 @@ mod tests {
     }
 
     #[test]
-    fn general_fits_the_smallest_window_with_the_longest_status_lines() {
+    fn the_update_page_holds_together_with_the_longest_status_lines() {
         use crate::config_notice::ConfigStatus;
         let longest = [
             ConfigStatus::MigrationFailed,
@@ -2078,7 +2419,7 @@ mod tests {
         for lines in longest {
             for update in EVERY_UPDATE_STATUS {
                 for (preview, note) in [(true, false), (false, true), (false, false)] {
-                    let mut current = state(Page::General);
+                    let mut current = state(Page::Updates);
                     current.config_status = Some(lines);
                     current.update = update;
                     current.import_preview = preview.then(|| "3 eklenecek".to_owned());
@@ -2093,7 +2434,8 @@ mod tests {
                             "{update:?} {rect:?}"
                         );
                         assert!(
-                            rect.y >= 0.0 && rect.y + rect.height <= MIN_WINDOW_HEIGHT,
+                            rect.y >= 0.0
+                                && rect.y + rect.height <= MIN_WINDOW_HEIGHT + view.body.max,
                             "{update:?} {rect:?}"
                         );
                         for other in &rects[index + 1..] {
@@ -2111,7 +2453,7 @@ mod tests {
 
     #[test]
     fn general_shows_config_status_lines() {
-        let mut current = state(Page::General);
+        let mut current = state(Page::Updates);
         current.config_status = Some(("Birinci satır", "İkinci satır"));
         let view = view(&current);
         let first = view
@@ -2149,10 +2491,10 @@ mod tests {
 
     #[test]
     fn config_status_keeps_focus_order() {
-        let mut current = state(Page::General);
-        let without = view(&current).focus_order(Page::General);
+        let mut current = state(Page::Updates);
+        let without = view(&current).focus_order(Page::Updates);
         current.config_status = Some(("Birinci satır", "İkinci satır"));
-        assert_eq!(view(&current).focus_order(Page::General), without);
+        assert_eq!(view(&current).focus_order(Page::Updates), without);
     }
 
     #[test]
@@ -2165,7 +2507,7 @@ mod tests {
             ConfigStatus::ReadOnly,
             ConfigStatus::RestartNeeded,
         ] {
-            let mut current = state(Page::General);
+            let mut current = state(Page::Updates);
             let (what, todo) = status.lines();
             current.config_status = Some((what, todo));
             let view = view(&current);
@@ -2209,7 +2551,7 @@ mod tests {
                         "{page:?} ({width}x{height}) {rect:?}"
                     );
                     assert!(
-                        rect.y >= 0.0 && rect.y + rect.height <= height,
+                        rect.y >= 0.0 && rect.y + rect.height <= height + view.body.max,
                         "{page:?} ({width}x{height}) {rect:?}"
                     );
                     for other in &rects[index + 1..] {
@@ -2254,7 +2596,7 @@ mod tests {
         let first = view.step_focus(current.page, None, true);
         assert_eq!(first, Some(Focus::Search));
         let order = view.focus_order(current.page);
-        assert_eq!(order[1], Focus::Control(Action::Open(Page::Appearance)));
+        assert_eq!(order[1], Focus::Control(Action::Open(Page::ALL[0])));
         assert_eq!(
             order[1 + Page::ALL.len()],
             Focus::Control(Action::Material(Material::Black))
@@ -2343,8 +2685,192 @@ mod tests {
     }
 
     #[test]
+    fn wave_choices_only_count_while_the_wave_is_shown() {
+        let choices = [
+            Action::WaveShape(WaveShape::PulseDots),
+            Action::WavePattern(WavePattern::Ripple),
+            Action::WaveStyle(WaveStyle::Calm),
+        ];
+        for shown in [true, false] {
+            let mut current = state(Page::MusicPlayer);
+            current.sound_wave = shown;
+            current.wave_shape = WaveShape::PulseDots;
+            for (width, height) in [
+                (WINDOW_WIDTH, WINDOW_HEIGHT),
+                (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            ] {
+                let view = view_in(&current, width, height);
+                let order = view.focus_order(Page::MusicPlayer);
+                for action in choices {
+                    let at = view.bounds_of(action).unwrap();
+                    let clicked = view.action_at(at.x + 5.0, at.y + 5.0);
+                    assert_eq!(clicked, shown.then_some(action));
+                    assert_eq!(order.contains(&Focus::Control(action)), shown);
+                }
+                // What was chosen still shows, and the switch says why it rests.
+                let find = |action| view.controls.iter().find(|c| c.action == action).unwrap();
+                assert_eq!(find(choices[0]).look, Look::Choice { selected: true });
+                let why = find(Action::SoundWave).detail.as_deref().unwrap();
+                assert_eq!(why.contains("kullanılmaz"), !shown);
+                assert!(order.contains(&Focus::Control(Action::SoundWave)));
+            }
+        }
+    }
+
+    /// The music page in a window too low for it, which the real one never is.
+    fn scrolled(offset: f32) -> View {
+        let mut view = view_in(&state(Page::MusicPlayer), WINDOW_WIDTH, WINDOW_HEIGHT);
+        let (controls, labels) = (view.body.controls.start, view.body.labels.start);
+        // The button in the title row does not belong to the page.
+        let reset = view.controls.pop().unwrap();
+        let area = Rect {
+            height: 200.0,
+            ..view.body.area
+        };
+        view.scroll_from(controls, labels, area, offset);
+        view.controls.push(reset);
+        view
+    }
+
+    #[test]
+    fn no_page_scrolls_while_it_fits() {
+        for (width, height) in [
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        ] {
+            let long = [Page::SystemIndicators, Page::Activities, Page::Updates];
+            for page in Page::ALL.into_iter().filter(|page| !long.contains(page)) {
+                let view = view_scrolled(&state(page), width, height, 500.0);
+                assert_eq!(view.body.max, 0.0, "{page:?} {width}x{height}");
+                assert_eq!(view, view_in(&state(page), width, height));
+                assert_eq!(view.body.thumb(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_moves_the_page_but_not_the_title_row() {
+        let top = scrolled(0.0);
+        assert!(top.body.max > 100.0);
+        let down = scrolled(100.0);
+        for (index, (a, b)) in top.controls.iter().zip(&down.controls).enumerate() {
+            let by = if top.body.controls.contains(&index) {
+                100.0
+            } else {
+                0.0
+            };
+            assert_eq!(a.bounds.y - by, b.bounds.y, "{:?}", a.action);
+        }
+        assert_eq!(top.cards[0].y - 100.0, down.cards[0].y);
+        assert_eq!(top.preview.unwrap().y - 100.0, down.preview.unwrap().y);
+        // It ends at both ends.
+        assert_eq!(scrolled(-50.0), top);
+        assert_eq!(scrolled(9_999.0).body.offset, top.body.max);
+        let last = scrolled(9_999.0);
+        let area = last.body.area;
+        let ear = last.bounds_of(Action::AirPodsEarPause).unwrap();
+        assert!(ear.y + ear.height <= area.y + area.height);
+    }
+
+    #[test]
+    fn what_is_scrolled_away_cannot_be_clicked() {
+        let view = scrolled(150.0);
+        let area = view.body.area;
+        for (index, control) in view.controls.iter().enumerate() {
+            let r = control.bounds;
+            if !view.body.controls.contains(&index) {
+                assert_eq!(view.visible(index), Some(r));
+                continue;
+            }
+            let outside = r.y + r.height <= area.y || r.y >= area.y + area.height;
+            let visible = view.visible(index);
+            assert_eq!(visible.is_none(), outside);
+            if let Some(part) = visible {
+                assert!(part.y >= area.y && part.y + part.height <= area.y + area.height);
+            }
+            for y in [r.y + 1.0, r.y + r.height - 1.0] {
+                let seen = y >= area.y && y < area.y + area.height;
+                let hit = view.action_at(r.x + 5.0, y);
+                assert_eq!(hit == Some(control.action), seen, "{:?}", control.action);
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_never_goes_where_it_cannot_be_seen() {
+        let mut offset = 0.0;
+        let order = scrolled(0.0).focus_order(Page::MusicPlayer);
+        for focus in order.iter().chain(order.iter().rev()) {
+            offset = scrolled(offset).offset_for(*focus);
+            let view = scrolled(offset);
+            let Focus::Control(action) = focus else {
+                continue;
+            };
+            let index = view
+                .controls
+                .iter()
+                .position(|c| c.action == *action)
+                .unwrap();
+            if view.body.controls.contains(&index) {
+                let (r, area) = (view.controls[index].bounds, view.body.area);
+                assert!(
+                    r.y >= area.y && r.y + r.height <= area.y + area.height,
+                    "{action:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_scroll_bar_can_be_dragged_from_end_to_end() {
+        let top = scrolled(0.0).body;
+        let thumb = top.thumb().unwrap();
+        assert!(top.grabs(thumb.x, thumb.y + 2.0));
+        assert!(!top.grabs(thumb.x - 40.0, thumb.y + 2.0));
+        let end = scrolled(9_999.0).body;
+        let travel = end.thumb().unwrap().y - thumb.y;
+        assert!((top.dragged(0.0, travel) - top.max).abs() < 0.01);
+        assert_eq!(top.dragged(0.0, 9_999.0), top.max);
+        assert_eq!(end.dragged(end.max, -9_999.0), 0.0);
+    }
+
+    #[test]
+    fn every_row_is_inside_a_card() {
+        let pages = [
+            (Page::MusicPlayer, 3),
+            (Page::SystemIndicators, 4),
+            (Page::SystemNotifications, 2),
+            (Page::General, 3),
+            (Page::Appearance, 2),
+            (Page::Activities, 4),
+            // The test state has a problem to show.
+            (Page::Updates, 5),
+        ];
+        for ((page, cards), (width, height)) in pages.into_iter().flat_map(|page| {
+            [
+                (page, (WINDOW_WIDTH, WINDOW_HEIGHT)),
+                (page, (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
+            ]
+        }) {
+            let view = view_in(&state(page), width, height);
+            assert_eq!(view.cards.len(), cards);
+            for control in &view.controls[view.body.controls.clone()] {
+                let r = control.bounds;
+                assert!(
+                    view.cards.iter().any(|card| r.x >= card.x
+                        && r.y >= card.y
+                        && r.x + r.width <= card.x + card.width
+                        && r.y + r.height <= card.y + card.height),
+                    "{:?} at {width}x{height}",
+                    control.action
+                );
+            }
+        }
+    }
+
+    #[test]
     fn appearance_and_music_and_indicators_show_effective_choices() {
-        let mut current = state(Page::Appearance);
+        let mut current = state(Page::General);
         current.material = Material::Glass;
         current.style = IslandStyle::Notch;
         current.settings_theme = SettingsTheme::Light;
@@ -2423,7 +2949,7 @@ mod tests {
 
     #[test]
     fn a_turned_off_notice_shows_as_off() {
-        let mut current = state(Page::SystemNotifications);
+        let mut current = state(Page::SystemIndicators);
         current.notices_off = vec![
             "wifi".to_owned(),
             "volume".to_owned(),
@@ -2455,12 +2981,135 @@ mod tests {
     }
 
     #[test]
+    fn the_indicators_page_has_every_notice_once() {
+        assert_eq!(NOTICES.len() % NOTICES_PER_GROUP, 0);
+        let view = view(&state(Page::SystemIndicators));
+        for (index, (setting, _)) in NOTICES.iter().enumerate() {
+            let shown = view
+                .controls
+                .iter()
+                .filter(|control| control.action == Action::Notice(index));
+            assert_eq!(shown.count(), 1, "{setting}");
+        }
+    }
+
+    #[test]
+    fn banners_can_only_be_hidden_while_the_island_shows_them() {
+        let mut current = state(Page::SystemNotifications);
+        for shown in [false, true] {
+            current.windows_notifications = shown;
+            let view = view(&current);
+            let enabled = |action| {
+                view.controls
+                    .iter()
+                    .find(|control| control.action == action)
+                    .unwrap()
+                    .enabled
+            };
+            assert_eq!(enabled(Action::SuppressNativeToast), shown);
+            assert!(enabled(Action::WindowsNotifications));
+            // It holds back Islora's own update notice too.
+            assert!(enabled(Action::FocusHidesNotifications));
+        }
+    }
+
+    #[test]
+    fn the_page_of_older_versions_opens_where_its_setting_went() {
+        assert_eq!(Page::from_id("quick_controls"), Some(Page::Activities));
+        let view = view(&state(Page::Activities));
+        assert!(view.focus_for_key("quick_controls_timeout").is_some());
+    }
+
+    #[test]
+    fn the_timeout_buttons_say_what_comes_next() {
+        let mut current = state(Page::Activities);
+        for (seconds, back, on) in [
+            (5, "Kendiliğinden kapanmasın", "8 saniye sonra kapansın"),
+            (0, "60 saniye sonra kapansın", "5 saniye sonra kapansın"),
+            (60, "30 saniye sonra kapansın", "Kendiliğinden kapanmasın"),
+        ] {
+            current.quick_timeout = seconds;
+            let view = view(&current);
+            for (next, name) in [(false, back), (true, on)] {
+                let control = view
+                    .controls
+                    .iter()
+                    .find(|control| control.action == Action::QuickTimeout { next })
+                    .unwrap();
+                assert_eq!(control.spoken.as_deref(), Some(name), "{seconds}");
+            }
+        }
+    }
+
+    #[test]
+    fn signs_have_a_name_that_says_what_they_do() {
+        for page in Page::ALL {
+            for control in view(&state(page)).controls {
+                let named = control.spoken.is_some_and(|name| name.chars().count() > 3);
+                assert_eq!(
+                    control.look == Look::Step,
+                    named && control.look == Look::Step
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn muted_apps_have_a_button_only_when_there_are_any() {
+        let mut current = state(Page::SystemNotifications);
+        for (count, button) in [(0, false), (3, true)] {
+            current.muted_app_count = count;
+            let view = view(&current);
+            let found = view.bounds_of(Action::ClearMutedApps).is_some();
+            assert_eq!(found, button);
+        }
+    }
+
+    #[test]
+    fn a_search_result_without_effect_leads_to_what_it_depends_on() {
+        let mut current = state(Page::SystemNotifications);
+        current.muted_app_count = 0;
+        let notices = view(&current);
+        assert_eq!(
+            notices.focus_for_key("suppress_native_toast"),
+            Some(Focus::Control(Action::WindowsNotifications))
+        );
+        assert_eq!(
+            notices.focus_for_key("muted_apps"),
+            Some(Focus::Control(Action::FocusHidesNotifications))
+        );
+        let mut music = state(Page::MusicPlayer);
+        music.sound_wave = false;
+        assert_eq!(
+            view(&music).focus_for_key("wave_pattern"),
+            Some(Focus::Control(Action::SoundWave))
+        );
+    }
+
+    #[test]
+    fn every_search_result_leads_to_its_setting() {
+        for entry in island_core::settings_search::ENTRIES {
+            let mut current = state(Page::from_section(entry.section));
+            current.windows_notifications = true;
+            current.import_preview = None;
+            let view = view(&current);
+            let focus = view.focus_for_key(entry.key);
+            assert!(focus.is_some(), "{}", entry.key);
+            assert!(
+                view.focus_order(current.page).contains(&focus.unwrap()),
+                "{}",
+                entry.key
+            );
+        }
+    }
+
+    #[test]
     fn n2_notice_labels_follow_the_settings_language() {
         let screenshot = NOTICES
             .iter()
             .position(|(setting, _)| *setting == "screenshot")
             .unwrap();
-        let mut current = state(Page::SystemNotifications);
+        let mut current = state(Page::SystemIndicators);
         for (language, expected) in [
             (Language::English, "Screenshot"),
             (Language::Turkish, "Ekran g\u{f6}r\u{fc}nt\u{fc}s\u{fc}"),
@@ -2522,7 +3171,7 @@ mod tests {
         );
         assert_eq!(
             caption_with_source_in("Tasarım", PreferenceSource::Custom, Language::Turkish),
-            "Tasarım · Özel"
+            "Tasarım"
         );
         assert_eq!(
             caption_with_source_in("Tasarım", PreferenceSource::Automatic, Language::Turkish),
@@ -2530,7 +3179,7 @@ mod tests {
         );
         assert_eq!(
             caption_with_source_in("Surface", PreferenceSource::Custom, Language::English),
-            "Surface · Custom"
+            "Surface"
         );
 
         let mut app_state = state(Page::Appearance);
@@ -2545,7 +3194,7 @@ mod tests {
             .unwrap();
         assert_eq!(reset.label, "Sıfırlamayı onayla");
 
-        let mut general_state = state(Page::General);
+        let mut general_state = state(Page::Updates);
         general_state.confirm_action = Some(Action::ResetAll);
         let gv = view(&general_state);
         let reset_all = gv
@@ -2553,7 +3202,8 @@ mod tests {
             .iter()
             .find(|c| c.action == Action::ResetAll)
             .unwrap();
-        assert_eq!(reset_all.label, "Tümünü sıfırla (onayla)");
+        assert_eq!(reset_all.label, "Onayla");
+        assert_eq!(reset_all.spoken.as_deref(), Some("Tümünü sıfırla (onayla)"));
     }
 
     #[test]
@@ -2575,8 +3225,9 @@ mod tests {
                         !control.label.trim().is_empty(),
                         "every control must expose a non-empty accessible label on {page:?}"
                     );
-                    assert!(
+                    assert_eq!(
                         order.contains(&Focus::Control(control.action)),
+                        control.enabled,
                         "control {:?} on {page:?} ({width}x{height}) must be keyboard reachable",
                         control.action
                     );
@@ -2651,7 +3302,7 @@ mod tests {
                     .expect("album artwork color switch must be present even when wave is off");
                 assert_eq!(control.label, expected_title);
                 assert_eq!(control.look, Look::Switch { on: false });
-                assert!(v.labels.iter().any(|l| l.text == expected_desc));
+                assert_eq!(control.detail.as_deref(), Some(expected_desc));
 
                 // Tab order places AlbumArtworkColor between MediaLayout and SoundWave.
                 let order = v.focus_order(Page::MusicPlayer);

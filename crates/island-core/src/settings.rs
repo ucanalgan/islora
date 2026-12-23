@@ -415,10 +415,10 @@ impl Activities {
 }
 impl SystemNotifications {
     pub fn windows_notifications(&self) -> bool {
-        self.windows_notifications.unwrap_or(false)
+        self.windows_notifications.unwrap_or(true)
     }
     pub fn suppress_native_toast(&self) -> bool {
-        self.suppress_native_toast.unwrap_or(false)
+        self.suppress_native_toast.unwrap_or(true)
     }
     pub fn focus_hides_notifications(&self) -> bool {
         self.focus_hides_notifications.unwrap_or(true)
@@ -545,8 +545,8 @@ pub enum Feature {
     MusicPlayer,
     Activities,
     SystemNotifications,
-    QuickControls,
     General,
+    Updates,
 }
 impl Feature {
     pub const ALL: [Self; 7] = [
@@ -555,19 +555,13 @@ impl Feature {
         Self::MusicPlayer,
         Self::Activities,
         Self::SystemNotifications,
-        Self::QuickControls,
         Self::General,
+        Self::Updates,
     ];
     pub fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Appearance => &[
-                "island_style",
-                "material",
-                "reduced_motion",
-                "visible_idle",
-                "settings_theme",
-            ],
-            Self::SystemIndicators => &["indicator_style", "suppress_native_osd"],
+            Self::Appearance => &["island_style", "material", "reduced_motion", "visible_idle"],
+            Self::SystemIndicators => &["indicator_style", "suppress_native_osd", "notices_off"],
             Self::MusicPlayer => &[
                 "media_layout",
                 "album_artwork_color",
@@ -582,9 +576,9 @@ impl Feature {
                 "progress_style",
                 "timer_presets",
                 "start_mode",
+                "quick_controls_timeout",
             ],
             Self::SystemNotifications => &[
-                "notices_off",
                 "windows_notifications",
                 "suppress_native_toast",
                 "focus_hides_notifications",
@@ -592,8 +586,8 @@ impl Feature {
                 "high_priority_apps",
                 "private_apps",
             ],
-            Self::QuickControls => &["quick_controls_timeout"],
-            Self::General => &["autostart", "monitor", "language", "update_check"],
+            Self::General => &["autostart", "monitor", "language", "settings_theme"],
+            Self::Updates => &["update_check"],
         }
     }
 }
@@ -647,7 +641,7 @@ mod tests {
         assert_eq!(general(saved).update_last_check, Some(1_700_000_000));
         assert_eq!(general(saved).update_notified, Version::parse("1.2.3"));
 
-        let reset = reset_feature(saved, Feature::General);
+        let reset = reset_feature(saved, Feature::Updates);
         assert!(general(&reset).update_check());
         assert_eq!(general(&reset).update_last_check, Some(1_700_000_000));
         assert_eq!(general(&reset).update_notified, Version::parse("1.2.3"));
@@ -774,12 +768,21 @@ unknown = \"keep\"
     }
 
     #[test]
-    fn quick_controls_reset_does_not_touch_activities_or_secrets() {
+    fn windows_notifications_move_to_the_island_unless_turned_off() {
+        let read = |text: &str| Settings::read(text).notifications;
+        assert!(read("").windows_notifications());
+        assert!(read("").suppress_native_toast());
+        assert!(!read("windows_notifications = \"off\"\n").windows_notifications());
+        assert!(!read("suppress_native_toast = \"off\"\n").suppress_native_toast());
+    }
+
+    #[test]
+    fn activities_reset_takes_quick_controls_along_but_no_secrets() {
         let text = "# comment\nquick_controls_timeout = \"0\"\ntimer_presets = \"3, 7, 20, 30\"\ncalendar_ics_url = \"https://example.test/?secret=1\"\nunknown = \"keep\"\n";
-        let reset = reset_feature(text, Feature::QuickControls);
+        let reset = reset_feature(text, Feature::Activities);
         assert_eq!(Settings::read(text).quick_controls.timeout_seconds(), 0);
         assert_eq!(Settings::read(&reset).quick_controls.timeout_seconds(), 8);
-        assert!(reset.contains("timer_presets = \"3, 7, 20, 30\""));
+        assert!(!reset.contains("timer_presets"));
         assert!(reset.contains("calendar_ics_url = \"https://example.test/?secret=1\""));
         assert!(reset.contains("# comment\n"));
         assert!(reset.contains("unknown = \"keep\""));

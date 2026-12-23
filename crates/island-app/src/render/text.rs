@@ -245,17 +245,6 @@ impl Painter {
     }
 
     #[cfg(test)]
-    pub fn render_to_png(
-        width: u32,
-        height: u32,
-        bg: [f32; 4],
-        painting: &Painting,
-        out_path: &str,
-    ) -> Result<()> {
-        Self::render_layers_to_png(width, height, bg, &[(painting, 0.0, 0.0)], out_path)
-    }
-
-    #[cfg(test)]
     pub fn render_layers_to_png(
         width: u32,
         height: u32,

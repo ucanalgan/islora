@@ -29,7 +29,7 @@ Get-FileHash -Algorithm SHA256 .\islora.exe
   - **Send to phone** shows a code that a phone camera scans to download them over your network. When the phone is on another network, **Connect directly** has the computer open a small Wi-Fi network of its own: the phone joins it with one code and downloads with a second. With Windows' Mobile Hotspot on, it serves the files there instead. If no phone has opened the page after 45 seconds, the code suggests this, as some networks keep their devices apart. With Wi-Fi off and nothing else connected, the send waits and makes its code once Wi-Fi is back.
   - **Convert** saves pictures as JPG or PNG, or makes them smaller, next to the original.
 - **System changes:** volume, brightness, Caps Lock, Num Lock, charger, low battery, Energy Saver, Bluetooth, supported wireless earbuds (battery of each bud, and a pause when one is removed), sound output, microphone, camera, internet, Wi-Fi, VPN, airplane mode, USB drives, displays, screenshots and screen clips, copied items, keyboard language, and high CPU or RAM load.
-- **Windows notifications:** turn them on under **Settings > System & Notifications** and allow Windows access. Islora then shows notifications from any app that posts them to the Windows Notification Center, with the app's icon and the text if there is any. Click one to open what it is about, such as the chat in an open WhatsApp Web tab. If the app cannot be told about the click, as with apps from the Microsoft Store, only the app opens. Right-click one to mute that app in Islora. They respect Do Not Disturb, Privacy Mode in Quick Controls and `private_apps`, and wait while the session is locked. Islora looks for new ones about every five seconds and does not save their text to disk.
+- **Windows notifications:** Windows asks once whether Islora may read them. If you allow it, Islora shows notifications from any app that posts them to the Windows Notification Center, with the app's icon and the text if there is any. Click one to open what it is about, such as the chat in an open WhatsApp Web tab. If the app cannot be told about the click, as with apps from the Microsoft Store, only the app opens. Right-click one to mute that app in Islora. They respect Do Not Disturb, Privacy Mode in Quick Controls and `private_apps`, and wait while the session is locked. Islora looks for new ones about every five seconds and does not save their text to disk.
 - **Accessibility:** screen reader support and full keyboard navigation in Settings and Quick Controls, Windows High Contrast colours, and the Windows text size.
 
 Two things can run at once: the main one sits in the pill and the second in a bubble beside it. A focus session, timer or file send keeps to the bubble by default while music plays, and volume or brightness never covers an open code or panel.
@@ -45,7 +45,7 @@ Two things can run at once: the main one sits in the pill and the second in a bu
 | Open Quick Controls | Expand an activity and select the controls icon at the upper right. |
 | Start a timer or see your next events | Open Quick Controls and choose Timer or Calendar. Pressing the shortcut twice opens the home view. |
 | Use Quick Controls with the keyboard | Tab or the arrow keys move, Enter or Space selects, Escape closes. Right-click Wi-Fi or Bluetooth for its page in Windows Settings. |
-| Change how tasks share the island with music | **Settings > Activities**, under Task layout. |
+| Change how tasks share the island with music | **Settings > Activities**, under Layout. |
 | Choose the display | **Settings > General**. If that display is disconnected, Islora uses the primary one until it returns. |
 | Change settings | Run Islora again from the Start menu or its exe, use the gear in the home view, or the tray menu. |
 
@@ -55,7 +55,7 @@ The settings window has a search box, resets for each section and for everything
 
 From 1.1.0 on, Islora can update itself with one click. If you use 1.0.x, download the newest version by hand once.
 
-While it runs, Islora asks GitHub once a day whether there is a newer version, and says so on the island once a day until you update; the menu of the tray icon offers it too. Click either to open **Settings > General**. There, press **Update**: Islora downloads the new exe, puts it where the old one was and restarts. **Check for updates** on the same page looks right away.
+While it runs, Islora asks GitHub once a day whether there is a newer version, and says so on the island once a day until you update; the menu of the tray icon offers it too. Click either to open **Settings > Updates & Backup**. There, press **Update**: Islora downloads the new exe, puts it where the old one was and restarts. **Check for updates** on the same page looks right away.
 
 Nothing is installed without that click. A release is accepted only if its description carries a valid signature from the Islora release key and its version is newer than yours, and the downloaded exe only if its size and SHA-256 match that description. If Islora cannot write to its folder, it says so and opens the release page instead.
 
@@ -63,7 +63,7 @@ To stop the daily check, turn off **Tell me about new versions** on the same pag
 
 ## Settings file
 
-Changes in the settings window apply at once. They are stored in `%APPDATA%\Islora\config.toml`, which you can also edit by hand; choose **Reload calendar & settings** under **Settings > General** afterwards.
+Changes in the settings window apply at once. They are stored in `%APPDATA%\Islora\config.toml`, which you can also edit by hand; choose **Reload calendar & settings** under **Settings > Updates & Backup** afterwards.
 
 Before replacing settings, Islora keeps the previous complete version in `config.toml.bak`. If the main file is missing after an interrupted write, it restores that backup. Both files can contain your private calendar address, so do not share them.
 
@@ -79,7 +79,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `monitor` | The display that shows the island. | primary display |
 | `indicator_style` | How volume, battery and other levels look: `ring`, `edge` or `context`. | `edge` |
 | `suppress_native_osd` | `on` hides the Windows volume and brightness flyout on Windows builds where that was checked. If anything fails, the flyout comes back. | `on` |
-| `notices_off` | Islora notices to hide, separated by commas, including `volume` and `brightness`. The file lists the names. | empty |
+| `notices_off` | Islora notices to hide, separated by commas, including `volume` and `brightness`. The file lists the names. | `cpu, memory` |
 | `media_layout` | Music view: `compact`, `standard` or `informative`. | `standard` |
 | `album_artwork_color` | `on` colours the sound wave and the progress bar like the album cover. Covers without a clear colour stay white. | `off` |
 | `sound_wave` | `off` removes the decorative music wave. Energy Saver hides it too. | `on` |
@@ -92,8 +92,8 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `timer_presets` | The four durations in the home view, in minutes. | `5, 10, 15, 25` |
 | `start_mode` | What those buttons start: `focus` for a Windows Focus session, `timer` for Islora's own countdown. | `focus` |
 | `calendar_ics_url` | Private iCal address of your calendar. Treat it like a password. | empty |
-| `windows_notifications` | `on` shows Windows notifications on the island. Windows asks for access the first time. | `off` |
-| `suppress_native_toast` | `on` hides the Windows notification banner when the island shows the notification. | `off` |
+| `windows_notifications` | `on` shows Windows notifications on the island. Windows asks for access the first time. | `on` |
+| `suppress_native_toast` | `on` hides the Windows notification banner while the island can show notifications. Without access, the banners stay. | `on` |
 | `focus_hides_notifications` | `on` holds notifications back during a focus session or Do Not Disturb. | `on` |
 | `muted_apps` | Windows app IDs whose notifications Islora does not show, separated by commas. | empty |
 | `private_apps` | Windows app IDs whose notifications show only the app's name. | empty |

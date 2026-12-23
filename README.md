@@ -47,7 +47,7 @@ One small exe, free and open source. No installer, no account, no telemetry. In 
   </tr>
 </table>
 
-It also tells you about volume and brightness, battery and charger, Bluetooth devices, network changes, screenshots, copied items, and when the camera or microphone is in use. Windows notifications can appear on the island too, if you turn them on.
+It also tells you about volume and brightness, battery and charger, Bluetooth devices, network changes, screenshots, copied items, and when the camera or microphone is in use. Windows notifications appear on the island too, once you allow it in Windows.
 
 ## Get started
 
@@ -67,11 +67,11 @@ Islora hides during full screen apps, and stays out of screenshots, recordings a
 
 ## Updates
 
-Islora looks for a new version once a day and tells you on the island. Nothing is installed until you press **Update** under **Settings > General**, and only a release with a valid signature is accepted. Coming from 1.0.x, download the new version by hand once.
+Islora looks for a new version once a day and tells you on the island. Nothing is installed until you press **Update** under **Settings > Updates & Backup**, and only a release with a valid signature is accepted. Coming from 1.0.x, download the new version by hand once.
 
 ## Privacy
 
-Islora has no account and no telemetry. On its own it contacts only two places: GitHub, once a day for new versions, which you can turn off, and the calendar address you set. It does not read what you copy or type. Files you send to a phone go directly to it, over plain HTTP, so use a network you trust.
+Islora has no account and no telemetry. On its own it contacts only two places: GitHub, once a day for new versions, which you can turn off, and the calendar address you set. It does not read what you copy or type. It reads Windows notifications only if you allow it, to show them, and does not save or send them. Files you send to a phone go directly to it, over plain HTTP, so use a network you trust.
 
 The [guide](docs/GUIDE.md#privacy-in-detail) has the details.
 

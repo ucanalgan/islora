@@ -27,12 +27,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
     UIA_E_ELEMENTNOTENABLED, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsKeyboardFocusablePropertyId, UIA_LiveSettingPropertyId, UIA_NamePropertyId,
-    UIA_PROPERTY_ID, UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
-    UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UiaAppendRuntimeId, UiaClientsAreListening,
-    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRaiseNotificationEvent, UiaRect,
-    UiaReturnRawElementProvider, UiaRootObjectId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_LiveSettingPropertyId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_RangeValuePatternId, UIA_SliderControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
+    UiaAppendRuntimeId, UiaClientsAreListening, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
+    UiaRaiseNotificationEvent, UiaRect, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_APP};
 use windows::core::{BOOL, BSTR, HRESULT, IUnknown, IUnknownImpl, Interface, Result, implement};
@@ -77,6 +77,8 @@ pub struct A11yNode {
     pub width: f64,
     pub height: f64,
     pub enabled: bool,
+    /// Scrolled out of sight. It still works, but nothing is there to point at.
+    pub offscreen: bool,
     pub focused: bool,
     pub toggled: Option<bool>,
     pub value_text: Option<String>,
@@ -84,7 +86,11 @@ pub struct A11yNode {
 
 impl A11yNode {
     pub fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.left && x < self.left + self.width && y >= self.top && y < self.top + self.height
+        !self.offscreen
+            && x >= self.left
+            && x < self.left + self.width
+            && y >= self.top
+            && y < self.top + self.height
     }
 
     fn uia_rect(&self) -> UiaRect {
@@ -546,6 +552,7 @@ impl IRawElementProviderSimple_Impl for ChildNodeProvider_Impl {
                 Ok(VARIANT::from(true))
             }
             UIA_IsEnabledPropertyId => Ok(VARIANT::from(node.enabled)),
+            UIA_IsOffscreenPropertyId => Ok(VARIANT::from(node.offscreen)),
             UIA_IsKeyboardFocusablePropertyId => {
                 Ok(VARIANT::from(node.enabled && node.role != A11yRole::Text))
             }
@@ -739,6 +746,7 @@ mod tests {
                 width: 100.0,
                 height: 20.0,
                 enabled: true,
+                offscreen: false,
                 focused: false,
                 toggled: None,
                 value_text: None,
@@ -799,6 +807,7 @@ mod tests {
                 width: 120.0,
                 height: 36.0,
                 enabled: true,
+                offscreen: false,
                 focused: true,
                 toggled: None,
                 value_text: None,
@@ -813,6 +822,7 @@ mod tests {
                 width: 240.0,
                 height: 42.0,
                 enabled: true,
+                offscreen: false,
                 focused: false,
                 toggled: Some(true),
                 value_text: None,
