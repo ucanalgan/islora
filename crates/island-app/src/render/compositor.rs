@@ -647,6 +647,45 @@ const RIM_WIDTH: f32 = 1.2;
 const LIQUID_TRIES: u32 = 3;
 const LIQUID_REST: Duration = Duration::from_secs(60);
 
+fn after_liquid_stop(stops: u32, has_worked: bool, now: Instant) -> (u32, Option<Instant>) {
+    // One that never got going would not do so a moment later either.
+    if !has_worked || stops + 1 >= LIQUID_TRIES {
+        (0, Some(now + LIQUID_REST))
+    } else {
+        (stops + 1, None)
+    }
+}
+
+#[cfg(test)]
+mod liquid_retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_glass_that_never_worked_rests_at_once() {
+        let now = Instant::now();
+        assert_eq!(
+            after_liquid_stop(0, false, now),
+            (0, Some(now + LIQUID_REST))
+        );
+    }
+
+    #[test]
+    fn a_glass_that_worked_is_tried_again_then_rests() {
+        let now = Instant::now();
+        let mut stops = 0;
+        for count in 1..LIQUID_TRIES {
+            let (next, rest) = after_liquid_stop(stops, true, now);
+            assert_eq!(next, count);
+            assert_eq!(rest, None);
+            stops = next;
+        }
+        assert_eq!(
+            after_liquid_stop(stops, true, now),
+            (0, Some(now + LIQUID_REST))
+        );
+    }
+}
+
 /// The compositor needs a dispatcher queue on the thread that creates it.
 pub fn create_dispatcher_queue() -> Result<DispatcherQueueController> {
     let options = DispatcherQueueOptions {
@@ -1474,7 +1513,11 @@ impl Renderer {
         // A new scale or another screen takes a new swap chain and device.
         self.liquid_stops = 0;
         self.liquid_rest = None;
+        let had_liquid = self.liquid.is_some();
         self.ready_liquid(self.material, true);
+        if had_liquid {
+            self.restore_content_without_liquid()?;
+        }
         self.set_host_backdrop(self.worn(self.material))?;
         self.dress_surfaces(self.worn(self.material))?;
         self.snap_to_hidden()
@@ -1486,16 +1529,27 @@ impl Renderer {
         if material == self.material && !self.material_dirty {
             return Ok(());
         }
+        let had_liquid = self.liquid.is_some();
         self.ready_liquid(material, false);
-        self.set_host_backdrop(self.worn(material))?;
-        if let Err(error) = self.dress_surfaces(self.worn(material)) {
+        let dressed = self
+            .set_host_backdrop(self.worn(material))
+            .and_then(|()| self.dress_surfaces(self.worn(material)))
+            .and_then(|()| {
+                if had_liquid || self.material == Material::Liquid || self.material_dirty {
+                    self.restore_content_without_liquid()
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(error) = dressed {
             self.ready_liquid(self.material, false);
             let backdrop = self.set_host_backdrop(self.worn(self.material));
             let surfaces = self.dress_surfaces(self.worn(self.material));
-            let restored = backdrop.and(surfaces);
+            let content = self.restore_content_without_liquid();
+            let restored = backdrop.and(surfaces).and(content);
             self.material_dirty = restored.is_err();
+            self.scene = None;
             if let Err(restore_error) = restored {
-                self.scene = None;
                 eprintln!("material restore failed: {restore_error}");
             }
             return Err(error);
@@ -1603,22 +1657,27 @@ impl Renderer {
         let Some(stopped) = self.liquid.as_ref().filter(|liquid| liquid.id == id) else {
             return Ok(false);
         };
-        self.liquid_stops += 1;
-        // One that never got going would not do so a moment later either.
-        if !stopped.has_worked() || self.liquid_stops >= LIQUID_TRIES {
-            self.liquid_stops = 0;
-            self.liquid_rest = Some(Instant::now() + LIQUID_REST);
-        }
+        (self.liquid_stops, self.liquid_rest) =
+            after_liquid_stop(self.liquid_stops, stopped.has_worked(), Instant::now());
         self.redress_liquid(true)?;
         Ok(true)
     }
 
     fn redress_liquid(&mut self, afresh: bool) -> Result<()> {
         self.ready_liquid(self.material, afresh);
+        let content = self.restore_content_without_liquid();
         self.set_host_backdrop(self.worn(self.material))?;
         self.dress_surfaces(self.worn(self.material))?;
         self.scene = None;
-        if self.liquid.is_none() {
+        content
+    }
+
+    fn restore_content_without_liquid(&self) -> Result<()> {
+        if self.liquid.is_none()
+            && self
+                .pill
+                .is_some_and(|pill| pill != self.pill_for(Presentation::Hidden))
+        {
             // Nobody else would bring the content back that waited for the glass.
             for visual in &self.contents {
                 fade(&self.compositor, visual, 1.0, FADE_IN, Duration::ZERO)?;
@@ -1754,7 +1813,11 @@ impl Renderer {
         let changed = self.style != style;
         self.style = style;
         self.scene = None;
+        let had_liquid = self.liquid.is_some();
         self.ready_liquid(self.material, changed);
+        if had_liquid {
+            self.restore_content_without_liquid()?;
+        }
         self.dress_surfaces(self.worn(self.material))?;
         self.snap_to_hidden()
     }
@@ -2475,7 +2538,7 @@ impl Renderer {
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
-            self.material,
+            self.worn(self.material),
         );
         match &self.layers[self.front].surface {
             Some(surface) => self.painter.draw(surface, &painting),
@@ -2499,7 +2562,7 @@ impl Renderer {
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
-            self.material,
+            self.worn(self.material),
         );
         let surface = self.painter.create_surface(pill.width, pill.height)?;
         self.painter.draw(&surface, &painting)?;

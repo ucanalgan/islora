@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
-    GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
+    GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -101,6 +101,36 @@ const LIGHT_FADE: f32 = 7.0;
 /// How far the glass of an open view reaches below its last line, in DIPs: clear
 /// glass, where what is behind the island shows best.
 const FOOT: f32 = 24.0;
+
+// The default lens pulls 22 * .8 * 1.05 DIPs; frost taps reach 2 * 12 more.
+const SAMPLE_MARGIN_DIP: f32 = 43.0;
+// Linear taps and the texels that make up each mip reach two mip texels.
+const MIP_MARGIN_TEXELS: f32 = 2.0;
+
+struct ReadLimit {
+    readable: Instant,
+}
+
+impl ReadLimit {
+    fn new(now: Instant) -> Self {
+        Self { readable: now }
+    }
+
+    fn read(&mut self, now: Instant, screen_has_frame: bool) {
+        if screen_has_frame {
+            self.readable = now;
+        }
+    }
+
+    fn expired(&self, now: Instant, has_picture: bool) -> bool {
+        now.duration_since(self.readable)
+            >= if has_picture {
+                GIVE_UP_AFTER
+            } else {
+                NO_START_AFTER
+            }
+    }
+}
 
 /// How the glass looks. Lengths are in DIPs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -405,6 +435,64 @@ fn with_foot(shape: Rounded, scale: f32) -> Rounded {
     }
 }
 
+fn full_rect(size: (u32, u32)) -> RECT {
+    RECT {
+        right: size.0 as i32,
+        bottom: size.1 as i32,
+        ..Default::default()
+    }
+}
+
+/// The glass as it stands, and all the picture its shader can reach.
+fn news_bounds(pose: &Pose, size: (u32, u32)) -> RECT {
+    // The foot is already in pose.pill, as are the stretches of the drop.
+    let pill = pose.pill;
+    let (mut left, mut top, mut right, mut bottom) = (
+        pill.left,
+        pill.top,
+        pill.left + pill.width,
+        pill.top + pill.height,
+    );
+    if pose.shoulder > 0.0 {
+        left -= pose.shoulder;
+        right += pose.shoulder;
+        top = top.min(-pose.shoulder);
+        bottom = bottom.max(pose.shoulder);
+    }
+    let bubble = pose.bubble;
+    if bubble.width.min(bubble.height) > 1.0 {
+        left = left.min(bubble.left);
+        top = top.min(bubble.top);
+        right = right.max(bubble.left + bubble.width);
+        bottom = bottom.max(bubble.top + bubble.height);
+    }
+    // The smooth union reaches at most a quarter of its bridge beyond either box.
+    let bridge = 6.0 * pose.scale / 4.0;
+    // The neck joins the plane above the screen, up to its full melt distance.
+    let neck = if pose.neck > 0.5 {
+        top = top.min(0.0);
+        pose.neck
+    } else {
+        0.0
+    };
+    let mip_margin = |level: u32| {
+        let level = level.min(u32::BITS - 1);
+        let texel = |length: u32| length as f32 / (length >> level).max(1) as f32;
+        MIP_MARGIN_TEXELS * texel(size.0).max(texel(size.1))
+    };
+    // Frost samples at log2(sigma) - .2, brightness at levels 3 and 5.
+    let frost_mip = ((12.0 * pose.scale).log2() - 0.2).max(0.0).ceil() as u32;
+    let samples = (SAMPLE_MARGIN_DIP * pose.scale + mip_margin(frost_mip)).max(mip_margin(5));
+    let margin = bridge + neck + 0.7 + samples;
+    let edge = |at: f32, length: u32| (at as i32).clamp(0, length as i32);
+    RECT {
+        left: edge((left - margin).floor(), size.0),
+        top: edge((top - margin).floor(), size.1),
+        right: edge((right + margin).ceil(), size.0),
+        bottom: edge((bottom + margin).ceil(), size.1),
+    }
+}
+
 fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     unsafe {
         let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
@@ -565,13 +653,15 @@ impl Drawing {
         }
     }
 
-    fn pass(&self, shader: &ID3D11PixelShader, target: Option<ID3D11RenderTargetView>) {
+    fn pass(&self, shader: &ID3D11PixelShader, target: Option<ID3D11RenderTargetView>, area: RECT) {
         unsafe {
             let context = &self.context;
             context.OMSetRenderTargets(Some(&[target]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: self.size.0 as f32,
-                Height: self.size.1 as f32,
+                TopLeftX: area.left as f32,
+                TopLeftY: area.top as f32,
+                Width: (area.right - area.left) as f32,
+                Height: (area.bottom - area.top) as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
@@ -592,10 +682,13 @@ impl Drawing {
     /// Whether the picture differs from the one the glass was last drawn over.
     /// The island's own frames reach the screen too, and count as news there: if
     /// they made the glass draw again, it would never come to rest.
-    fn has_changed(&self) -> Result<bool> {
+    fn has_changed(&self, area: RECT) -> Result<bool> {
+        if area.left >= area.right || area.top >= area.bottom {
+            return Ok(false);
+        }
         unsafe {
             self.context.Begin(&self.query);
-            self.pass(&self.changed, None);
+            self.pass(&self.changed, None, area);
             self.context.End(&self.query);
             self.context.Flush();
             let start = Instant::now();
@@ -642,6 +735,13 @@ impl Drawing {
         }
     }
 
+    // Even a still screen may have changed outside the last small glass.
+    fn refresh_picture(&self, news: bool, drawn: Option<RECT>, area: RECT) {
+        if news || drawn != Some(area) {
+            self.take_picture();
+        }
+    }
+
     fn target(&self, texture: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView> {
         let mut view = None;
         unsafe {
@@ -663,7 +763,7 @@ impl Drawing {
                 0,
             );
         }
-        self.pass(&self.glass, Some(target));
+        self.pass(&self.glass, Some(target), full_rect(self.size));
         Ok(())
     }
 
@@ -782,6 +882,9 @@ impl Drop for Signal {
 /// Duplication and does not say what changed, but it works whichever graphics chip
 /// the screen hangs on.
 struct Capture {
+    item: GraphicsCaptureItem,
+    closed_token: i64,
+    closed: Arc<AtomicBool>,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
@@ -807,11 +910,23 @@ impl Capture {
                 size,
             )?;
             let session = pool.CreateCaptureSession(&item)?;
+            let arrived = Arc::new(Signal(CreateEventW(None, false, false, None)?));
+            let closed = Arc::new(AtomicBool::new(false));
+            let signal = Arc::clone(&arrived);
+            let lost = Arc::clone(&closed);
+            let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
+                lost.store(true, Ordering::Release);
+                let _ = SetEvent(signal.0);
+                Ok(())
+            }))?;
             let capture = Self {
+                item,
+                closed_token,
+                closed,
                 pool,
                 session,
                 size,
-                arrived: Arc::new(Signal(CreateEventW(None, false, false, None)?)),
+                arrived,
             };
             capture.session.SetIsBorderRequired(false)?;
             let _ = capture.session.SetIsCursorCaptureEnabled(false);
@@ -827,18 +942,33 @@ impl Capture {
         }
     }
 
+    fn try_frame(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(DXGI_ERROR_ACCESS_LOST.into());
+        }
+        match self.pool.TryGetNextFrame() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(error) if error.code().is_ok() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Hands the newest frame to `copy`, if one comes in time.
     fn next(
         &self,
         wait_ms: u32,
         copy: impl FnOnce(&ID3D11Texture2D) -> Result<bool>,
     ) -> Result<bool> {
-        let mut newest = self.pool.TryGetNextFrame().ok();
+        let mut newest = self.try_frame()?;
         if newest.is_none() {
             unsafe { WaitForSingleObject(self.arrived.0, wait_ms) };
-            newest = self.pool.TryGetNextFrame().ok();
+            newest = self.try_frame()?;
         }
-        while let Ok(newer) = self.pool.TryGetNextFrame() {
+        // Drain at most the pool's two slots, even if frames keep arriving.
+        for _ in 0..2 {
+            let Some(newer) = self.try_frame()? else {
+                break;
+            };
             if let Some(older) = newest.replace(newer) {
                 older.Close()?;
             }
@@ -865,6 +995,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -881,6 +1012,25 @@ fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOutputD
         match output.cast::<IDXGIOutput5>() {
             Ok(output) => output.DuplicateOutput1(device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]),
             Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(device),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FrameNews {
+    None,
+    Away,
+    Glass,
+}
+
+impl FrameNews {
+    fn of(rect: &RECT, glass: &RECT, window: &RECT) -> Self {
+        if !touches(rect, window) {
+            Self::None
+        } else if touches(rect, glass) {
+            Self::Glass
+        } else {
+            Self::Away
         }
     }
 }
@@ -942,23 +1092,30 @@ impl Screen {
     }
 
     /// Takes the next frame of the screen, if one comes in time. Returns whether
-    /// it put a new picture into `drawing`.
-    fn read(&mut self, drawing: &Drawing, wait_ms: u32) -> Result<bool> {
+    /// it has news for the glass.
+    fn read(&mut self, drawing: &Drawing, area: RECT, wait_ms: u32) -> Result<bool> {
         let copied = match &self.source {
-            Source::Capture(capture) => capture.next(wait_ms, |texture| {
-                self.copy(drawing, texture);
-                Ok(true)
-            })?,
+            Source::Capture(capture) => {
+                if capture.next(wait_ms, |texture| {
+                    self.copy(drawing, texture);
+                    Ok(true)
+                })? {
+                    FrameNews::Glass
+                } else {
+                    FrameNews::None
+                }
+            }
             Source::Duplication(duplication) => {
                 let duplication = duplication.clone();
-                self.read_duplicated(&duplication, drawing, wait_ms)?
+                self.read_duplicated(&duplication, drawing, area, wait_ms)?
             }
         };
-        if !copied {
+        unsafe { drawing.device.GetDeviceRemovedReason()? };
+        if copied != FrameNews::Glass {
             return Ok(false);
         }
         let first = std::mem::replace(&mut self.first, false);
-        Ok(first || drawing.has_changed()?)
+        Ok(first || drawing.has_changed(area)?)
     }
 
     /// Puts what is behind the window into the picture.
@@ -989,43 +1146,63 @@ impl Screen {
         &mut self,
         duplication: &IDXGIOutputDuplication,
         drawing: &Drawing,
+        area: RECT,
         wait_ms: u32,
-    ) -> Result<bool> {
+    ) -> Result<FrameNews> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut frame = None;
             match duplication.AcquireNextFrame(wait_ms, &mut info, &mut frame) {
-                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
+                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    return Ok(FrameNews::None);
+                }
                 other => other?,
             }
-            let copied = (|| -> Result<bool> {
+            let copied = (|| -> Result<FrameNews> {
                 // Without a present time there is no new picture. The very first
                 // frame is often such a one, and black.
-                if info.LastPresentTime == 0 || (!self.first && !self.is_news(duplication, &info)) {
-                    return Ok(false);
+                if info.LastPresentTime == 0 {
+                    return Ok(FrameNews::None);
                 }
-                let texture: ID3D11Texture2D = frame.ok_or_else(Error::empty)?.cast()?;
-                self.copy(drawing, &texture);
-                Ok(true)
+                let news = if self.first {
+                    FrameNews::Glass
+                } else {
+                    self.is_news(duplication, &info, area)
+                };
+                if news != FrameNews::None {
+                    // Keep the whole latest window, even what the glass cannot see yet.
+                    let texture: ID3D11Texture2D = frame.ok_or_else(Error::empty)?.cast()?;
+                    self.copy(drawing, &texture);
+                }
+                Ok(news)
             })();
             duplication.ReleaseFrame()?;
             copied
         }
     }
 
-    /// Whether anything changed behind the window. Without a clear answer, yes.
+    /// Whether anything changed behind the glass or the rest of the window.
     fn is_news(
         &mut self,
         duplication: &IDXGIOutputDuplication,
         info: &DXGI_OUTDUPL_FRAME_INFO,
-    ) -> bool {
+        area: RECT,
+    ) -> FrameNews {
         let size = info.TotalMetadataBufferSize as usize;
         if size == 0 {
-            return true;
+            return FrameNews::Glass;
         }
         if self.metadata.len() < size {
             self.metadata.resize(size, 0);
         }
+        let (x, y) = (self.part.left - self.at.x, self.part.top - self.at.y);
+        let glass = RECT {
+            left: area.left + x,
+            top: area.top + y,
+            right: area.right + x,
+            bottom: area.bottom + y,
+        };
+        let news = |rect: &RECT| FrameNews::of(rect, &glass, &self.part);
         unsafe {
             let mut used = 0;
             let buffer = self.metadata.as_mut_ptr();
@@ -1033,19 +1210,33 @@ impl Screen {
             if duplication
                 .GetFrameMoveRects(length, buffer.cast(), &mut used)
                 .is_err()
-                || used > 0
             {
-                return true;
+                return FrameNews::Glass;
+            }
+            let mut result = FrameNews::None;
+            for index in 0..used as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>() {
+                let moved = buffer
+                    .cast::<DXGI_OUTDUPL_MOVE_RECT>()
+                    .add(index)
+                    .read_unaligned();
+                let dest = moved.DestinationRect;
+                let source = RECT {
+                    left: moved.SourcePoint.x,
+                    top: moved.SourcePoint.y,
+                    right: moved.SourcePoint.x + dest.right - dest.left,
+                    bottom: moved.SourcePoint.y + dest.bottom - dest.top,
+                };
+                result = result.max(news(&dest)).max(news(&source));
             }
             if duplication
                 .GetFrameDirtyRects(length, buffer.cast(), &mut used)
                 .is_err()
             {
-                return true;
+                return FrameNews::Glass;
             }
             (0..used as usize / size_of::<RECT>())
                 .map(|index| buffer.cast::<RECT>().add(index).read_unaligned())
-                .any(|rect| touches(&rect, &self.part))
+                .fold(result, |result, rect| result.max(news(&rect)))
         }
     }
 }
@@ -1068,8 +1259,9 @@ struct Worker {
     screen: Option<Screen>,
     opening: Option<Receiver<Opened>>,
     /// When the screen was last readable, and when to try again.
-    readable: Instant,
+    read_limit: ReadLimit,
     retry_at: Instant,
+    screen_error: Option<Error>,
     /// Tests look at the screen, where this window then shows up behind itself.
     /// They keep the picture taken before the island first appeared.
     frozen: bool,
@@ -1138,8 +1330,9 @@ impl Worker {
                 self.since = Instant::now();
                 self.announce = shown;
                 if shown {
-                    self.readable = self.since;
+                    self.read_limit = ReadLimit::new(self.since);
                     self.retry_at = self.since;
+                    self.screen_error = None;
                     if !self.has_picture {
                         self.fog.go(1.0, None);
                     }
@@ -1299,7 +1492,7 @@ impl Worker {
         Ok(opening)
     }
 
-    fn look_behind(&mut self, wait_ms: u32) -> Result<bool> {
+    fn look_behind(&mut self, area: RECT, wait_ms: u32) -> Result<bool> {
         if self.frozen && self.has_picture {
             std::thread::sleep(Duration::from_millis(u64::from(wait_ms)));
             return Ok(false);
@@ -1316,6 +1509,12 @@ impl Worker {
             self.retry_at = Instant::now();
         }
         if self.screen.is_none() {
+            if self.read_limit.expired(Instant::now(), self.has_picture) {
+                return Err(self
+                    .screen_error
+                    .take()
+                    .unwrap_or_else(|| Error::new(E_FAIL, "the screen did not open in time")));
+            }
             if Instant::now() < self.retry_at {
                 std::thread::sleep(Duration::from_millis(u64::from(wait_ms)));
                 return Ok(false);
@@ -1338,18 +1537,13 @@ impl Worker {
             self.opening = None;
             match opened {
                 Ok(screen) => self.screen = Some(screen),
-                Err(error)
-                    if self.readable.elapsed()
-                        > if self.has_picture {
-                            GIVE_UP_AFTER
-                        } else {
-                            NO_START_AFTER
-                        } =>
-                {
-                    return Err(error);
-                }
-                Err(_) => {
-                    self.retry_at = Instant::now() + REOPEN_EVERY;
+                Err(error) => {
+                    let now = Instant::now();
+                    if self.read_limit.expired(now, self.has_picture) {
+                        return Err(error);
+                    }
+                    self.screen_error = Some(error);
+                    self.retry_at = now + REOPEN_EVERY;
                     return Ok(false);
                 }
             }
@@ -1357,21 +1551,31 @@ impl Worker {
         let Some(screen) = &mut self.screen else {
             return Ok(false);
         };
-        match screen.read(&self.drawing, wait_ms) {
+        match screen.read(&self.drawing, area, wait_ms) {
             Ok(new) => {
+                let now = Instant::now();
                 self.has_picture |= new;
-                if self.has_picture {
-                    self.readable = Instant::now();
+                self.read_limit.read(now, !screen.first);
+                if !screen.first {
+                    self.screen_error = None;
                     self.worked.store(true, Ordering::Relaxed);
-                } else if self.readable.elapsed() > NO_START_AFTER {
-                    return Err(Error::new(E_FAIL, "the screen gave no picture"));
+                } else if self.read_limit.expired(now, self.has_picture) {
+                    return Err(self
+                        .screen_error
+                        .take()
+                        .unwrap_or_else(|| Error::new(E_FAIL, "the screen gave no picture")));
                 }
                 Ok(new)
             }
             // The resolution, the desktop or a full screen app changed.
             Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
+                let now = Instant::now();
+                if self.read_limit.expired(now, self.has_picture) {
+                    return Err(error);
+                }
                 self.screen = None;
-                self.retry_at = Instant::now() + Duration::from_millis(30);
+                self.screen_error = Some(error);
+                self.retry_at = now + Duration::from_millis(30);
                 Ok(false)
             }
             Err(error) => Err(error),
@@ -1458,9 +1662,16 @@ impl Worker {
         }
     }
 
+    fn clear_fog(&mut self) {
+        if self.fog.target > 0.0 {
+            self.fog.go(0.0, (!self.plain).then(|| perceived(0.2, 0.0)));
+        }
+    }
+
     fn run(&mut self) -> Result<()> {
         let mut last = Instant::now();
         let mut drawn = None;
+        let mut drawn_area = None;
         let mut nudged = last;
         // How much work the glass does, for a look at a new build.
         let count = std::env::args().any(|arg| arg == "--liquid-stats");
@@ -1481,6 +1692,7 @@ impl Worker {
                 self.gel = Axis::default();
                 self.show(None)?;
                 drawn = None;
+                drawn_area = None;
                 self.tell(RESTING);
                 while !self.shown {
                     let Ok(message) = self.messages.recv() else {
@@ -1509,21 +1721,20 @@ impl Worker {
                 }
                 true
             };
-            let news = self.look_behind(if moving { 0 } else { FRAME_WAIT_MS })?;
+            let area = news_bounds(&self.pose(), self.drawing.size);
+            let news = self.look_behind(area, if moving { 0 } else { FRAME_WAIT_MS })?;
             if news {
                 pictures += 1;
-                self.drawing.take_picture();
-                if self.fog.target > 0.0 {
-                    self.fog.go(0.0, Some(perceived(0.2, 0.0)));
-                }
+                self.clear_fog();
+            }
+            // On a screen where nothing moves no picture would come, so give Windows
+            // a reason to make one. This also goes for a screen that was opened again.
+            let waiting = self.screen.as_ref().is_some_and(|screen| screen.first);
+            if waiting && nudged.elapsed() > NUDGE_EVERY {
+                self.show(drawn.as_ref())?;
+                nudged = Instant::now();
             }
             if !self.has_picture && self.frozen {
-                // On a screen where nothing moves no picture would come, so give
-                // Windows a reason to make one.
-                if nudged.elapsed() > NUDGE_EVERY && self.screen.is_some() {
-                    self.show(None)?;
-                    nudged = Instant::now();
-                }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
@@ -1535,9 +1746,13 @@ impl Worker {
             }
             let wanted = constants(&self.pose(), &self.look, self.drawing.size);
             if news || drawn != Some(wanted) {
+                if self.has_picture {
+                    self.drawing.refresh_picture(news, drawn_area, area);
+                }
                 self.show(Some(&wanted))?;
                 draws += 1;
                 drawn = Some(wanted);
+                drawn_area = Some(area);
                 if !moving {
                     std::thread::sleep(STILL_FRAME.saturating_sub(last.elapsed()));
                 }
@@ -1655,8 +1870,9 @@ impl Liquid {
                             swap_chain,
                             screen: None,
                             opening: None,
-                            readable: now,
+                            read_limit: ReadLimit::new(now),
                             retry_at: now,
+                            screen_error: None,
                             frozen: std::env::args().any(|arg| arg == "--capturable"),
                             worked: seen,
                             has_picture: false,

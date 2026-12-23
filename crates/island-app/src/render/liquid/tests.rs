@@ -110,6 +110,10 @@ impl Bench {
 
     fn draw(&self, pose: &Pose, look: &Look) -> Picture {
         self.drawing.take_picture();
+        self.draw_current(pose, look)
+    }
+
+    fn draw_current(&self, pose: &Pose, look: &Look) -> Picture {
         self.drawing
             .draw(&self.target, &constants(pose, look, self.drawing.size))
             .unwrap();
@@ -190,8 +194,9 @@ fn worker(size: (u32, u32), scale: f32) -> (Worker, Sender<Message>) {
         swap_chain,
         screen: None,
         opening: None,
-        readable: now,
+        read_limit: ReadLimit::new(now),
         retry_at: now,
+        screen_error: None,
         frozen: true,
         worked: Arc::default(),
         has_picture: true,
@@ -399,12 +404,148 @@ fn only_a_different_picture_counts_as_changed() {
     let mut picture = stripes();
     bench.put(&picture);
     bench.drawing.take_picture();
-    assert!(!bench.drawing.has_changed().unwrap());
+    assert!(!bench.drawing.has_changed(full_rect(SIZE)).unwrap());
     bench.put(&picture);
-    assert!(!bench.drawing.has_changed().unwrap());
+    assert!(!bench.drawing.has_changed(full_rect(SIZE)).unwrap());
     picture[(200 * SIZE.0 + 300) as usize] = [255; 4];
     bench.put(&picture);
-    assert!(bench.drawing.has_changed().unwrap());
+    assert!(bench.drawing.has_changed(full_rect(SIZE)).unwrap());
+}
+
+#[test]
+fn one_lost_screen_recovers() {
+    let start = Instant::now();
+    let mut limit = ReadLimit::new(start);
+    limit.read(start, true);
+    let reopened = start + Duration::from_secs(2);
+    assert!(!limit.expired(reopened, true));
+    limit.read(reopened, false);
+    limit.read(reopened + Duration::from_millis(30), true);
+    assert!(!limit.expired(start + GIVE_UP_AFTER, true));
+}
+
+#[test]
+fn a_screen_that_is_always_lost_gives_up() {
+    let start = Instant::now();
+    for (has_picture, after) in [(false, NO_START_AFTER), (true, GIVE_UP_AFTER)] {
+        let mut limit = ReadLimit::new(start);
+        for ms in (0..after.as_millis() as u64).step_by(30) {
+            let now = start + Duration::from_millis(ms);
+            assert!(!limit.expired(now, has_picture));
+            // A newly opened screen gives no frame before access is lost again.
+            limit.read(now, false);
+        }
+        assert!(limit.expired(start + after + Duration::from_millis(1), has_picture));
+    }
+}
+
+#[test]
+fn an_opening_that_never_answers_gives_up() {
+    let start = Instant::now();
+    let limit = ReadLimit::new(start);
+    assert!(!limit.expired(start + NO_START_AFTER / 2, false));
+    assert!(limit.expired(start + NO_START_AFTER + Duration::from_millis(1), false));
+    assert!(!limit.expired(start + NO_START_AFTER, true));
+    assert!(limit.expired(start + GIVE_UP_AFTER + Duration::from_millis(1), true));
+}
+
+#[test]
+fn a_still_screen_never_gives_up() {
+    let start = Instant::now();
+    let mut limit = ReadLimit::new(start);
+    for ms in (0..360_000).step_by(16) {
+        let now = start + Duration::from_millis(ms);
+        assert!(!limit.expired(now, true));
+        limit.read(now, true);
+    }
+}
+
+#[test]
+fn with_reduced_motion_the_first_picture_clears_the_fog_at_once() {
+    let (mut glass, _messages) = worker(SIZE, SCALE);
+    glass.has_picture = false;
+    glass.take(Message::Shown(true, true));
+    assert_eq!(glass.fog.at, 1.0);
+    glass.clear_fog();
+    assert_eq!(glass.fog.at, 0.0);
+    assert!(!glass.fog.step_fine(0.016));
+}
+
+#[test]
+fn a_change_away_from_the_glass_is_no_news() {
+    let bench = Bench::new(SIZE);
+    let area = news_bounds(&pose(COMPACT, Rounded::default()), SIZE);
+    let mut picture = plain([0, 0, 0, 255]);
+    bench.put(&picture);
+    bench.drawing.take_picture();
+    picture[(300 * SIZE.0 + 344) as usize] = [255; 4];
+    bench.put(&picture);
+    assert!(!bench.drawing.has_changed(area).unwrap());
+    assert_eq!(
+        FrameNews::of(
+            &RECT {
+                left: 344,
+                top: 300,
+                right: 345,
+                bottom: 301
+            },
+            &area,
+            &full_rect(SIZE)
+        ),
+        FrameNews::Away
+    );
+}
+
+#[test]
+fn a_change_under_the_rim_is_news() {
+    let bench = Bench::new(SIZE);
+    let area = news_bounds(&pose(COMPACT, Rounded::default()), SIZE);
+    let mut picture = plain([0, 0, 0, 255]);
+    bench.put(&picture);
+    bench.drawing.take_picture();
+    // Outside the pill, where the bent rim can still see it.
+    picture[(39 * SIZE.0 + 172) as usize] = [255; 4];
+    bench.put(&picture);
+    assert!(bench.drawing.has_changed(area).unwrap());
+    assert_eq!(
+        FrameNews::of(
+            &RECT {
+                left: 172,
+                top: 39,
+                right: 173,
+                bottom: 40
+            },
+            &area,
+            &full_rect(SIZE)
+        ),
+        FrameNews::Glass
+    );
+}
+
+#[test]
+fn a_change_missed_while_small_shows_when_it_opens() {
+    let bench = Bench::new(SIZE);
+    let small = news_bounds(&pose(COMPACT, Rounded::default()), SIZE);
+    let open_pose = pose(with_foot(OPEN, SCALE), Rounded::default());
+    let open = news_bounds(&open_pose, SIZE);
+    let mut picture = plain([0, 0, 0, 255]);
+    bench.put(&picture);
+    let dark = bench.draw(&open_pose, &bare());
+    bench.draw(&pose(COMPACT, Rounded::default()), &bare());
+    for y in 250..300 {
+        for x in 300..390 {
+            picture[(y * SIZE.0 + x) as usize] = [255; 4];
+        }
+    }
+    // The latest desktop is copied even when nothing under the small pill changed.
+    bench.put(&picture);
+    assert!(!bench.drawing.has_changed(small).unwrap());
+    assert!(bench.drawing.has_changed(open).unwrap());
+    // The screen is still now: no new frame arrives as the island opens.
+    bench.drawing.refresh_picture(false, Some(small), open);
+    assert!(!bench.drawing.has_changed(open).unwrap());
+    let latest = bench.draw_current(&open_pose, &bare());
+    assert!(brightness(at(&latest, 344, 275)) > brightness(at(&dark, 344, 275)) + 0.1);
 }
 
 #[test]
