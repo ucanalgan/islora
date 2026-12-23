@@ -1,6 +1,6 @@
 //! Platform-independent geometry shared by layouts and hit testing.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,

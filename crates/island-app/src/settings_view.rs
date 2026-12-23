@@ -27,6 +27,8 @@ const GAP: f32 = 10.0;
 const ROW_HEIGHT: f32 = 42.0;
 const CHOICE_HEIGHT: f32 = 38.0;
 const STEP_SIZE: f32 = 32.0;
+/// What stays free below the last thing on a page.
+const BODY_END: f32 = 12.0;
 /// How strong a choice looks that has no effect at the moment.
 pub const DISABLED_OPACITY: f32 = 0.4;
 
@@ -382,6 +384,93 @@ pub struct SettingsState {
     pub update: UpdateStatus,
 }
 
+/// The part of a page that scrolls: everything between its title and the
+/// bottom of the window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Body {
+    /// Where it shows.
+    pub area: Rect,
+    /// How far it is scrolled, and how far it can be.
+    pub offset: f32,
+    pub max: f32,
+    /// Which of the view's controls and labels belong to it.
+    pub controls: std::ops::Range<usize>,
+    pub labels: std::ops::Range<usize>,
+}
+
+/// The bar that shows how far a page is scrolled, and where it can be grabbed.
+const SCROLL_BAR: f32 = 5.0;
+const SCROLL_GRAB: f32 = 16.0;
+const SHORTEST_THUMB: f32 = 32.0;
+/// Room kept around a control the page scrolls to. Above it there may be the
+/// heading of its group.
+const REVEAL_ABOVE: f32 = 34.0;
+const REVEAL_BELOW: f32 = 16.0;
+
+impl Body {
+    /// The part of the bar that moves, if there is anything to scroll.
+    pub fn thumb(&self) -> Option<Rect> {
+        if self.max <= 0.0 {
+            return None;
+        }
+        let track = self.area.height - 8.0;
+        let height = (track * self.area.height / (self.area.height + self.max))
+            .max(SHORTEST_THUMB)
+            .min(track);
+        Some(Rect {
+            x: self.area.x + self.area.width - SCROLL_BAR - 5.0,
+            y: self.area.y + 4.0 + (track - height) * self.offset / self.max,
+            width: SCROLL_BAR,
+            height,
+        })
+    }
+
+    /// Whether the pointer can take hold of the bar there.
+    pub fn grabs(&self, x: f32, y: f32) -> bool {
+        self.thumb().is_some_and(|thumb| {
+            x >= self.area.x + self.area.width - SCROLL_GRAB
+                && x < self.area.x + self.area.width
+                && y >= thumb.y
+                && y < thumb.y + thumb.height
+        })
+    }
+
+    /// How far to be scrolled once the bar has been dragged `by`, starting at
+    /// the offset `from`.
+    pub fn dragged(&self, from: f32, by: f32) -> f32 {
+        let room = self
+            .thumb()
+            .map_or(0.0, |thumb| self.area.height - 8.0 - thumb.height);
+        if room <= 0.0 {
+            return from;
+        }
+        (from + by * self.max / room).clamp(0.0, self.max)
+    }
+
+    /// How far to be scrolled for all of `rect` to show.
+    pub fn revealing(&self, rect: Rect) -> f32 {
+        let above = rect.y - REVEAL_ABOVE - self.area.y;
+        let below = rect.y + rect.height + REVEAL_BELOW - (self.area.y + self.area.height);
+        let by = if above < 0.0 { above } else { below.max(0.0) };
+        (self.offset + by).clamp(0.0, self.max)
+    }
+
+    /// The part of `rect` that is not scrolled away.
+    pub fn visible(&self, rect: Rect) -> Option<Rect> {
+        let top = rect.y.max(self.area.y);
+        let bottom = (rect.y + rect.height).min(self.area.y + self.area.height);
+        (bottom > top).then_some(Rect {
+            y: top,
+            height: bottom - top,
+            ..rect
+        })
+    }
+
+    fn shows(&self, y: f32) -> bool {
+        y >= self.area.y && y < self.area.y + self.area.height
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     pub controls: Vec<Control>,
@@ -396,14 +485,87 @@ pub struct View {
     pub address_field: Option<Rect>,
     /// Persistent config health/status message on the General page for UIA.
     pub status_banner: Option<(String, Rect)>,
+    pub body: Body,
 }
 
 impl View {
+    /// Makes what a page added since `controls` and `labels` its scrolling part
+    /// and moves it up by `offset`, as far as that goes.
+    fn scroll_from(&mut self, controls: usize, labels: usize, area: Rect, offset: f32) {
+        let controls = controls..self.controls.len();
+        let labels = labels..self.labels.len();
+        let end = |rect: &Rect| rect.y + rect.height;
+        let bottom = self.controls[controls.clone()]
+            .iter()
+            .map(|control| end(&control.bounds))
+            .chain(
+                self.labels[labels.clone()]
+                    .iter()
+                    .map(|label| end(&label.bounds)),
+            )
+            .chain(self.cards.iter().map(end))
+            .chain(self.address_field.iter().map(end))
+            .fold(area.y, f32::max);
+        let max = (bottom + BODY_END - (area.y + area.height)).max(0.0);
+        let offset = offset.clamp(0.0, max);
+        for control in &mut self.controls[controls.clone()] {
+            control.bounds.y -= offset;
+        }
+        for label in &mut self.labels[labels.clone()] {
+            label.bounds.y -= offset;
+        }
+        let rest = self
+            .cards
+            .iter_mut()
+            .chain(&mut self.lines)
+            .chain(&mut self.preview)
+            .chain(&mut self.address_field)
+            .chain(self.status_banner.iter_mut().map(|(_, rect)| rect));
+        for rect in rest {
+            rect.y -= offset;
+        }
+        self.body = Body {
+            area,
+            offset,
+            max,
+            controls,
+            labels,
+        };
+    }
+
+    /// The part of a control that can be seen, which scrolling can change.
+    pub fn visible(&self, index: usize) -> Option<Rect> {
+        let bounds = self.controls.get(index)?.bounds;
+        if self.body.controls.contains(&index) {
+            self.body.visible(bounds)
+        } else {
+            Some(bounds)
+        }
+    }
+
+    /// Where the page has to be scrolled to for the keyboard to be seen.
+    pub fn offset_for(&self, focus: Focus) -> f32 {
+        let rect = match focus {
+            Focus::Search => None,
+            Focus::Address => self.address_field,
+            Focus::Control(action) => self
+                .controls
+                .iter()
+                .enumerate()
+                .find(|(_, control)| control.action == action)
+                .filter(|(index, _)| self.body.controls.contains(index))
+                .map(|(_, control)| control.bounds),
+        };
+        rect.map_or(self.body.offset, |rect| self.body.revealing(rect))
+    }
+
     pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
         self.controls
             .iter()
-            .find(|control| control.enabled && control.bounds.contains(x, y))
-            .map(|control| control.action)
+            .enumerate()
+            .filter(|(index, _)| !self.body.controls.contains(index) || self.body.shows(y))
+            .find(|(_, control)| control.enabled && control.bounds.contains(x, y))
+            .map(|(_, control)| control.action)
     }
 
     pub fn bounds_of(&self, action: Action) -> Option<Rect> {
@@ -547,7 +709,18 @@ pub fn view(state: &SettingsState) -> View {
     view_in(state, WINDOW_WIDTH, WINDOW_HEIGHT)
 }
 
+#[cfg(test)]
 pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> View {
+    view_scrolled(state, window_width, window_height, 0.0)
+}
+
+/// `offset` is how far the page should be scrolled; the view says how far it is.
+pub fn view_scrolled(
+    state: &SettingsState,
+    window_width: f32,
+    window_height: f32,
+    offset: f32,
+) -> View {
     let window_width = window_width.max(MIN_WINDOW_WIDTH);
     let window_height = window_height.max(MIN_WINDOW_HEIGHT);
     let sidebar_compact = window_width < SIDEBAR_COLLAPSE_WIDTH;
@@ -671,6 +844,7 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
         centered: false,
     });
 
+    let (controls, labels) = (view.controls.len(), view.labels.len());
     match state.page {
         Page::Appearance => appearance(&mut view, state, metrics),
         Page::SystemIndicators => system_indicators(&mut view, state, metrics),
@@ -680,6 +854,13 @@ pub fn view_in(state: &SettingsState, window_width: f32, window_height: f32) -> 
         Page::QuickControls => quick_controls(&mut view, state, metrics),
         Page::General => general(&mut view, state, metrics),
     }
+    let area = Rect {
+        x: sidebar_width,
+        y: TOP - 6.0,
+        width: window_width - sidebar_width,
+        height: window_height - (TOP - 6.0),
+    };
+    view.scroll_from(controls, labels, area, offset);
 
     let (reset_action, reset_label) = if state.page == Page::General {
         let label = if state.confirm_action == Some(Action::ResetAll) {
@@ -2459,6 +2640,122 @@ mod tests {
                 assert!(order.contains(&Focus::Control(Action::SoundWave)));
             }
         }
+    }
+
+    /// The music page in a window too low for it, which the real one never is.
+    fn scrolled(offset: f32) -> View {
+        let mut view = view_in(&state(Page::MusicPlayer), WINDOW_WIDTH, WINDOW_HEIGHT);
+        let (controls, labels) = (view.body.controls.start, view.body.labels.start);
+        // The button in the title row does not belong to the page.
+        let reset = view.controls.pop().unwrap();
+        let area = Rect {
+            height: 200.0,
+            ..view.body.area
+        };
+        view.scroll_from(controls, labels, area, offset);
+        view.controls.push(reset);
+        view
+    }
+
+    #[test]
+    fn no_page_scrolls_while_it_fits() {
+        for (width, height) in [
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        ] {
+            for page in Page::ALL {
+                let view = view_scrolled(&state(page), width, height, 500.0);
+                assert_eq!(view.body.max, 0.0, "{page:?} {width}x{height}");
+                assert_eq!(view, view_in(&state(page), width, height));
+                assert_eq!(view.body.thumb(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_moves_the_page_but_not_the_title_row() {
+        let top = scrolled(0.0);
+        assert!(top.body.max > 100.0);
+        let down = scrolled(100.0);
+        for (index, (a, b)) in top.controls.iter().zip(&down.controls).enumerate() {
+            let by = if top.body.controls.contains(&index) {
+                100.0
+            } else {
+                0.0
+            };
+            assert_eq!(a.bounds.y - by, b.bounds.y, "{:?}", a.action);
+        }
+        assert_eq!(top.cards[0].y - 100.0, down.cards[0].y);
+        assert_eq!(top.preview.unwrap().y - 100.0, down.preview.unwrap().y);
+        // It ends at both ends.
+        assert_eq!(scrolled(-50.0), top);
+        assert_eq!(scrolled(9_999.0).body.offset, top.body.max);
+        let last = scrolled(9_999.0);
+        let area = last.body.area;
+        let ear = last.bounds_of(Action::AirPodsEarPause).unwrap();
+        assert!(ear.y + ear.height <= area.y + area.height);
+    }
+
+    #[test]
+    fn what_is_scrolled_away_cannot_be_clicked() {
+        let view = scrolled(150.0);
+        let area = view.body.area;
+        for (index, control) in view.controls.iter().enumerate() {
+            let r = control.bounds;
+            if !view.body.controls.contains(&index) {
+                assert_eq!(view.visible(index), Some(r));
+                continue;
+            }
+            let outside = r.y + r.height <= area.y || r.y >= area.y + area.height;
+            let visible = view.visible(index);
+            assert_eq!(visible.is_none(), outside);
+            if let Some(part) = visible {
+                assert!(part.y >= area.y && part.y + part.height <= area.y + area.height);
+            }
+            for y in [r.y + 1.0, r.y + r.height - 1.0] {
+                let seen = y >= area.y && y < area.y + area.height;
+                let hit = view.action_at(r.x + 5.0, y);
+                assert_eq!(hit == Some(control.action), seen, "{:?}", control.action);
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_never_goes_where_it_cannot_be_seen() {
+        let mut offset = 0.0;
+        let order = scrolled(0.0).focus_order(Page::MusicPlayer);
+        for focus in order.iter().chain(order.iter().rev()) {
+            offset = scrolled(offset).offset_for(*focus);
+            let view = scrolled(offset);
+            let Focus::Control(action) = focus else {
+                continue;
+            };
+            let index = view
+                .controls
+                .iter()
+                .position(|c| c.action == *action)
+                .unwrap();
+            if view.body.controls.contains(&index) {
+                let (r, area) = (view.controls[index].bounds, view.body.area);
+                assert!(
+                    r.y >= area.y && r.y + r.height <= area.y + area.height,
+                    "{action:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_scroll_bar_can_be_dragged_from_end_to_end() {
+        let top = scrolled(0.0).body;
+        let thumb = top.thumb().unwrap();
+        assert!(top.grabs(thumb.x, thumb.y + 2.0));
+        assert!(!top.grabs(thumb.x - 40.0, thumb.y + 2.0));
+        let end = scrolled(9_999.0).body;
+        let travel = end.thumb().unwrap().y - thumb.y;
+        assert!((top.dragged(0.0, travel) - top.max).abs() < 0.01);
+        assert_eq!(top.dragged(0.0, 9_999.0), top.max);
+        assert_eq!(end.dragged(end.max, -9_999.0), 0.0);
     }
 
     #[test]

@@ -5202,6 +5202,7 @@ impl App {
                     width,
                     height,
                     enabled: true,
+                    offscreen: false,
                     focused: focused == Some(target),
                     toggled,
                     value_text,
@@ -5233,6 +5234,7 @@ impl App {
                     width,
                     height,
                     enabled: true,
+                    offscreen: false,
                     focused: false,
                     toggled: None,
                     value_text: (!activity.detail.is_empty()).then(|| activity.detail.clone()),
@@ -7172,11 +7174,41 @@ unsafe extern "system" fn settings_proc(
             });
         }
         WM_LBUTTONDOWN => {
-            with_app(|app| app.settings.as_ref().map(SettingsWindow::take_focus));
+            let (x, y) = pointer_position(lparam);
+            with_app(|app| {
+                if let Some(window) = &mut app.settings {
+                    window.take_focus();
+                    window.grab_scroll_bar(x, y);
+                }
+            });
         }
         WM_LBUTTONUP => {
             let (x, y) = pointer_position(lparam);
-            with_app(|app| app.on_settings_click(x, y));
+            with_app(|app| {
+                let dragged = app
+                    .settings
+                    .as_mut()
+                    .is_some_and(SettingsWindow::release_scroll_bar);
+                if !dragged {
+                    app.on_settings_click(x, y);
+                }
+            });
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| app.settings.as_mut().map(SettingsWindow::lose_scroll_bar));
+        }
+        WM_MOUSEWHEEL => {
+            let turned = (wparam.0 >> 16) as i16;
+            with_app(|app| {
+                let changed = app
+                    .settings
+                    .as_mut()
+                    .and_then(|window| window.on_wheel(turned));
+                if let Some(hovered) = changed {
+                    app.on_settings_hover(hovered);
+                }
+            });
+            return LRESULT(0);
         }
         WM_COMMAND => {
             let control_id = wparam.0 & 0xFFFF;
