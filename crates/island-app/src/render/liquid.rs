@@ -360,6 +360,20 @@ fn drawn_out(shape: Rounded, stretch: f32) -> Rounded {
     }
 }
 
+/// How large the curves of a notch are for `pill`: whole while its straight sides
+/// run into the edge of the screen, and gone once they begin the curves' size below
+/// it. A ball has no such sides, wherever it is.
+fn curves(pill: Rounded, whole: f32) -> f32 {
+    if whole <= 0.0 {
+        return 0.0;
+    }
+    let below = (pill.top + pill.radius) / whole;
+    // A press moves the notch a little, which must not show in its curves.
+    let reach = ((1.0 - below) / 0.65).clamp(0.0, 1.0);
+    let sides = (pill.top + pill.height - pill.radius) / whole;
+    whole * reach * (sides - 1.0).clamp(0.0, 1.0)
+}
+
 /// What the shader is told. The layout is that of `Glass` in liquid.hlsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1643,7 +1657,7 @@ impl Worker {
         Pose {
             pill,
             bubble: self.bubble.now(),
-            shoulder: self.shoulder,
+            shoulder: curves(pill, self.shoulder),
             scale: self.scale,
             light: [x, y, reach * self.scale, 0.16 * self.light],
             area,

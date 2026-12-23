@@ -667,6 +667,51 @@ fn it_drops_out_of_the_edge_spreads_and_goes_back() {
 }
 
 #[test]
+fn a_notch_has_its_curves_only_while_it_hangs_on_the_edge() {
+    let (mut glass, _messages) = worker(SIZE, SCALE);
+    glass.shoulder = 12.0;
+    let notch = Rounded {
+        top: -19.0,
+        height: 73.0,
+        radius: 19.0,
+        ..COMPACT
+    };
+    let poses = play(
+        &mut glass,
+        vec![
+            (0, Message::Shown(true, false)),
+            (0, Message::Pill(notch, Some((LIVELY, LIVELY)))),
+            (1500, Message::Shown(false, false)),
+        ],
+        2000,
+    );
+    assert_eq!(poses[88].pill, notch);
+    assert_eq!(poses[88].shoulder, 12.0);
+    // As a ball it has no straight sides up there for the curves to run into, on
+    // its way in as well as on its way out.
+    let balls = |poses: &[Pose]| {
+        let free = poses
+            .iter()
+            .filter(|p| p.pill.top > 0.0 || p.pill.height < p.pill.radius * 2.0 + 1.0);
+        free.clone()
+            .for_each(|p| assert_eq!(p.shoulder, 0.0, "{p:?}"));
+        free.count()
+    };
+    assert!(balls(&poses[..88]) > 0);
+    assert!(balls(&poses[88..]) > 0);
+
+    // Nothing is left on the screen where they would be.
+    let ball = poses.iter().find(|p| p.pill.top > 9.0 && p.neck < 0.5);
+    let ball = ball.unwrap();
+    let bench = Bench::new(SIZE);
+    bench.put(&stripes());
+    let picture = bench.draw(ball, &bare());
+    for x in 0..SIZE.0 {
+        assert_eq!(at(&picture, x, 2)[3], 0, "{x} {ball:?}");
+    }
+}
+
+#[test]
 fn called_back_on_its_way_out_it_turns_round() {
     let (mut glass, _messages) = worker(SIZE, SCALE);
     let to = || Message::Pill(COMPACT, Some((LIVELY, LIVELY)));
