@@ -45,7 +45,7 @@ Two things can run at once: the main one sits in the pill and the second in a bu
 | Open Quick Controls | Expand an activity and select the controls icon at the upper right. |
 | Start a timer or see your next events | Open Quick Controls and choose Timer or Calendar. Pressing the shortcut twice opens the home view. |
 | Use Quick Controls with the keyboard | Tab or the arrow keys move, Enter or Space selects, Escape closes. Right-click Wi-Fi or Bluetooth for its page in Windows Settings. |
-| Change how tasks share the island with music | **Settings > Activities**, under Task layout. |
+| Change how tasks share the island with music | **Settings > Activities**, under Layout. |
 | Choose the display | **Settings > General**. If that display is disconnected, Islora uses the primary one until it returns. |
 | Change settings | Run Islora again from the Start menu or its exe, use the gear in the home view, or the tray menu. |
 

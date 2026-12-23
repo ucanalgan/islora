@@ -805,15 +805,7 @@ impl SettingsWindow {
                 bounds.width,
                 bounds.height,
             );
-            let name = match control.action {
-                Action::MonitorStep { next: false } => {
-                    crate::i18n::t("Previous display", "Önceki ekran").to_owned()
-                }
-                Action::MonitorStep { next: true } => {
-                    crate::i18n::t("Next display", "Sonraki ekran").to_owned()
-                }
-                _ => control.spoken.unwrap_or(&control.label).to_owned(),
-            };
+            let name = control.spoken.as_ref().unwrap_or(&control.label).clone();
             nodes.push(A11yNode {
                 runtime_id: index as i32 + 1,
                 automation_id: format!("settings_ctrl_{}", index + 1),
@@ -1556,20 +1548,20 @@ impl Canvas<'_> {
                 border: Some((self.palette.hairline, self.scale)),
             });
         }
-        if let Some(address_rect) = view.address_field {
-            body.shapes.push(ShapeRun {
-                bounds: self.bounds(address_rect),
-                radius: 10.0 * self.scale,
-                fill: self.palette.surface,
-                border: Some((self.palette.hairline, self.scale)),
-            });
-        }
         for card in &view.cards {
             body.shapes.push(ShapeRun {
                 bounds: self.bounds(*card),
                 radius: 10.0 * self.scale,
                 fill: self.palette.surface,
                 border: None,
+            });
+        }
+        if let Some(address_rect) = view.address_field {
+            body.shapes.push(ShapeRun {
+                bounds: self.bounds(address_rect),
+                radius: 10.0 * self.scale,
+                fill: self.palette.surface,
+                border: Some((self.palette.hairline, self.scale)),
             });
         }
         for (index, control) in view.controls.iter().enumerate() {
@@ -1870,7 +1862,7 @@ impl Canvas<'_> {
             [0.204, 0.314, 0.486, 1.0],
         ));
         // Something behind the island, which glass lets through.
-        if matches!(shown.page, Page::Appearance | Page::Activities) {
+        if shown.page == Page::Appearance {
             painting.shapes.push(plain(
                 place(40.0, 26.0, 60.0, 60.0),
                 30.0,
