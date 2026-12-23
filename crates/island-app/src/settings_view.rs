@@ -85,17 +85,19 @@ pub enum Page {
     SystemNotifications,
     QuickControls,
     General,
+    Updates,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
-        Page::Appearance,
-        Page::SystemIndicators,
-        Page::MusicPlayer,
-        Page::Activities,
-        Page::SystemNotifications,
-        Page::QuickControls,
+    pub const ALL: [Page; 8] = [
         Page::General,
+        Page::Appearance,
+        Page::MusicPlayer,
+        Page::SystemIndicators,
+        Page::SystemNotifications,
+        Page::Activities,
+        Page::QuickControls,
+        Page::Updates,
     ];
 
     pub fn label_in(self, lang: Language) -> &'static str {
@@ -107,6 +109,7 @@ impl Page {
             Page::SystemNotifications => tf(lang, "Notifications", "Bildirimler"),
             Page::QuickControls => tf(lang, "Quick Controls", "Hızlı Kontroller"),
             Page::General => tf(lang, "General", "Genel"),
+            Page::Updates => tf(lang, "Updates & Backup", "Güncelleme ve Yedek"),
         }
     }
 
@@ -127,6 +130,7 @@ impl Page {
             Page::SystemNotifications => Section::SystemNotifications,
             Page::QuickControls => Section::QuickControls,
             Page::General => Section::General,
+            Page::Updates => Section::Updates,
         }
     }
 
@@ -139,6 +143,7 @@ impl Page {
             Section::SystemNotifications => Page::SystemNotifications,
             Section::QuickControls => Page::QuickControls,
             Section::General => Page::General,
+            Section::Updates => Page::Updates,
         }
     }
 
@@ -152,6 +157,7 @@ impl Page {
             Page::SystemNotifications => "\u{EA8F}",
             Page::QuickControls => "\u{E9E9}",
             Page::General => "\u{E713}",
+            Page::Updates => "\u{E895}",
         }
     }
 
@@ -168,6 +174,7 @@ impl Page {
             Page::SystemNotifications => Feature::SystemNotifications,
             Page::QuickControls => Feature::QuickControls,
             Page::General => Feature::General,
+            Page::Updates => Feature::Updates,
         }
     }
 }
@@ -313,6 +320,8 @@ pub struct Control {
     pub label: String,
     /// A line below the label, for a switch that needs explaining.
     pub detail: Option<String>,
+    /// What a screen reader says, where the label needs its row to make sense.
+    pub spoken: Option<&'static str>,
     /// Off for a choice that has no effect at the moment.
     pub enabled: bool,
 }
@@ -670,6 +679,7 @@ impl View {
             bounds,
             label: label.into(),
             detail: None,
+            spoken: None,
             enabled: true,
         });
     }
@@ -904,6 +914,7 @@ pub fn view_scrolled(
         Page::SystemNotifications => system_notifications(&mut view, state, metrics),
         Page::QuickControls => quick_controls(&mut view, state, metrics),
         Page::General => general(&mut view, state, metrics),
+        Page::Updates => updates(&mut view, state, metrics),
     }
     let area = Rect {
         x: sidebar_width,
@@ -913,33 +924,26 @@ pub fn view_scrolled(
     };
     view.scroll_from(controls, labels, area, offset);
 
-    let (reset_action, reset_label) = if state.page == Page::General {
-        let label = if state.confirm_action == Some(Action::ResetAll) {
-            tf(lang, "Confirm reset all", "Tümünü sıfırla (onayla)")
-        } else {
-            tf(lang, "Reset all settings", "Tüm ayarları sıfırla")
-        };
-        (Action::ResetAll, label)
-    } else {
+    // The last page has a button that resets everything instead.
+    if state.page != Page::Updates {
         let action = Action::ResetFeature(state.page.feature());
         let label = if state.confirm_action == Some(action) {
             tf(lang, "Confirm reset", "Sıfırlamayı onayla")
         } else {
             tf(lang, "Reset section", "Bölümü sıfırla")
         };
-        (action, label)
-    };
-    view.control(
-        reset_action,
-        Look::Button,
-        Rect {
-            x: left + width - reset_w,
-            y: 22.0,
-            width: reset_w,
-            height: 30.0,
-        },
-        reset_label,
-    );
+        view.control(
+            action,
+            Look::Button,
+            Rect {
+                x: left + width - reset_w,
+                y: 22.0,
+                width: reset_w,
+                height: 30.0,
+            },
+            label,
+        );
+    }
 
     view
 }
@@ -1070,37 +1074,7 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
         ],
     );
 
-    let y1 = y0 + 70.0;
-    view.caption_in(
-        caption_with_source_in(
-            tf(lang, "Settings window theme", "Ayarlar penceresi teması"),
-            state.overrides.settings_theme,
-            lang,
-        ),
-        m.left,
-        y1,
-        m.width,
-    );
-    view.choices_in(
-        m.left,
-        y1 + 20.0,
-        m.width,
-        CHOICE_HEIGHT,
-        SettingsTheme::ALL.map(|theme| {
-            let lbl = match theme {
-                SettingsTheme::System => tf(lang, "System", "Sistem"),
-                SettingsTheme::Dark => tf(lang, "Dark", "Koyu"),
-                SettingsTheme::Light => tf(lang, "Light", "Açık"),
-            };
-            (
-                Action::SettingsTheme(theme),
-                state.settings_theme == theme,
-                lbl,
-            )
-        }),
-    );
-
-    let y2 = y1 + 74.0;
+    let y2 = y0 + 78.0;
     view.control(
         Action::ReducedMotion,
         Look::Switch {
@@ -1221,6 +1195,8 @@ struct Group<'a> {
 const GROUP_INSET: f32 = 12.0;
 const SWITCH_ROW: f32 = 44.0;
 const ROW_CHOICE: f32 = 30.0;
+/// The column of the names beside choices.
+const NAME: f32 = 104.0;
 
 impl<'a> Group<'a> {
     fn new(view: &'a mut View, m: Metrics, y: f32, heading: &str) -> Self {
@@ -1295,6 +1271,134 @@ impl<'a> Group<'a> {
         }
     }
 
+    /// A name with buttons at the end of its row. A short button also has a name
+    /// that says enough on its own.
+    fn buttons(
+        &mut self,
+        title: &str,
+        detail: &str,
+        items: &[(Action, &'static str, Option<&'static str>)],
+    ) {
+        let y = self.y;
+        let mut right = self.m.left + self.m.width - 8.0;
+        let width_of = |label: &str| (label.chars().count() as f32 * 7.0 + 26.0).max(92.0);
+        let taken: f32 = items
+            .iter()
+            .map(|(_, label, _)| width_of(label) + 8.0)
+            .sum();
+        self.lines(
+            title,
+            detail,
+            self.m.width - GROUP_INSET * 2.0 - taken,
+            false,
+        );
+        let first = self.view.controls.len();
+        for (action, label, spoken) in items.iter().rev() {
+            let width = width_of(label);
+            right -= width;
+            let bounds = Rect {
+                x: right,
+                y: y + (SWITCH_ROW - ROW_CHOICE) / 2.0,
+                width,
+                height: ROW_CHOICE,
+            };
+            right -= 8.0;
+            self.view.control(*action, Look::Button, bounds, *label);
+            if let Some(control) = self.view.controls.last_mut() {
+                control.spoken = *spoken;
+            }
+        }
+        // The keyboard goes from left to right.
+        self.view.controls[first..].reverse();
+    }
+
+    /// A row of its own with a line of text and, if there is any, one below it.
+    /// Returns the row.
+    fn lines(&mut self, title: &str, detail: &str, width: f32, bold: bool) -> Rect {
+        let y = self.row(SWITCH_ROW);
+        let x = self.m.left + GROUP_INSET;
+        let title_height = if detail.is_empty() { SWITCH_ROW } else { 20.0 };
+        let top = if detail.is_empty() { y } else { y + 4.0 };
+        self.view.labels.push(Label {
+            text: title.to_owned(),
+            bounds: Rect {
+                x,
+                y: top,
+                width,
+                height: title_height,
+            },
+            size: 13.5,
+            bold,
+            opacity: 1.0,
+            centered: false,
+        });
+        if !detail.is_empty() {
+            self.view.labels.push(Label {
+                text: detail.to_owned(),
+                bounds: Rect {
+                    x,
+                    y: y + 24.0,
+                    width,
+                    height: 16.0,
+                },
+                size: 12.0,
+                bold: false,
+                opacity: 0.65,
+                centered: false,
+            });
+        }
+        Rect {
+            x,
+            y,
+            width,
+            height: SWITCH_ROW,
+        }
+    }
+
+    /// A name with a value that steps back and forth.
+    fn stepper(
+        &mut self,
+        label: &str,
+        value: String,
+        (back, before): (Action, &'static str),
+        (on, after): (Action, &'static str),
+    ) {
+        let y = self.row(SWITCH_ROW);
+        let x = self.m.left + NAME;
+        let right = self.m.left + self.m.width - 8.0;
+        let step = |x| Rect {
+            x,
+            y: y + (SWITCH_ROW - STEP_SIZE) / 2.0,
+            width: STEP_SIZE,
+            height: STEP_SIZE,
+        };
+        self.view.control(back, Look::Step, step(x), before);
+        self.view
+            .control(on, Look::Step, step(right - STEP_SIZE), after);
+        let mut text = |text, x, width, centered| {
+            self.view.labels.push(Label {
+                text,
+                bounds: Rect {
+                    x,
+                    y,
+                    width,
+                    height: SWITCH_ROW,
+                },
+                size: 13.5,
+                bold: centered,
+                opacity: 1.0,
+                centered,
+            });
+        };
+        text(
+            label.to_owned(),
+            self.m.left + GROUP_INSET,
+            NAME - GROUP_INSET - 4.0,
+            false,
+        );
+        text(value, x + STEP_SIZE, right - x - STEP_SIZE * 2.0, true);
+    }
+
     /// A line of text on its own.
     fn note(&mut self, text: &str) {
         let y = self.row(SWITCH_ROW);
@@ -1338,7 +1442,6 @@ impl<'a> Group<'a> {
         (height, stacked, enabled): (f32, bool, bool),
         items: [(Action, bool, &str); N],
     ) {
-        const NAME: f32 = 104.0;
         const NAME_HEIGHT: f32 = 22.0;
         let above = if stacked { NAME_HEIGHT } else { 0.0 };
         let y = self.row(height + above);
@@ -1901,303 +2004,277 @@ fn quick_controls(view: &mut View, state: &SettingsState, m: Metrics) {
 
 fn general(view: &mut View, state: &SettingsState, m: Metrics) {
     let lang = state.language;
-    let half = (m.width - GAP) / 2.0;
-    view.control(
-        Action::Autostart,
-        Look::Switch {
-            on: state.autostart,
-        },
-        Rect {
-            x: m.left,
-            y: TOP,
-            width: half,
-            height: 38.0,
-        },
-        tf(lang, "Start with Windows", "Windows ile başlat"),
-    );
-    view.choices_in(
-        m.left + half + GAP,
+    let narrow = m.width < 540.0;
+    let gap = 14.0;
+    let mut group = Group::new(
+        view,
+        m,
         TOP,
-        half,
-        38.0,
+        tf(lang, "Startup and language", "Başlangıç ve dil"),
+    );
+    group.switch(
+        Action::Autostart,
+        state.autostart,
+        tf(lang, "Start with Windows", "Windows ile başlat").to_owned(),
+        tf(
+            lang,
+            "Islora is ready as soon as you sign in.",
+            "Oturum açınca Islora kendiliğinden çalışır.",
+        ),
+    );
+    group.choices(
+        tf(lang, "Language", "Dil").to_owned(),
+        (43.0, narrow, true),
         Language::ALL.map(|l| (Action::Language(l), state.language == l, l.label())),
     );
+    let y = group.y + gap;
 
-    let mon_y = TOP + 48.0;
-    view.caption_in(
-        tf(lang, "Display for Island", "Island'ın görüneceği ekran"),
-        m.left,
-        mon_y,
-        m.width,
+    let mut group = Group::new(view, m, y, tf(lang, "Island", "Ada"));
+    group.stepper(
+        tf(lang, "Display", "Ekran"),
+        state.monitor_label.clone(),
+        (Action::MonitorStep { next: false }, "‹"),
+        (Action::MonitorStep { next: true }, "›"),
     );
-    let step_y = mon_y + 20.0;
-    view.control(
-        Action::MonitorStep { next: false },
-        Look::Step,
-        Rect {
-            x: m.left,
-            y: step_y,
-            width: STEP_SIZE,
-            height: STEP_SIZE,
-        },
-        "‹",
-    );
-    view.control(
-        Action::MonitorStep { next: true },
-        Look::Step,
-        Rect {
-            x: m.left + m.width - STEP_SIZE,
-            y: step_y,
-            width: STEP_SIZE,
-            height: STEP_SIZE,
-        },
-        "›",
-    );
-    view.labels.push(Label {
-        text: state.monitor_label.clone(),
-        bounds: Rect {
-            x: m.left + STEP_SIZE,
-            y: step_y,
-            width: m.width - STEP_SIZE * 2.0,
-            height: STEP_SIZE,
-        },
-        size: 14.0,
-        bold: true,
-        opacity: 1.0,
-        centered: true,
-    });
+    let y = group.y + gap;
 
-    let btn_y = step_y + STEP_SIZE + 14.0;
-    let demo = if state.demo_running {
-        tf(lang, "Stop demo", "Demoyu durdur")
-    } else {
-        tf(lang, "Start demo", "Demoyu başlat")
-    };
-    let buttons = [
-        (Action::Demo, demo),
-        (
-            Action::Reload,
-            tf(
-                lang,
-                "Reload calendar & settings",
-                "Takvimi ve ayarları yenile",
-            ),
-        ),
-        (
-            Action::EditFile,
-            tf(lang, "Open settings file", "Ayar dosyasını aç"),
-        ),
-        (Action::Quit, tf(lang, "Quit Islora", "Islora'dan çık")),
-    ];
-    for (index, (action, label)) in buttons.into_iter().enumerate() {
-        let col = index % 2;
-        let row = index / 2;
-        let bounds = Rect {
-            x: m.left + col as f32 * (half + GAP),
-            y: btn_y + row as f32 * 42.0,
-            width: half,
-            height: 34.0,
-        };
-        view.control(action, Look::Button, bounds, label);
-    }
-
-    let data_y = btn_y + 92.0;
-    let health_label = match state.health {
-        HealthState::Healthy => tf(lang, "Healthy", "Sağlıklı"),
-        HealthState::Limited => tf(lang, "Limited", "Kısıtlı"),
-        HealthState::ReadOnly => tf(lang, "Read-only", "Salt okunur"),
-        HealthState::NotReady => tf(lang, "Not ready", "Hazır değil"),
-        HealthState::RecoveryRequired => tf(lang, "Recovery required", "Kurtarma gerekli"),
-    };
-    view.caption_in(
-        format!(
-            "{} · {}: {}",
-            tf(lang, "Data & Recovery", "Veri ve Kurtarma"),
-            tf(lang, "Status", "Durum"),
-            health_label
-        ),
-        m.left,
-        data_y,
-        m.width,
+    let mut group = Group::new(view, m, y, tf(lang, "Settings window", "Ayarlar penceresi"));
+    group.choices(
+        tf(lang, "Theme", "Tema").to_owned(),
+        (43.0, narrow, true),
+        SettingsTheme::ALL.map(|theme| {
+            let lbl = match theme {
+                SettingsTheme::System => tf(lang, "System", "Sistem"),
+                SettingsTheme::Dark => tf(lang, "Dark", "Koyu"),
+                SettingsTheme::Light => tf(lang, "Light", "Açık"),
+            };
+            (
+                Action::SettingsTheme(theme),
+                state.settings_theme == theme,
+                lbl,
+            )
+        }),
     );
-    let io_y = data_y + 22.0;
-    view.control(
-        Action::ExportBackup,
-        Look::Button,
-        Rect {
-            x: m.left,
-            y: io_y,
-            width: half,
-            height: 36.0,
-        },
-        tf(lang, "Export backup (JSON)", "Yedeği dışa aktar (JSON)"),
-    );
-    view.control(
-        Action::ImportBackup,
-        Look::Button,
-        Rect {
-            x: m.left + half + GAP,
-            y: io_y,
-            width: half,
-            height: 36.0,
-        },
-        tf(lang, "Import backup", "Yedekten içe aktar"),
-    );
+}
 
-    if let Some(summary) = &state.import_preview {
-        view.caption_in(summary.clone(), m.left, io_y + 42.0, m.width);
-        let confirm_y = io_y + 64.0;
-        view.control(
-            Action::ConfirmImport,
-            Look::Button,
-            Rect {
-                x: m.left,
-                y: confirm_y,
-                width: half,
-                height: 34.0,
-            },
-            tf(lang, "Confirm import", "İçe aktarmayı onayla"),
-        );
-        view.control(
-            Action::CancelImport,
-            Look::Button,
-            Rect {
-                x: m.left + half + GAP,
-                y: confirm_y,
-                width: half,
-                height: 34.0,
-            },
-            tf(lang, "Cancel", "İptal"),
-        );
-    } else if let Some(note) = &state.backup_note {
-        view.caption_in(note.clone(), m.left, io_y + 42.0, m.width);
-    }
+/// The version and its updates, then everything about the settings as a whole.
+fn updates(view: &mut View, state: &SettingsState, m: Metrics) {
+    let lang = state.language;
+    let gap = 14.0;
+    let mut y = TOP;
 
-    // Below whatever the backup rows are showing, and clear of the status lines.
-    let below_backup = if state.import_preview.is_some() {
-        102.0
-    } else if state.backup_note.is_some() {
-        68.0
-    } else {
-        46.0
-    };
-    updates(view, state, m, io_y + below_backup);
-
-    let version_y = m.height - 34.0;
+    // Something is wrong with the settings file, which comes before the rest.
     if let Some((what, todo)) = state.config_status {
-        let status_y1 = version_y - 44.0;
-        let status_y2 = version_y - 24.0;
+        let mut group = Group::new(view, m, y, tf(lang, "Status", "Durum"));
+        let row = group.lines(what, todo, m.width - GROUP_INSET * 2.0, true);
+        y = group.y + gap;
         let banner = if what.ends_with('.') {
             format!("{what} {todo}")
         } else {
             format!("{what}. {todo}")
         };
-        view.status_banner = Some((
-            banner,
-            Rect {
-                x: m.left,
-                y: status_y1,
-                width: m.width,
-                height: 38.0,
-            },
-        ));
-        for (text, y, bold, opacity) in
-            [(what, status_y1, true, 0.9), (todo, status_y2, false, 0.65)]
-        {
-            view.labels.push(Label {
-                text: text.to_owned(),
-                bounds: Rect {
-                    x: m.left,
-                    y,
-                    width: m.width,
-                    height: 18.0,
-                },
-                size: 12.5,
-                bold,
-                opacity,
-                centered: false,
-            });
-        }
-    }
-    view.caption_in(
-        format!("Islora {}", env!("CARGO_PKG_VERSION")),
-        m.left,
-        version_y,
-        m.width,
-    );
-}
-
-/// The switch and where the update stands, then what can be done about it.
-fn updates(view: &mut View, state: &SettingsState, m: Metrics, y: f32) {
-    let lang = state.language;
-    let half = (m.width - GAP) / 2.0;
-    let row = |x, y| Rect {
-        x,
-        y,
-        width: half,
-        height: 30.0,
-    };
-    let right_x = m.left + half + GAP;
-    view.control(
-        Action::UpdateCheck,
-        Look::Switch {
-            on: state.update_check,
-        },
-        row(m.left, y),
-        tf(
-            lang,
-            "Tell me about new versions",
-            "Yeni sürümleri haber ver",
-        ),
-    );
-
-    let (caption, newer) = match state.update {
-        UpdateStatus::Idle => (None, false),
-        UpdateStatus::Checking => (
-            Some(tf(lang, "Checking…", "Denetleniyor…").to_owned()),
-            false,
-        ),
-        UpdateStatus::UpToDate => (Some(tf(lang, "Up to date", "Güncelsin").to_owned()), false),
-        UpdateStatus::Available(version) => (
-            Some(match lang {
-                Language::English => format!("{version} is available"),
-                Language::Turkish => format!("{version} hazır"),
-            }),
-            true,
-        ),
-        UpdateStatus::Downloading(_) => (
-            Some(tf(lang, "Downloading…", "İndiriliyor…").to_owned()),
-            true,
-        ),
-        UpdateStatus::Failed => (
-            Some(tf(lang, "Could not check", "Denetlenemedi").to_owned()),
-            false,
-        ),
-        UpdateStatus::NotWritable(_) => (
-            Some(tf(lang, "The folder is not writable", "Klasöre yazılamıyor").to_owned()),
-            true,
-        ),
-    };
-    if let Some(caption) = caption {
-        view.caption_in(caption, right_x, y + 6.0, half);
+        view.status_banner = Some((banner, row));
     }
 
-    let (action, label) = if matches!(state.update, UpdateStatus::Available(_)) {
-        (Action::InstallUpdate, tf(lang, "Update", "Güncelle"))
+    let mut group = Group::new(view, m, y, tf(lang, "Updates", "Güncelleme"));
+    let (caption, newer) = update_caption(state.update, lang);
+    let main = if matches!(state.update, UpdateStatus::Available(_)) {
+        (Action::InstallUpdate, tf(lang, "Update", "Güncelle"), None)
     } else {
         (
             Action::CheckForUpdate,
             tf(lang, "Check for updates", "Güncellemeleri denetle"),
+            None,
         )
     };
-    view.control(action, Look::Button, row(m.left, y + 34.0), label);
-    if newer {
-        view.control(
-            Action::UpdateNotes,
-            Look::Button,
-            row(right_x, y + 34.0),
-            tf(lang, "Release notes", "Sürüm notları"),
+    let notes = (
+        Action::UpdateNotes,
+        tf(lang, "Release notes", "Sürüm notları"),
+        None,
+    );
+    let buttons = [main, notes];
+    group.buttons(
+        &format!("Islora {}", env!("CARGO_PKG_VERSION")),
+        &caption,
+        if newer { &buttons } else { &buttons[..1] },
+    );
+    group.switch(
+        Action::UpdateCheck,
+        state.update_check,
+        tf(
+            lang,
+            "Tell me about new versions",
+            "Yeni sürümleri haber ver",
+        )
+        .to_owned(),
+        tf(
+            lang,
+            "Checks once a day. Nothing is installed without you.",
+            "Günde bir kez bakar. Sen istemeden bir şey kurulmaz.",
+        ),
+    );
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Backup", "Yedek"));
+    group.buttons(
+        tf(lang, "Settings backup", "Ayarların yedeği"),
+        tf(
+            lang,
+            "Without calendar address, display and startup.",
+            "Takvim adresi, ekran ve başlangıç hariç.",
+        ),
+        &[
+            (
+                Action::ExportBackup,
+                tf(lang, "Export", "Dışa aktar"),
+                Some(tf(lang, "Export backup", "Yedeği dışa aktar")),
+            ),
+            (
+                Action::ImportBackup,
+                tf(lang, "Import", "İçe aktar"),
+                Some(tf(lang, "Import backup", "Yedekten içe aktar")),
+            ),
+        ],
+    );
+    if let Some(summary) = &state.import_preview {
+        group.note(summary);
+        group.buttons(
+            tf(lang, "Import these settings?", "Bu ayarlar alınsın mı?"),
+            "",
+            &[
+                (
+                    Action::ConfirmImport,
+                    tf(lang, "Import", "İçe aktar"),
+                    Some(tf(lang, "Confirm import", "İçe aktarmayı onayla")),
+                ),
+                (
+                    Action::CancelImport,
+                    tf(lang, "Cancel", "Vazgeç"),
+                    Some(tf(lang, "Cancel import", "İçe aktarmaktan vazgeç")),
+                ),
+            ],
         );
+    } else if let Some(note) = &state.backup_note {
+        group.note(note);
+    }
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Settings", "Ayarlar"));
+    let health = match state.health {
+        HealthState::Healthy => tf(lang, "Status: healthy", "Durum: sağlıklı"),
+        HealthState::Limited => tf(lang, "Status: limited", "Durum: kısıtlı"),
+        HealthState::ReadOnly => tf(lang, "Status: read-only", "Durum: salt okunur"),
+        HealthState::NotReady => tf(lang, "Status: not ready", "Durum: hazır değil"),
+        HealthState::RecoveryRequired => {
+            tf(lang, "Status: recovery required", "Durum: kurtarma gerekli")
+        }
+    };
+    group.buttons(
+        tf(lang, "Settings file", "Ayar dosyası"),
+        health,
+        &[(
+            Action::EditFile,
+            tf(lang, "Open", "Aç"),
+            Some(tf(lang, "Open settings file", "Ayar dosyasını aç")),
+        )],
+    );
+    group.buttons(
+        tf(
+            lang,
+            "Reload calendar & settings",
+            "Takvimi ve ayarları yenile",
+        ),
+        tf(
+            lang,
+            "After a change in the file.",
+            "Dosyada değişiklik yaptıysan.",
+        ),
+        &[(
+            Action::Reload,
+            tf(lang, "Reload", "Yenile"),
+            Some(tf(
+                lang,
+                "Reload calendar & settings",
+                "Takvimi ve ayarları yenile",
+            )),
+        )],
+    );
+    let (reset, spoken) = if state.confirm_action == Some(Action::ResetAll) {
+        (
+            tf(lang, "Confirm", "Onayla"),
+            tf(lang, "Confirm reset all", "Tümünü sıfırla (onayla)"),
+        )
+    } else {
+        (
+            tf(lang, "Reset", "Sıfırla"),
+            tf(lang, "Reset all settings", "Tüm ayarları sıfırla"),
+        )
+    };
+    group.buttons(
+        tf(lang, "Reset all settings", "Tüm ayarları sıfırla"),
+        tf(
+            lang,
+            "Your calendar address stays.",
+            "Takvim adresin kalır.",
+        ),
+        &[(Action::ResetAll, reset, Some(spoken))],
+    );
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, "Islora");
+    let (demo, spoken) = if state.demo_running {
+        (
+            tf(lang, "Stop", "Durdur"),
+            tf(lang, "Stop demo", "Demoyu durdur"),
+        )
+    } else {
+        (
+            tf(lang, "Start", "Başlat"),
+            tf(lang, "Start demo", "Demoyu başlat"),
+        )
+    };
+    group.buttons(
+        "Demo",
+        tf(
+            lang,
+            "Shows what the island can do.",
+            "Adanın neler yapabildiğini gösterir.",
+        ),
+        &[(Action::Demo, demo, Some(spoken))],
+    );
+    group.buttons(
+        tf(lang, "Quit Islora", "Islora'dan çık"),
+        "",
+        &[(
+            Action::Quit,
+            tf(lang, "Quit", "Çık"),
+            Some(tf(lang, "Quit Islora", "Islora'dan çık")),
+        )],
+    );
+}
+
+/// Where the update stands, and whether there is a newer version to read about.
+fn update_caption(status: UpdateStatus, lang: Language) -> (String, bool) {
+    match status {
+        UpdateStatus::Idle => (String::new(), false),
+        UpdateStatus::Checking => (tf(lang, "Checking…", "Denetleniyor…").to_owned(), false),
+        UpdateStatus::UpToDate => (tf(lang, "Up to date", "Güncelsin").to_owned(), false),
+        UpdateStatus::Available(version) => (
+            match lang {
+                Language::English => format!("{version} is available"),
+                Language::Turkish => format!("{version} hazır"),
+            },
+            true,
+        ),
+        UpdateStatus::Downloading(_) => (tf(lang, "Downloading…", "İndiriliyor…").to_owned(), true),
+        UpdateStatus::Failed => (
+            tf(lang, "Could not check", "Denetlenemedi").to_owned(),
+            false,
+        ),
+        UpdateStatus::NotWritable(_) => (
+            tf(lang, "The folder is not writable", "Klasöre yazılamıyor").to_owned(),
+            true,
+        ),
     }
 }
 
@@ -2298,7 +2375,7 @@ mod tests {
     ];
 
     #[test]
-    fn general_shows_the_update_controls_for_each_status() {
+    fn the_page_shows_the_update_controls_for_each_status() {
         use Action::{CheckForUpdate, InstallUpdate};
         for (status, button, caption, notes) in [
             (UpdateStatus::Idle, CheckForUpdate, None, false),
@@ -2339,14 +2416,14 @@ mod tests {
                 true,
             ),
         ] {
-            let mut current = state(Page::General);
+            let mut current = state(Page::Updates);
             current.update = status;
             let view = view(&current);
             let label_of = |action| {
                 view.controls
                     .iter()
                     .find(|control| control.action == action)
-                    .map(|control| control.label.as_str())
+                    .map(|control| control.spoken.unwrap_or(&control.label))
             };
             let other = if button == InstallUpdate {
                 CheckForUpdate
@@ -2386,7 +2463,7 @@ mod tests {
             (true, Language::Turkish, "Yeni sürümleri haber ver"),
             (false, Language::English, "Tell me about new versions"),
         ] {
-            let mut current = state(Page::General);
+            let mut current = state(Page::Updates);
             current.update_check = on;
             current.language = language;
             let view = view(&current);
@@ -2401,7 +2478,7 @@ mod tests {
     }
 
     #[test]
-    fn general_fits_the_smallest_window_with_the_longest_status_lines() {
+    fn the_update_page_holds_together_with_the_longest_status_lines() {
         use crate::config_notice::ConfigStatus;
         let longest = [
             ConfigStatus::MigrationFailed,
@@ -2414,7 +2491,7 @@ mod tests {
         for lines in longest {
             for update in EVERY_UPDATE_STATUS {
                 for (preview, note) in [(true, false), (false, true), (false, false)] {
-                    let mut current = state(Page::General);
+                    let mut current = state(Page::Updates);
                     current.config_status = Some(lines);
                     current.update = update;
                     current.import_preview = preview.then(|| "3 eklenecek".to_owned());
@@ -2429,7 +2506,8 @@ mod tests {
                             "{update:?} {rect:?}"
                         );
                         assert!(
-                            rect.y >= 0.0 && rect.y + rect.height <= MIN_WINDOW_HEIGHT,
+                            rect.y >= 0.0
+                                && rect.y + rect.height <= MIN_WINDOW_HEIGHT + view.body.max,
                             "{update:?} {rect:?}"
                         );
                         for other in &rects[index + 1..] {
@@ -2447,7 +2525,7 @@ mod tests {
 
     #[test]
     fn general_shows_config_status_lines() {
-        let mut current = state(Page::General);
+        let mut current = state(Page::Updates);
         current.config_status = Some(("Birinci satır", "İkinci satır"));
         let view = view(&current);
         let first = view
@@ -2485,10 +2563,10 @@ mod tests {
 
     #[test]
     fn config_status_keeps_focus_order() {
-        let mut current = state(Page::General);
-        let without = view(&current).focus_order(Page::General);
+        let mut current = state(Page::Updates);
+        let without = view(&current).focus_order(Page::Updates);
         current.config_status = Some(("Birinci satır", "İkinci satır"));
-        assert_eq!(view(&current).focus_order(Page::General), without);
+        assert_eq!(view(&current).focus_order(Page::Updates), without);
     }
 
     #[test]
@@ -2501,7 +2579,7 @@ mod tests {
             ConfigStatus::ReadOnly,
             ConfigStatus::RestartNeeded,
         ] {
-            let mut current = state(Page::General);
+            let mut current = state(Page::Updates);
             let (what, todo) = status.lines();
             current.config_status = Some((what, todo));
             let view = view(&current);
@@ -2590,7 +2668,7 @@ mod tests {
         let first = view.step_focus(current.page, None, true);
         assert_eq!(first, Some(Focus::Search));
         let order = view.focus_order(current.page);
-        assert_eq!(order[1], Focus::Control(Action::Open(Page::Appearance)));
+        assert_eq!(order[1], Focus::Control(Action::Open(Page::ALL[0])));
         assert_eq!(
             order[1 + Page::ALL.len()],
             Focus::Control(Action::Material(Material::Black))
@@ -2732,7 +2810,7 @@ mod tests {
             (WINDOW_WIDTH, WINDOW_HEIGHT),
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
         ] {
-            let long = [Page::SystemIndicators];
+            let long = [Page::SystemIndicators, Page::Updates];
             for page in Page::ALL.into_iter().filter(|page| !long.contains(page)) {
                 let view = view_scrolled(&state(page), width, height, 500.0);
                 assert_eq!(view.body.max, 0.0, "{page:?} {width}x{height}");
@@ -2834,6 +2912,9 @@ mod tests {
             (Page::MusicPlayer, 3),
             (Page::SystemIndicators, 4),
             (Page::SystemNotifications, 2),
+            (Page::General, 3),
+            // The test state has a problem to show.
+            (Page::Updates, 5),
         ];
         for ((page, cards), (width, height)) in pages.into_iter().flat_map(|page| {
             [
@@ -2859,7 +2940,7 @@ mod tests {
 
     #[test]
     fn appearance_and_music_and_indicators_show_effective_choices() {
-        let mut current = state(Page::Appearance);
+        let mut current = state(Page::General);
         current.material = Material::Glass;
         current.style = IslandStyle::Notch;
         current.settings_theme = SettingsTheme::Light;
@@ -3142,7 +3223,7 @@ mod tests {
             .unwrap();
         assert_eq!(reset.label, "Sıfırlamayı onayla");
 
-        let mut general_state = state(Page::General);
+        let mut general_state = state(Page::Updates);
         general_state.confirm_action = Some(Action::ResetAll);
         let gv = view(&general_state);
         let reset_all = gv
@@ -3150,7 +3231,8 @@ mod tests {
             .iter()
             .find(|c| c.action == Action::ResetAll)
             .unwrap();
-        assert_eq!(reset_all.label, "Tümünü sıfırla (onayla)");
+        assert_eq!(reset_all.label, "Onayla");
+        assert_eq!(reset_all.spoken, Some("Tümünü sıfırla (onayla)"));
     }
 
     #[test]
