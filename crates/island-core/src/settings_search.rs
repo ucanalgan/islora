@@ -48,10 +48,10 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Görünüm",
-            Self::SystemIndicators => "Sistem Göstergeleri",
+            Self::SystemIndicators => "Göstergeler",
             Self::MusicPlayer => "Müzik Çalar",
             Self::Activities => "Etkinlikler",
-            Self::SystemNotifications => "Sistem ve Bildirimler",
+            Self::SystemNotifications => "Bildirimler",
             Self::QuickControls => "Hızlı Kontroller",
             Self::General => "Genel",
         }
@@ -271,9 +271,12 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "notices_off",
-        section: Section::SystemNotifications,
-        name: "Sistem bildirimleri",
+        section: Section::SystemIndicators,
+        name: "Göstergeler",
         aliases: &[
+            "sistem bildirimleri",
+            "indicators",
+            "pil",
             "ses",
             "parlaklık",
             "wifi",
@@ -519,7 +522,7 @@ mod tests {
         assert!(search("   ").is_empty());
         let hits = search("İŞLEMCİ");
         assert_eq!(hits[0].entry.key, "notices_off");
-        assert_eq!(hits[0].entry.section, Section::SystemNotifications);
+        assert_eq!(hits[0].entry.section, Section::SystemIndicators);
     }
 
     #[test]

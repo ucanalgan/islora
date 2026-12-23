@@ -2182,8 +2182,8 @@ impl App {
                             "Windows bildirimleri okunamad\u{131}. Islora tekrar deneyecek.",
                         )),
                         NotificationHealth::WorkerFailed => Some(crate::i18n::t(
-                            "The notification reader stopped. Try turning Windows notifications off and on again.",
-                            "Bildirim dinleyicisi durdu. Windows bildirimlerini kapat\u{131}p yeniden a\u{e7}may\u{131} deneyin.",
+                            "Notifications stopped. Turn this off and on again.",
+                            "Bildirimler durdu. Bunu kapat\u{131}p yeniden a\u{e7}.",
                         )),
                     };
                     if self.notification_note != note {
@@ -2877,6 +2877,7 @@ impl App {
             return;
         };
         let mut calendar_note = None;
+        let mut found = None;
         self.escape_warned_calendar = false;
         if self.confirm_action.is_some() && self.confirm_action != Some(action) {
             self.confirm_action = None;
@@ -2892,8 +2893,9 @@ impl App {
                     }
                 }
             }
-            Action::SearchJump { section, .. } => {
+            Action::SearchJump { section, key } => {
                 page = Page::from_section(section);
+                found = Some(key);
                 self.last_settings_page = page;
                 self.search_query.clear();
                 if let Some(window) = &mut self.settings {
@@ -3476,6 +3478,9 @@ impl App {
         };
         if let Some(window) = &mut self.settings {
             window.update(state);
+            if let Some(key) = found {
+                window.show_setting(key);
+            }
         }
     }
 
@@ -3894,46 +3899,36 @@ impl App {
         }
     }
 
+    /// One line under the switch that hides the Windows flyout.
     fn native_osd_status_text(&self) -> String {
         let lang = self.language;
         if native_osd::is_self_disabled() {
             return crate::i18n::tf(
                 lang,
-                "Status: Auto-disabled (fail-open) after hide verification failed",
-                "Durum: Gizleme doğrulaması başarısız olduğu için otomatik kapatıldı (fail-open)",
+                "It turned itself off because hiding did not work.",
+                "Gizleme çalışmadığı için kendiliğinden kapandı.",
             )
             .to_owned();
         }
         match native_osd::check_support() {
-            native_osd::OsdSupport::Supported(build) => {
-                if self.native_osd.is_some() {
-                    format!(
-                        "{} (Windows 11 build {build})",
-                        crate::i18n::tf(lang, "Status: Active", "Durum: Aktif")
-                    )
-                } else {
-                    format!(
-                        "{} (Windows 11 build {build})",
-                        crate::i18n::tf(
-                            lang,
-                            "Status: Supported, currently off",
-                            "Durum: Destekleniyor, kapalı"
-                        )
-                    )
-                }
-            }
+            native_osd::OsdSupport::Supported(_) => crate::i18n::tf(
+                lang,
+                "The Windows flyout comes back when Islora closes.",
+                "Islora kapanınca Windows'un kutusu geri gelir.",
+            )
+            .to_owned(),
             native_osd::OsdSupport::UnsupportedBuild(build) => format!(
                 "{} (build {build})",
                 crate::i18n::tf(
                     lang,
-                    "Status: Unsupported Windows build",
-                    "Durum: Desteklenmeyen Windows derlemesi"
+                    "Does not work on this version of Windows",
+                    "Bu Windows sürümünde çalışmaz"
                 )
             ),
             native_osd::OsdSupport::UnknownBuild => crate::i18n::tf(
                 lang,
-                "Status: Windows build unknown",
-                "Durum: Windows derlemesi okunamadı",
+                "Does not work: the version of Windows is unknown.",
+                "Çalışmıyor: Windows sürümü okunamadı.",
             )
             .to_owned(),
         }
