@@ -15,9 +15,8 @@ Settings are written to the same `config.toml`, with a synced draft and backup. 
 | Appearance | `island_style`, `material`, `reduced_motion`, `visible_idle` | island, black, off, off |
 | Indicators | `indicator_style`, `suppress_native_osd`, `notices_off` | edge or legacy density, on, empty |
 | Music Player | `media_layout`, `sound_wave`, `wave_style`, `wave_shape`, `wave_pattern` | standard or legacy density, on, normal, fluid_wave, drift |
-| Activities | `task_layout`, `progress_style`, `timer_presets`, `start_mode` | bubble, ring, 5/10/15/25 minutes, focus |
+| Activities | `task_layout`, `progress_style`, `timer_presets`, `start_mode`, `quick_controls_timeout` | bubble, ring, 5/10/15/25 minutes, focus, 8 seconds (zero disables automatic collapse) |
 | Notifications | `windows_notifications`, `suppress_native_toast`, `focus_hides_notifications`, `muted_apps`, `high_priority_apps`, `private_apps` | off, off, on, empty, empty, empty |
-| Quick Controls | `quick_controls_timeout` | 8 seconds; zero disables automatic collapse |
 | General | `autostart`, `monitor`, `language`, `settings_theme` | startup enabled on a new install; system monitor selection, Windows language, system |
 | Updates & Backup | `update_check` | on |
 

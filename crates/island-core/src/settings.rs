@@ -545,18 +545,16 @@ pub enum Feature {
     MusicPlayer,
     Activities,
     SystemNotifications,
-    QuickControls,
     General,
     Updates,
 }
 impl Feature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::SystemIndicators,
         Self::MusicPlayer,
         Self::Activities,
         Self::SystemNotifications,
-        Self::QuickControls,
         Self::General,
         Self::Updates,
     ];
@@ -578,6 +576,7 @@ impl Feature {
                 "progress_style",
                 "timer_presets",
                 "start_mode",
+                "quick_controls_timeout",
             ],
             Self::SystemNotifications => &[
                 "windows_notifications",
@@ -587,7 +586,6 @@ impl Feature {
                 "high_priority_apps",
                 "private_apps",
             ],
-            Self::QuickControls => &["quick_controls_timeout"],
             Self::General => &["autostart", "monitor", "language", "settings_theme"],
             Self::Updates => &["update_check"],
         }
@@ -770,12 +768,12 @@ unknown = \"keep\"
     }
 
     #[test]
-    fn quick_controls_reset_does_not_touch_activities_or_secrets() {
+    fn activities_reset_takes_quick_controls_along_but_no_secrets() {
         let text = "# comment\nquick_controls_timeout = \"0\"\ntimer_presets = \"3, 7, 20, 30\"\ncalendar_ics_url = \"https://example.test/?secret=1\"\nunknown = \"keep\"\n";
-        let reset = reset_feature(text, Feature::QuickControls);
+        let reset = reset_feature(text, Feature::Activities);
         assert_eq!(Settings::read(text).quick_controls.timeout_seconds(), 0);
         assert_eq!(Settings::read(&reset).quick_controls.timeout_seconds(), 8);
-        assert!(reset.contains("timer_presets = \"3, 7, 20, 30\""));
+        assert!(!reset.contains("timer_presets"));
         assert!(reset.contains("calendar_ics_url = \"https://example.test/?secret=1\""));
         assert!(reset.contains("# comment\n"));
         assert!(reset.contains("unknown = \"keep\""));

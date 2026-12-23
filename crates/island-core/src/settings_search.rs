@@ -14,19 +14,17 @@ pub enum Section {
     MusicPlayer,
     Activities,
     SystemNotifications,
-    QuickControls,
     General,
     Updates,
 }
 
 impl Section {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::SystemIndicators,
         Self::MusicPlayer,
         Self::Activities,
         Self::SystemNotifications,
-        Self::QuickControls,
         Self::General,
         Self::Updates,
     ];
@@ -38,14 +36,17 @@ impl Section {
             Self::MusicPlayer => "music",
             Self::Activities => "activities",
             Self::SystemNotifications => "notifications",
-            Self::QuickControls => "quick_controls",
             Self::General => "general",
             Self::Updates => "updates",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.id() == id.trim())
+        match id.trim() {
+            // A page of its own up to 1.3.
+            "quick_controls" => Some(Self::Activities),
+            id => Self::ALL.into_iter().find(|s| s.id() == id),
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -55,7 +56,6 @@ impl Section {
             Self::MusicPlayer => "Müzik Çalar",
             Self::Activities => "Etkinlikler",
             Self::SystemNotifications => "Bildirimler",
-            Self::QuickControls => "Hızlı Kontroller",
             Self::General => "Genel",
             Self::Updates => "Güncelleme ve Yedek",
         }
@@ -110,8 +110,8 @@ pub const ENTRIES: &[SearchEntry] = &[
     SearchEntry {
         key: "visible_idle",
         section: Section::Appearance,
-        name: "Boşta görünür",
-        aliases: &["idle", "saat", "visible", "bekleme"],
+        name: "Boşta saat göster",
+        aliases: &["boşta görünür", "idle", "saat", "visible", "bekleme"],
         description: "Etkinlik yokken kompakt saat hapını ekranda tutar",
     },
     SearchEntry {
@@ -336,7 +336,7 @@ pub const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         key: "quick_controls_timeout",
-        section: Section::QuickControls,
+        section: Section::Activities,
         name: "Hızlı Kontroller kapanma süresi",
         aliases: &[
             "hızlı kontroller",
