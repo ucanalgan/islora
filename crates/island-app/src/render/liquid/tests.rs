@@ -949,3 +949,219 @@ fn gallery() {
         }
     }
 }
+
+/// Plays the picture at the top of the README over `page.bgra` in the folder
+/// `ISLORA_LIQUID_GALLERY` names. `scripts/readme_hero.py` makes that page, and
+/// puts the frames together.
+#[test]
+#[ignore = "writes pictures"]
+fn readme_hero() {
+    use super::super::scene::{ClockText, Scene, WAVE_RESERVED, bubble_painting};
+    use super::super::text::{Bounds, Painter, Painting, ShapeRun};
+    use island_core::activity::{Activity, Bubble, Icon};
+    use island_core::layout::{BUBBLE_GAP, TOP_MARGIN, WavePattern, WaveShape, WaveStyle};
+    use island_core::media::{MediaSnapshot, RepeatMode};
+    use island_core::{Frame, Material, Pill, Presentation};
+
+    const LENGTH: u64 = 9_600;
+    const TIMER: u64 = 2_300;
+    const OPEN: u64 = 4_200;
+    const CLOSE: u64 = 7_000;
+    const LEAVE: u64 = 8_500;
+
+    let folder = PathBuf::from(std::env::var_os("ISLORA_LIQUID_GALLERY").unwrap());
+    let size = (690, 405);
+    let cover: Arc<[u8]> = include_bytes!("../../../../../assets/sample-cover.png")
+        .as_slice()
+        .into();
+    let accent = [255, 159, 10];
+    let clock = ClockText {
+        time: String::new(),
+        date: String::new(),
+    };
+    let scene = |presentation, now| {
+        let media = MediaSnapshot {
+            new_position: true,
+            title: "Late Train Home".into(),
+            artist: "Paper Lanterns".into(),
+            playing: true,
+            artwork: Some(cover.clone()),
+            position_ms: 102_000,
+            duration_ms: 243_000,
+            rate: 1.0,
+            sampled_at: 0,
+            shuffle: Some(true),
+            repeat: Some(RepeatMode::All),
+            is_music: true,
+            can_previous: true,
+            can_next: true,
+            can_seek: true,
+        };
+        let frame = Frame {
+            presentation,
+            activity: Some(Activity {
+                icon: Some(Icon::Music),
+                ..media.into_activity(0)
+            }),
+            secondary: None,
+            companion: None,
+            home: None,
+            panel: None,
+            chime: false,
+            wake_at: None,
+        };
+        let mut scene = Scene::new(&frame, &clock, now, None, true);
+        scene.set_artwork_accent(&cover, accent);
+        scene.fit = scene.fit(|text, size, _| text.len() as f32 * size * 0.52);
+        scene
+    };
+
+    let small = Pill {
+        width: scene(Presentation::Compact, 0).fit.width,
+        ..Pill::COMPACT
+    }
+    .scaled(SCALE);
+    let large = Pill::EXPANDED.scaled(SCALE);
+    let round = Pill::BUBBLE.scaled(SCALE);
+    let top = TOP_MARGIN * SCALE;
+    let slide = (round.width + BUBBLE_GAP * SCALE) / 2.0;
+    let place = |pill: Pill, slide: f32| Rounded {
+        left: (size.0 as f32 - pill.width) / 2.0 - slide,
+        top,
+        width: pill.width,
+        height: pill.height,
+        radius: pill.radius,
+    };
+    let beside = Rounded {
+        left: (size.0 as f32 + small.width) / 2.0 - slide + BUBBLE_GAP * SCALE,
+        top: top + (small.height - round.height) / 2.0,
+        width: round.width,
+        height: round.height,
+        radius: round.radius,
+    };
+    // It comes out of the end of the pill and goes back in there.
+    let inside = |pill: Rounded| Rounded {
+        left: pill.left + pill.width - pill.height / 2.0,
+        top: top + pill.height / 2.0,
+        ..Rounded::default()
+    };
+    let grow = || Some((perceived(0.32, 0.12), perceived(0.36, 0.24)));
+
+    let (mut glass, _messages) = worker(size, SCALE);
+    let poses = play(
+        &mut glass,
+        vec![
+            (400, Message::Shown(true, false)),
+            (400, Message::Pill(place(small, 0.0), grow())),
+            (TIMER, Message::Pill(place(small, slide), grow())),
+            (
+                TIMER,
+                Message::Bubble(beside, Some(LIVELY), Some(inside(place(small, 0.0)))),
+            ),
+            (
+                OPEN,
+                Message::Bubble(inside(place(small, slide)), Some(CALM), None),
+            ),
+            (OPEN, Message::Pill(place(large, 0.0), grow())),
+            (CLOSE, Message::Pill(place(small, 0.0), grow())),
+            (LEAVE, Message::Shown(false, false)),
+        ],
+        LENGTH,
+    );
+
+    let bench = Bench::new(size);
+    let bytes = std::fs::read(folder.join("page.bgra")).unwrap();
+    bench.put(bytes.as_chunks::<4>().0);
+    let ramp = |now: u64, from: u64, for_ms: u64| {
+        (now.saturating_sub(from) as f32 / for_ms as f32).clamp(0.0, 1.0)
+    };
+    let shape = WaveShape::FluidWave.geometry();
+    let mut list = String::new();
+    for (index, pose) in poses.iter().enumerate().step_by(2) {
+        let now = index as u64 * 1000 / 60;
+        let hidden = !(400..LEAVE + 700).contains(&now);
+        // The same times as in compositor.rs.
+        let shown = ramp(now, 740, 260) * (1.0 - ramp(now, LEAVE, 90));
+        let opened = ramp(now, OPEN + 60, 180) * (1.0 - ramp(now, CLOSE, 120));
+        let closed = (1.0 - ramp(now, OPEN, 100)) + ramp(now, CLOSE + 120, 180);
+        let out: Vec<u8> = if hidden {
+            vec![0; (size.0 * size.1 * 4) as usize]
+        } else {
+            let look = Look::default();
+            bench.draw(pose, &look).into_iter().flatten().collect()
+        };
+        std::fs::write(folder.join(format!("{index}.glass")), out).unwrap();
+        list += &format!("{index},{}", if index % 6 == 0 { 34 } else { 33 });
+
+        let middle = pose.pill.left + pose.pill.width / 2.0;
+        let mut write = |name: &str, layers: &[(&Painting, f32, f32)], opacity: f32| {
+            if hidden || opacity <= 0.0 {
+                return;
+            }
+            let file = format!("{index}-{name}.png");
+            let path = folder.join(&file);
+            Painter::render_layers_to_png(
+                size.0,
+                size.1,
+                [0.0; 4],
+                layers,
+                &path.to_string_lossy(),
+            )
+            .unwrap();
+            list += &format!(",{file},{opacity}");
+        };
+
+        let left = middle - small.width / 2.0;
+        let compact = scene(Presentation::Compact, now);
+        let content = compact.painting(small, SCALE, small.radius / SCALE, false, Material::Liquid);
+        let mut wave = Painting::default();
+        let free = (WAVE_RESERVED - shape.total_width()) / 2.0 - 6.0;
+        for bar in 0..shape.count {
+            let style = WaveStyle::Normal;
+            let (period, delay) = WavePattern::Drift.timing(style, bar, shape.count);
+            let phase = now.saturating_sub(delay) as f32 / period as f32 * std::f32::consts::TAU;
+            let high = style.low() + (style.high() - style.low()) * (0.5 - 0.5 * phase.cos());
+            let (width, height) = (shape.element_width * SCALE, shape.height * SCALE * high);
+            wave.shapes.push(ShapeRun {
+                bounds: Bounds {
+                    x: small.width - (WAVE_RESERVED - free) * SCALE
+                        + bar as f32 * (shape.element_width + shape.gap) * SCALE,
+                    y: (small.height - height) / 2.0,
+                    width,
+                    height,
+                },
+                radius: width / 2.0,
+                fill: [1.0, 0.624, 0.039, 1.0],
+                border: None,
+            });
+        }
+        let at = pose.pill.top;
+        write(
+            "small",
+            &[(&content, left, at), (&wave, left, at)],
+            shown * closed.min(1.0),
+        );
+
+        let open = scene(Presentation::Expanded, now);
+        let content = open.painting(large, SCALE, large.radius / SCALE, false, Material::Liquid);
+        write(
+            "open",
+            &[(&content, middle - large.width / 2.0, at)],
+            opened,
+        );
+
+        let bubble = Bubble::Count {
+            value: "12".into(),
+            icon: None,
+            ring: Some(64),
+        };
+        let content = bubble_painting(&bubble, round.width, SCALE);
+        write(
+            "bubble",
+            &[(&content, pose.bubble.left, pose.bubble.top)],
+            ramp(now, TIMER + 160, 160) * (1.0 - ramp(now, OPEN, 70)),
+        );
+        list.push('\n');
+    }
+    std::fs::write(folder.join("frames.csv"), list).unwrap();
+}
