@@ -164,11 +164,11 @@ pub const STRIP_HEIGHT: f32 = 22.0;
 /// What the pill is made of.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Material {
+    #[default]
     Black,
     /// Shows a blurred view of what lies behind it.
     Glass,
     /// Bends what lies behind it at its rim, as a lens would.
-    #[default]
     Liquid,
 }
 

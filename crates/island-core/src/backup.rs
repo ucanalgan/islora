@@ -552,6 +552,20 @@ wave_shape = \"pulse_dots\"
     }
 
     #[test]
+    fn liquid_material_survives_backup_roundtrip() {
+        let backup = parse_and_verify(export_json("material = \"liquid\"\n").as_bytes()).unwrap();
+        assert_eq!(
+            backup.settings.get("material").map(String::as_str),
+            Some("liquid")
+        );
+        let restored = apply_merge("material = \"black\"\n", &backup);
+        assert_eq!(
+            config::read_material(&restored),
+            Some(crate::layout::Material::Liquid)
+        );
+    }
+
+    #[test]
     fn album_artwork_color_survives_backup_roundtrip() {
         let old_backup =
             parse_and_verify(export_json("sound_wave = \"off\"\n").as_bytes()).unwrap();

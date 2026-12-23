@@ -71,7 +71,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 |---|---|---|
 | `language` | `en` or `tr`. | Windows display language |
 | `settings_theme` | Settings window theme: `system`, `dark` or `light`. High Contrast overrides it. | `system` |
-| `material` | `liquid` for glass that clears towards the bottom and bends what is behind it at its rim, `glass` for a frosted view, or `black`. Both kinds of glass turn black in Battery Saver, with the high savings of Energy Saver and with Windows transparency off. Where the screen cannot be read, liquid looks like `glass`. | `liquid` |
+| `material` | `liquid` for glass that clears towards the bottom and bends what is behind it at its rim, `glass` for a frosted view, or `black`. Both kinds of glass turn black in Battery Saver, with the high savings of Energy Saver and with Windows transparency off. Where the screen cannot be read, liquid looks like `glass`. | `black` |
 | `island_style` | `island` floats below the top edge, `notch` is attached to it. | `island` |
 | `ui_density` | `minimal`, `balanced` or `detailed`. | `balanced` |
 | `reduced_motion` | `on` minimizes transitions and keeps the sound wave still. | `off` |
@@ -140,7 +140,7 @@ Islora is written in Rust with no runtime or web view. Almost every source waits
 
 There are exceptions:
 
-- The **sound wave** is a decorative animation, not an analysis of the audio. Because it loops, the compositor (`dwm.exe`) redraws it on every frame, which costs about half a CPU core at 144 Hz. Turn it off under **Settings > Music Player**; it also disappears in Energy Saver.
+- The **sound wave** is a decorative animation, not an analysis of the audio. Because it loops, the compositor (`dwm.exe`) redraws it on every frame, which costs about half a CPU core at 144 Hz. Turn it off under **Settings > Music Player**; it also disappears in Battery Saver and with the high savings of Energy Saver.
 - **Liquid glass** is drawn again when something moves behind the visible island, which costs a few percent of one CPU core. Over a still page it draws nothing.
 - **CPU and RAM alerts** use one timer every 5 seconds, only while at least one of the two notices is on.
 - **Windows notifications**, when turned on, are looked for about every 5 seconds.

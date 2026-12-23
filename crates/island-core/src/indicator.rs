@@ -416,6 +416,8 @@ pub struct SystemTracker {
     monitors: Option<u32>,
     /// What each source last said, in the order of [`SaverSource`].
     savers: [Option<bool>; 2],
+    /// Which sources ask for more than standard savings.
+    strict_savers: [bool; 2],
     language: Option<String>,
     /// Until when a brightness change is Energy Saver's doing.
     brightness_quiet_until: Millis,
@@ -429,7 +431,7 @@ impl SystemTracker {
     }
 
     pub fn battery_saver_changed(&mut self, on: bool, now: Millis) -> Option<Indicator> {
-        self.saver_changed(SaverSource::Battery, on, now)
+        self.saver_changed(SaverSource::Battery, on, on, now)
     }
 
     /// Saving counts as on while either source says so. The first report of
@@ -439,8 +441,10 @@ impl SystemTracker {
         &mut self,
         source: SaverSource,
         on: bool,
+        strict: bool,
         now: Millis,
     ) -> Option<Indicator> {
+        self.strict_savers[source as usize] = on && strict;
         let before = self.saver_on();
         let first = self.savers[source as usize].replace(on).is_none();
         let after = self.saver_on();
@@ -455,6 +459,10 @@ impl SystemTracker {
 
     pub fn saver_on(&self) -> bool {
         self.savers.contains(&Some(true))
+    }
+
+    pub fn strict_saver_on(&self) -> bool {
+        self.strict_savers.contains(&true)
     }
 
     pub fn keyboard_language_changed(&mut self, code: String) -> Option<Indicator> {
@@ -944,32 +952,87 @@ mod tests {
         // dims 9 ms later.
         let mut tracker = SystemTracker::new();
         tracker.brightness_changed(90, 0);
-        assert_eq!(tracker.saver_changed(SaverSource::Energy, false, 0), None);
-        assert_eq!(tracker.saver_changed(SaverSource::Battery, false, 0), None);
         assert_eq!(
-            tracker.saver_changed(SaverSource::Energy, true, 39_933),
+            tracker.saver_changed(SaverSource::Energy, false, false, 0),
+            None
+        );
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Battery, false, false, 0),
+            None
+        );
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 39_933),
             Some(Indicator::BatterySaver { on: true })
         );
         assert_eq!(tracker.brightness_changed(63, 39_942), None);
         assert_eq!(
-            tracker.saver_changed(SaverSource::Energy, false, 57_793),
+            tracker.saver_changed(SaverSource::Energy, false, false, 57_793),
             Some(Indicator::BatterySaver { on: false })
         );
         assert_eq!(tracker.brightness_changed(90, 57_808), None);
     }
 
     #[test]
+    fn standard_savings_tell_but_do_not_restrain() {
+        let mut tracker = SystemTracker::new();
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, false, false, 0),
+            None
+        );
+        assert_eq!(tracker.battery_saver_changed(false, 0), None);
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, false, 1_000),
+            Some(Indicator::BatterySaver { on: true })
+        );
+        assert!(!tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 2_000),
+            None
+        );
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, false, 3_000),
+            None
+        );
+        assert!(!tracker.strict_saver_on());
+
+        assert_eq!(tracker.battery_saver_changed(true, 4_000), None);
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, false, false, 5_000),
+            None
+        );
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 6_000),
+            None
+        );
+        assert_eq!(tracker.battery_saver_changed(false, 7_000), None);
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, false, false, 8_000),
+            Some(Indicator::BatterySaver { on: false })
+        );
+        assert!(!tracker.strict_saver_on());
+        assert_eq!(
+            tracker.battery_saver_changed(true, 9_000),
+            Some(Indicator::BatterySaver { on: true })
+        );
+        assert!(tracker.strict_saver_on());
+    }
+
+    #[test]
     fn one_change_told_by_both_sources_is_told_once() {
         let mut tracker = SystemTracker::new();
-        tracker.saver_changed(SaverSource::Battery, false, 0);
-        tracker.saver_changed(SaverSource::Energy, false, 0);
+        tracker.saver_changed(SaverSource::Battery, false, false, 0);
+        tracker.saver_changed(SaverSource::Energy, false, false, 0);
         assert!(
             tracker
-                .saver_changed(SaverSource::Energy, true, 1_000)
+                .saver_changed(SaverSource::Energy, true, true, 1_000)
                 .is_some()
         );
         assert_eq!(
-            tracker.saver_changed(SaverSource::Battery, true, 1_010),
+            tracker.saver_changed(SaverSource::Battery, true, true, 1_010),
             None
         );
         assert!(tracker.saver_on());
@@ -979,8 +1042,14 @@ mod tests {
     fn sources_that_disagree_at_first_say_nothing() {
         // Energy Saver already on while plugged in, which Battery Saver does not reflect.
         let mut tracker = SystemTracker::new();
-        assert_eq!(tracker.saver_changed(SaverSource::Battery, false, 0), None);
-        assert_eq!(tracker.saver_changed(SaverSource::Energy, true, 0), None);
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Battery, false, false, 0),
+            None
+        );
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 0),
+            None
+        );
         assert!(tracker.saver_on());
     }
 

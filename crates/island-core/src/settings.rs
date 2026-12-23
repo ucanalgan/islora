@@ -826,6 +826,55 @@ unknown = \"keep\"
         );
     }
     #[test]
+    fn black_is_the_default_material() {
+        assert_eq!(Material::default(), Material::Black);
+        let settings = Settings::read("");
+        assert_eq!(
+            settings.material(RuntimeContext::default()),
+            Effective {
+                value: Material::Black,
+                constraint: None,
+            }
+        );
+    }
+
+    #[test]
+    fn liquid_material_is_temporarily_constrained() {
+        let settings = Settings::read("material = \"liquid\"");
+        for (context, value, constraint) in [
+            (RuntimeContext::default(), Material::Liquid, None),
+            (
+                RuntimeContext {
+                    energy_saver: true,
+                    ..Default::default()
+                },
+                Material::Black,
+                Some(Constraint::EnergySaver),
+            ),
+            (
+                RuntimeContext {
+                    transparency_disabled: true,
+                    ..Default::default()
+                },
+                Material::Black,
+                Some(Constraint::TransparencyDisabled),
+            ),
+        ] {
+            assert_eq!(settings.material(context), Effective { value, constraint });
+            assert_eq!(settings.appearance.material, Some(Material::Liquid));
+        }
+    }
+
+    #[test]
+    fn appearance_reset_restores_black() {
+        let text = reset_feature("material = \"liquid\"\n", Feature::Appearance);
+        assert!(!config::contains_setting(&text, "material"));
+        let settings = Settings::read(&text);
+        assert_eq!(settings.appearance.material, None);
+        assert_eq!(settings.appearance.material(), Material::Black);
+    }
+
+    #[test]
     fn constraints_do_not_change_preferences() {
         let settings = Settings::read("sound_wave = \"on\"\nmaterial = \"glass\"");
         let saver = RuntimeContext {

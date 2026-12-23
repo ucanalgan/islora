@@ -112,10 +112,10 @@ fn initial_config_template(lang: island_core::settings::Language) -> String {
         (
             tf(
                 lang,
-                "# Sound wave in the compact pill: on or off. The wave stays hidden while\n\
-             # energy saver is enabled and returns to your chosen setting when it ends.\n",
-                "# K\u{fc}\u{e7}\u{fc}k pill'deki ses dalgas\u{131}: on veya off. Kapal\u{131}yken dalga g\u{f6}r\u{fc}nmez.\n\
-             # Enerji tasarrufu a\u{e7}\u{131}kken dalga da g\u{f6}r\u{fc}nmez; kapat\u{131}l\u{131}nca se\u{e7}imin geri gelir.\n",
+                "# Sound wave in the compact pill: on or off. The wave hides in Battery Saver\n\
+             # and with the high savings of Energy Saver. Standard savings do not hide it.\n",
+                "# K\u{fc}\u{e7}\u{fc}k pill'deki ses dalgas\u{131}: on veya off. Pil tasarrufu a\u{e7}\u{131}kken dalga gizlenir.\n\
+             # Enerji tasarrufunun y\u{fc}ksek ayar\u{131} da dalgay\u{131} gizler. Standart tasarruf dalgay\u{131} gizlemez.\n",
             ),
             "sound_wave = \"on\"\n",
         ),
@@ -143,10 +143,11 @@ fn initial_config_template(lang: island_core::settings::Language) -> String {
                 "# Surface: black is solid black and glass blurs the background, and\n\
              # liquid clears towards the bottom and bends it at the rim. Both appear black\n\
              # with strong energy savings or when Windows transparency is off.\n",
-                "# Tasar\u{131}m: black d\u{fc}z siyah, glass arkas\u{131}n\u{131} bulan\u{131}k g\u{f6}steren camd\u{131}r. Cam, enerji\n\
-             # tasarrufunda ve Windows \u{15f}effafl\u{131}\u{11f}\u{131} kapal\u{131}yken siyah g\u{f6}r\u{fc}n\u{fc}r.\n",
+                "# Tasar\u{131}m: black d\u{fc}z siyah, glass arka plan\u{131} bulan\u{131}k g\u{f6}steren camd\u{131}r.\n\
+             # liquid alta do\u{11f}ru saydamla\u{15f}\u{131}r ve arka plan\u{131} kenar\u{131}nda b\u{fc}ker.\n\
+             # Her iki cam da g\u{fc}\u{e7}l\u{fc} enerji tasarrufunda veya Windows \u{15f}effafl\u{131}\u{11f}\u{131} kapal\u{131}yken siyah g\u{f6}r\u{fc}n\u{fc}r.\n",
             ),
-            "material = \"liquid\"\n",
+            "material = \"black\"\n",
         ),
         (
             tf(
@@ -1580,6 +1581,16 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn both_config_templates_default_to_black() {
+        use island_core::{config::read_material, layout::Material, settings::Language};
+
+        for language in [Language::English, Language::Turkish] {
+            let template = initial_config_template(language);
+            assert_eq!(read_material(&template), Some(Material::Black));
+        }
     }
 
     #[test]

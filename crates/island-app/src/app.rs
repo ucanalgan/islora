@@ -345,9 +345,6 @@ struct App {
     wave_style: WaveStyle,
     wave_shape: WaveShape,
     wave_pattern: WavePattern,
-    battery_saver: bool,
-    /// Which of the two sources asks for more than standard savings.
-    strict_savers: [bool; 2],
     media: MediaSource,
     calendar: CalendarSource,
     events: Vec<Event>,
@@ -667,8 +664,6 @@ pub fn run() -> Result<()> {
         wave_style,
         wave_shape,
         wave_pattern,
-        battery_saver: false,
-        strict_savers: [false; 2],
         media: MediaSource::start(island_window, started, argument_after("--only-session")),
         calendar: CalendarSource::start(
             island_window,
@@ -2448,8 +2443,10 @@ impl App {
 
     /// Puts the chosen material on, unless Windows has a reason against it now.
     fn apply_material(&mut self) {
-        let transparency = tray::transparency_is_on() && !accessibility::is_high_contrast();
-        let material = self.material.in_effect(transparency, self.battery_saver);
+        let transparency = transparency_allowed();
+        let material = self
+            .material
+            .in_effect(transparency, self.tracker.strict_saver_on());
         if let Err(error) = self.renderer.set_material(material) {
             eprintln!("material failed: {error}");
         }
@@ -2522,7 +2519,7 @@ impl App {
             suppress_native_osd: self.suppress_native_osd,
             native_osd_status: Some(self.native_osd_status_text()),
             quick_timeout: self.quick_timeout,
-            battery_saver: self.battery_saver,
+            battery_saver: self.tracker.strict_saver_on(),
             wave_style: self.wave_style,
             wave_shape: self.wave_shape,
             wave_pattern: self.wave_pattern,
@@ -2775,10 +2772,10 @@ impl App {
         let text = config_store::text().unwrap_or_default();
         let parsed = Settings::read(&text);
         let ctx = RuntimeContext {
-            energy_saver: self.battery_saver,
+            energy_saver: self.tracker.strict_saver_on(),
             reduced_motion: self.reduced_motion,
             force_wave_still: self.wave_still,
-            transparency_disabled: !tray::transparency_is_on(),
+            transparency_disabled: !transparency_allowed(),
         };
         let material_constrained = parsed.material(ctx).constraint.is_some();
         let wave_constrained = parsed
@@ -3765,12 +3762,12 @@ impl App {
         if material == self.material {
             return;
         }
-        let effective = material.in_effect(tray::transparency_is_on(), self.battery_saver);
+        let effective = material.in_effect(transparency_allowed(), self.tracker.strict_saver_on());
         if let Err(error) = self.renderer.set_material(effective) {
             eprintln!("material failed: {error}");
             let old = self
                 .material
-                .in_effect(tray::transparency_is_on(), self.battery_saver);
+                .in_effect(transparency_allowed(), self.tracker.strict_saver_on());
             let restored = self.renderer.set_material(old).is_ok();
             settings::report_error(if restored {
                 tf(
@@ -3790,7 +3787,8 @@ impl App {
         let previous = self.material;
         self.material = material;
         if !settings::persist_or_rollback("material", material.setting(), || {
-            let effective = previous.in_effect(tray::transparency_is_on(), self.battery_saver);
+            let effective =
+                previous.in_effect(transparency_allowed(), self.tracker.strict_saver_on());
             if self.renderer.set_material(effective).is_ok() {
                 self.material = previous;
                 true
@@ -3844,7 +3842,7 @@ impl App {
     fn apply_wave(&mut self) -> bool {
         let motion = selected_wave_motion(
             self.sound_wave,
-            self.battery_saver,
+            self.tracker.strict_saver_on(),
             self.wave_still || self.reduced_motion,
         );
         if let Err(error) = self.renderer.set_wave_motion(motion) {
@@ -5447,11 +5445,7 @@ impl App {
                 }
             }
             PowerEvent::Saver { source, on, strict } => {
-                let indicator = self.tracker.saver_changed(source, on, now);
-                // Standard savings leave the look alone. Only more than that takes the
-                // glass and the wave away.
-                self.strict_savers[source as usize] = strict;
-                self.battery_saver = self.strict_savers.contains(&true);
+                let indicator = self.tracker.saver_changed(source, on, strict, now);
                 self.apply_material();
                 self.apply_wave();
                 if let Some(page) = self.settings.as_ref().map(|window| window.state().page) {
@@ -6235,6 +6229,10 @@ fn stored_style() -> IslandStyle {
     config_store::text()
         .and_then(|text| config::read_island_style(&text))
         .unwrap_or_default()
+}
+
+fn transparency_allowed() -> bool {
+    tray::transparency_is_on() && !accessibility::is_high_contrast()
 }
 
 fn stored_material() -> Material {

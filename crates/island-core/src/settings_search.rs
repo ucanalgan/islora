@@ -93,7 +93,7 @@ pub const ENTRIES: &[SearchEntry] = &[
         aliases: &[
             "material", "siyah", "cam", "glass", "black", "yüzey", "liquid", "sıvı",
         ],
-        description: "Adanın siyah veya buzlu cam yüzey malzemesi",
+        description: "Adanın siyah, buzlu cam veya sıvı cam yüzey malzemesi",
     },
     SearchEntry {
         key: "island_style",
@@ -488,6 +488,13 @@ mod tests {
         let alias_hits = search("json");
         assert_eq!(alias_hits[0].entry.key, "backup_restore");
         assert_eq!(alias_hits[0].rank, MatchRank::Alias);
+    }
+
+    #[test]
+    fn search_finds_liquid_material_in_both_languages() {
+        for query in ["liquid", "s\u{131}v\u{131}"] {
+            assert!(search(query).iter().any(|hit| hit.entry.key == "material"));
+        }
     }
 
     #[test]
