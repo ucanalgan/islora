@@ -10,6 +10,7 @@ use crate::settings_view::{
     Action, Control, DISABLED_OPACITY, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page,
     Rect, SettingsState, View, WINDOW_HEIGHT, WINDOW_WIDTH, view_scrolled,
 };
+use island_core::layout::LiquidLook;
 use island_core::presentation::MediaLayout;
 use island_core::settings::{SettingsTheme, WindowBounds};
 use island_core::{IslandStyle, Material, ProgressStyle, TaskLayout};
@@ -2234,6 +2235,7 @@ struct Outline {
     border: [f32; 4],
     /// How much it is liquid glass: black at the top, clearing towards the bottom.
     liquid: f32,
+    liquid_look: LiquidLook,
 }
 
 impl Outline {
@@ -2250,6 +2252,7 @@ impl Outline {
             fill: lerp_color(self.fill, other.fill, t),
             border: lerp_color(self.border, other.border, t),
             liquid: lerp(self.liquid, other.liquid, t),
+            liquid_look: other.liquid_look,
         }
     }
 
@@ -2323,12 +2326,14 @@ struct Dress {
     fill: [f32; 4],
     border: [f32; 4],
     liquid: f32,
+    liquid_look: LiquidLook,
 }
 
 impl Dress {
     fn new(state: &SettingsState) -> Self {
         let notch = state.style == IslandStyle::Notch;
-        let glass = state.material != Material::Black;
+        let material = state.preview_material.unwrap_or(state.material);
+        let glass = material != Material::Black;
         Self {
             top: if notch { 0.0 } else { 12.0 },
             above: if notch { NOTCH_REACH } else { 0.0 },
@@ -2338,12 +2343,13 @@ impl Dress {
             } else {
                 [0.0, 0.0, 0.0, 1.0]
             },
-            border: match state.material {
+            border: match material {
                 Material::Black => [1.0, 1.0, 1.0, 0.0],
                 Material::Glass => [1.0, 1.0, 1.0, 0.3],
                 Material::Liquid => [1.0, 1.0, 1.0, 0.6],
             },
-            liquid: if state.material == Material::Liquid {
+            liquid_look: state.liquid_look,
+            liquid: if material == Material::Liquid {
                 1.0
             } else {
                 0.0
@@ -2374,6 +2380,7 @@ impl Dress {
             fill: self.fill,
             border: self.border,
             liquid: self.liquid,
+            liquid_look: self.liquid_look,
         };
         Shape {
             part,
@@ -2799,6 +2806,8 @@ mod screenshot_tests {
             page,
             settings_theme: SettingsTheme::Dark,
             material: Material::Liquid,
+            preview_material: None,
+            liquid_look: LiquidLook::Clear,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,
@@ -2897,6 +2906,8 @@ mod screenshot_tests {
             page: Page::MusicPlayer,
             settings_theme: SettingsTheme::Dark,
             material: Material::Black,
+            preview_material: None,
+            liquid_look: LiquidLook::Clear,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,

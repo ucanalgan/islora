@@ -23,6 +23,7 @@ use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
 use island_core::indicator::{SCREENSHOT_MS, cpu_percent, memory_percent};
+use island_core::layout::LiquidLook;
 use island_core::layout::{
     QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
     on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
@@ -289,6 +290,7 @@ impl OpenView {
 #[derive(Clone, Copy)]
 struct PreviewRestore {
     material: Material,
+    liquid_look: LiquidLook,
     style: IslandStyle,
     preferences: island_core::presentation::PresentationPreferences,
     wave_style: WaveStyle,
@@ -333,6 +335,7 @@ struct App {
     pending_import: Option<(island_core::backup::PortableBackup, String)>,
     /// What the user chose, which Energy Saver can overrule for a while.
     material: Material,
+    liquid_look: LiquidLook,
     preferences: island_core::presentation::PresentationPreferences,
     sound_wave: bool,
     album_artwork_color: bool,
@@ -653,6 +656,7 @@ pub fn run() -> Result<()> {
         backup_note: None,
         pending_import: None,
         material: stored_material(),
+        liquid_look: stored_liquid_look(),
         preferences,
         sound_wave,
         album_artwork_color,
@@ -1097,6 +1101,7 @@ impl App {
         }
         let instant_accent =
             !self.album_artwork_color || self.reduced_motion || accessibility::is_high_contrast();
+        self.renderer.set_liquid_look(self.liquid_look);
         let resized = self.renderer.present(
             frame,
             &clock_text(),
@@ -2436,6 +2441,7 @@ impl App {
         self.apply_wave();
         self.settings_theme = stored_settings_theme();
         self.material = stored_material();
+        self.liquid_look = stored_liquid_look();
         self.apply_material();
         self.set_style(stored_style());
         self.refresh();
@@ -2504,7 +2510,12 @@ impl App {
         SettingsState {
             page,
             settings_theme: self.settings_theme,
-            material: self.material,
+            // The preview can try another surface without moving the settings rows.
+            material: self
+                .preview_restore
+                .map_or(self.material, |saved| saved.material),
+            preview_material: self.preview_restore.map(|_| self.material),
+            liquid_look: self.liquid_look,
             preferences: self.preferences,
             style: self.placement.style,
             layout: self.task_layout,
@@ -2784,6 +2795,7 @@ impl App {
             .is_some_and(|c| c != island_core::settings::Constraint::WaveDisabled);
         crate::settings_view::OverrideBadges {
             material: preference_source(parsed.appearance.material.is_some(), material_constrained),
+            liquid_look: preference_source(parsed.appearance.liquid_look.is_some(), false),
             island_style: preference_source(parsed.appearance.island_style.is_some(), false),
             settings_theme: preference_source(parsed.appearance.settings_theme.is_some(), false),
             indicator_style: preference_source(parsed.indicators.indicator_style.is_some(), false),
@@ -2807,6 +2819,7 @@ impl App {
 
     fn apply_visual_state(&mut self, state: PreviewRestore) {
         self.material = state.material;
+        self.liquid_look = state.liquid_look;
         self.apply_material();
         if self.placement.style != state.style {
             self.set_style(state.style);
@@ -2851,6 +2864,7 @@ impl App {
             hovered,
             Some(
                 Action::Material(_)
+                    | Action::LiquidLook(_)
                     | Action::Style(_)
                     | Action::IndicatorStyle(_)
                     | Action::MediaLayout(_)
@@ -2867,6 +2881,7 @@ impl App {
         }
         let base = *self.preview_restore.get_or_insert(PreviewRestore {
             material: self.material,
+            liquid_look: self.liquid_look,
             style: self.placement.style,
             preferences: self.preferences,
             wave_style: self.wave_style,
@@ -2878,6 +2893,7 @@ impl App {
         let mut candidate = base;
         match hovered.unwrap() {
             Action::Material(m) => candidate.material = m,
+            Action::LiquidLook(look) => candidate.liquid_look = look,
             Action::Style(s) => candidate.style = s,
             Action::IndicatorStyle(i) => candidate.preferences.indicator_style = i,
             Action::MediaLayout(l) => candidate.preferences.media_layout = l,
@@ -2938,6 +2954,15 @@ impl App {
                 }
             }
             Action::Material(material) => self.choose_material(material),
+            Action::LiquidLook(look) => {
+                let previous = self.liquid_look;
+                self.liquid_look = look;
+                settings::persist_or_rollback("liquid_look", look.setting(), || {
+                    self.liquid_look = previous;
+                    true
+                });
+                self.refresh();
+            }
             Action::SettingsTheme(theme) => {
                 let previous = self.settings_theme;
                 self.settings_theme = theme;
@@ -6475,6 +6500,14 @@ fn stored_wave_shape() -> WaveShape {
         island_core::settings::Settings::read(&text)
             .music
             .wave_shape()
+    })
+}
+
+fn stored_liquid_look() -> LiquidLook {
+    config_store::text().map_or_else(LiquidLook::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .appearance
+            .liquid_look()
     })
 }
 

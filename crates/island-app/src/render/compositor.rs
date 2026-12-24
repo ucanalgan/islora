@@ -2,6 +2,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use island_core::layout::LiquidLook;
 use island_core::layout::{
     BUBBLE_GAP, NOTCH_SHOULDER, WINDOW_HEIGHT, WINDOW_WIDTH, WavePattern, WaveShape, WaveStyle,
 };
@@ -174,6 +175,29 @@ mod wave_geometry_tests {
                 B: 30
             }
         );
+    }
+
+    #[test]
+    fn a_changed_liquid_look_repaints_an_open_view_in_place() {
+        let art = Arc::<[u8]>::from([1]);
+        let shown = music_scene(&art, 0, Presentation::Expanded);
+        let mut changed = shown.clone();
+        changed.liquid_look = liquid_look_in_effect(Material::Liquid, LiquidLook::Vivid);
+        assert_eq!(
+            content_update(Some(&shown), &changed, false, false),
+            ContentUpdate::Repaint
+        );
+        assert_eq!(
+            content_update(Some(&changed), &changed, false, false),
+            ContentUpdate::Keep
+        );
+        for material in [Material::Black, Material::Glass] {
+            changed.liquid_look = liquid_look_in_effect(material, LiquidLook::Vivid);
+            assert_eq!(
+                content_update(Some(&shown), &changed, false, false),
+                ContentUpdate::Keep
+            );
+        }
     }
 
     #[test]
@@ -1295,6 +1319,14 @@ enum ContentUpdate {
     SnapNew,
 }
 
+fn liquid_look_in_effect(material: Material, look: LiquidLook) -> LiquidLook {
+    if material == Material::Liquid {
+        look
+    } else {
+        LiquidLook::default()
+    }
+}
+
 fn compact_to_compact(shown: Option<&Scene>, scene: &Scene) -> bool {
     scene.presentation == Presentation::Compact
         && shown.is_some_and(|shown| shown.presentation == Presentation::Compact)
@@ -1363,6 +1395,7 @@ pub struct Renderer {
     surfaces: Surfaces,
     material: Material,
     material_dirty: bool,
+    liquid_look: LiquidLook,
     /// Runs while the material is liquid and the screen can be read.
     liquid: Option<Liquid>,
     liquid_stops: u32,
@@ -1530,6 +1563,7 @@ impl Renderer {
             surfaces,
             material: Material::Black,
             material_dirty: false,
+            liquid_look: LiquidLook::default(),
             liquid: None,
             liquid_stops: 0,
             liquid_rest: None,
@@ -1841,6 +1875,10 @@ impl Renderer {
             }
             None => Ok(()),
         }
+    }
+
+    pub fn set_liquid_look(&mut self, look: LiquidLook) {
+        self.liquid_look = look;
     }
 
     pub fn set_wave_style(&mut self, style: WaveStyle) -> Result<()> {
@@ -2251,6 +2289,7 @@ impl Renderer {
             }
         }
 
+        scene.liquid_look = liquid_look_in_effect(self.worn(self.material), self.liquid_look);
         // Restarting the glass above can invalidate the cached scene.
         let content = content_update(self.scene.as_ref(), &scene, resized, snap_accent);
         if resized || bubble_changed {

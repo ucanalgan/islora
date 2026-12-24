@@ -12,6 +12,7 @@ use island_core::drop::{
     TRANSFER_CODE, TRANSFER_DIRECT, TRANSFER_STOP, TRANSFER_TEXT_LEFT, Zone, remove_button,
     thumbnail, tile_name,
 };
+use island_core::layout::LiquidLook;
 use island_core::layout::{
     COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, EVENT_HIDE_HEIGHT, EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE,
     HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y, MODE_TAB_HEIGHT, MODE_TAB_Y, Material,
@@ -274,6 +275,7 @@ pub enum Companion {
 #[derive(Clone, PartialEq)]
 pub struct Scene {
     pub preferences: PresentationPreferences,
+    pub liquid_look: LiquidLook,
     pub presentation: Presentation,
     pub wave_visible: bool,
     pub clock: Option<String>,
@@ -384,6 +386,7 @@ impl Scene {
             let home = frame.home.as_ref().map(|home| HomeScene::new(home, clock));
             return Self {
                 preferences: PresentationPreferences::default(),
+                liquid_look: LiquidLook::default(),
                 presentation,
                 wave_visible,
                 clock: (home.is_none() && frame.panel.is_none()).then(|| clock.time.clone()),
@@ -451,6 +454,7 @@ impl Scene {
             });
         Self {
             preferences: PresentationPreferences::default(),
+            liquid_look: LiquidLook::default(),
             presentation,
             wave_visible,
             clock: None,
@@ -650,6 +654,8 @@ impl Scene {
                 }
                 None => {}
             }
+            // Changing the button look keeps the open view in place.
+            scene.liquid_look = LiquidLook::default();
             scene.trailing.clear();
             scene
         };
@@ -3735,6 +3741,7 @@ mod tests {
     fn playing_music(wave_visible: bool) -> Scene {
         Scene {
             preferences: PresentationPreferences::default(),
+            liquid_look: LiquidLook::default(),
             presentation: Presentation::Compact,
             wave_visible,
             clock: None,
