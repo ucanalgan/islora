@@ -8,6 +8,7 @@
 //! behind it. When the screen cannot be read, the thread says so and ends, and
 //! the renderer goes back to the plain glass.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
@@ -97,6 +98,7 @@ const FRAME_WAIT_MS: u32 = 16;
 const NUDGE_EVERY: Duration = Duration::from_millis(25);
 const LIGHT_RISE: f32 = 26.0;
 const LIGHT_FADE: f32 = 7.0;
+const RIM_FADE: Duration = Duration::from_millis(300);
 
 /// How far the glass of an open view reaches below its last line, in DIPs: clear
 /// glass, where what is behind the island shows best.
@@ -202,9 +204,67 @@ enum Message {
     /// Comes out of the edge of the screen or goes back in, or, if told so, just is
     /// there or not.
     Shown(bool, bool),
+    Rim(Option<[u8; 3]>, bool),
     Press,
     /// Something went well.
     Cheer,
+}
+
+#[derive(Default)]
+struct Rim {
+    at: [f32; 4],
+    to: [f32; 4],
+    fade: Option<(Instant, [f32; 4])>,
+}
+
+impl Rim {
+    fn set(&mut self, color: Option<[u8; 3]>, instant: bool, now: Instant) {
+        // Fade the strength when the color goes, without changing its hue.
+        let to = color.map_or([0.0; 4], |[r, g, b]| {
+            [
+                f32::from(r) / 510.0,
+                f32::from(g) / 510.0,
+                f32::from(b) / 510.0,
+                0.5,
+            ]
+        });
+        if instant {
+            self.to = to;
+            self.finish();
+        } else if self.to != to {
+            self.step(now);
+            self.to = to;
+            self.fade = (self.at != to).then_some((now, self.at));
+        }
+    }
+
+    fn finish(&mut self) {
+        self.at = self.to;
+        self.fade = None;
+    }
+
+    fn step(&mut self, now: Instant) -> bool {
+        let Some((started, from)) = self.fade else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= RIM_FADE {
+            self.finish();
+            return false;
+        }
+        let t = elapsed.as_secs_f32() / RIM_FADE.as_secs_f32();
+        self.at = std::array::from_fn(|i| from[i] + (self.to[i] - from[i]) * t);
+        true
+    }
+
+    fn light(&self) -> [f32; 4] {
+        let [r, g, b, strength] = self.at;
+        if strength > 0.0 {
+            [r / strength, g / strength, b / strength, strength]
+        } else {
+            [0.0; 4]
+        }
+    }
 }
 
 /// One value on its way to another, moving just as the compositor moves it. The
@@ -401,6 +461,7 @@ struct Constants {
     shadow: f32,
     fog: f32,
     ceiling: f32,
+    rim: [f32; 4],
 }
 
 const _: () = assert!(size_of::<Constants>().is_multiple_of(16));
@@ -417,6 +478,7 @@ struct Pose {
     area: [f32; 4],
     neck: f32,
     fog: f32,
+    rim: [f32; 4],
 }
 
 fn constants(pose: &Pose, look: &Look, size: (u32, u32)) -> Constants {
@@ -453,6 +515,7 @@ fn constants(pose: &Pose, look: &Look, size: (u32, u32)) -> Constants {
         shadow: look.shadow,
         fog: pose.fog,
         ceiling: look.ceiling,
+        rim: pose.rim,
     }
 }
 
@@ -1314,6 +1377,7 @@ struct Worker {
     light: f32,
     light_target: f32,
     light_at: Option<(f32, f32)>,
+    rim: Rim,
     look: Look,
     shoulder: f32,
     scale: f32,
@@ -1364,8 +1428,12 @@ impl Worker {
                     }
                     self.come(plain);
                 } else {
+                    self.rim.finish();
                     self.leave(plain);
                 }
+            }
+            Message::Rim(color, instant) => {
+                self.rim.set(color, instant || !self.shown, Instant::now());
             }
             Message::Cheer => {
                 self.gel.speed = -1.3;
@@ -1465,7 +1533,7 @@ impl Worker {
     }
 
     /// Returns whether anything of the glass moves.
-    fn step(&mut self, seconds: f32) -> bool {
+    fn step(&mut self, seconds: f32, now: Instant) -> bool {
         self.advance();
         (self.gel.rate, self.gel.damping) = (17.0, 0.42);
         let gel = self.gel.at != 0.0 || self.gel.speed != 0.0;
@@ -1480,6 +1548,7 @@ impl Worker {
             | self.neck.step_fine(seconds)
             | self.fog.step_fine(seconds)
             | self.step_light(seconds)
+            | self.rim.step(now)
             | gel
             | (self.stage != Stage::Set)
     }
@@ -1663,6 +1732,7 @@ impl Worker {
             area,
             neck,
             fog: self.fog.at.clamp(0.0, 1.0),
+            rim: self.rim.light(),
         }
     }
 
@@ -1740,7 +1810,7 @@ impl Worker {
             // The way in does not wait for a picture, as the drop is black at first
             // anyway. Only tests do, whose one picture must not show the drop.
             let moving = if self.has_picture || !self.frozen {
-                self.step(seconds)
+                self.step(seconds, last)
             } else {
                 if self.shown {
                     self.since = last;
@@ -1797,6 +1867,7 @@ pub struct Liquid {
     _target: DesktopWindowTarget,
     worked: Arc<AtomicBool>,
     messages: Sender<Message>,
+    rim: Cell<(Option<[u8; 3]>, bool)>,
 }
 
 impl Liquid {
@@ -1917,6 +1988,7 @@ impl Liquid {
                             light: 0.0,
                             light_target: 0.0,
                             light_at: None,
+                            rim: Rim::default(),
                             look: Look::default(),
                             shoulder,
                             scale,
@@ -1943,6 +2015,7 @@ impl Liquid {
                 _target: target,
                 worked,
                 messages,
+                rim: Cell::default(),
             })
         }
     }
@@ -1964,6 +2037,13 @@ impl Liquid {
     pub fn move_bubble(&self, to: Rounded, spring: Option<Spring>, from: Option<Rounded>) {
         let spring = spring.filter(|_| !reduced_motion());
         self.send(Message::Bubble(to, spring, from));
+    }
+
+    pub fn set_rim(&self, color: Option<[u8; 3]>, instant: bool) {
+        let instant = instant || reduced_motion();
+        if self.rim.replace((color, instant)) != (color, instant) {
+            self.send(Message::Rim(color, instant));
+        }
     }
 
     /// Comes or goes. `beside` is the island's window, which stays above the glass.

@@ -12,7 +12,7 @@ Settings are written to the same `config.toml`, with a synced draft and backup. 
 
 | Owner | Keys | Default or fallback |
 | --- | --- | --- |
-| Appearance | `island_style`, `material`, `reduced_motion`, `visible_idle` | island, black, off, off |
+| Appearance | `island_style`, `material`, `liquid_look`, `reduced_motion`, `visible_idle` | island, black, clear, off, off |
 | Indicators | `indicator_style`, `suppress_native_osd`, `notices_off` | edge or legacy density, on, `cpu, memory` |
 | Music Player | `media_layout`, `sound_wave`, `wave_style`, `wave_shape`, `wave_pattern` | standard or legacy density, on, normal, fluid_wave, drift |
 | Activities | `task_layout`, `progress_style`, `timer_presets`, `start_mode`, `quick_controls_timeout` | bubble, ring, 5/10/15/25 minutes, focus, 8 seconds (zero disables automatic collapse) |
@@ -21,6 +21,8 @@ Settings are written to the same `config.toml`, with a synced draft and backup. 
 | Updates & Backup | `update_check` | on |
 
 Absent and invalid overrides resolve independently in the core settings model. A valid new presentation key wins over its own legacy fallback: minimal means ring/compact, balanced means edge/standard, and detailed means context/informative. The application presentation reader now applies this legacy fallback only to input accepted by the migration core as legacy; current and future schemas ignore `ui_density`, and invalid input uses presentation defaults. The core `Settings::read` API itself still retains its legacy fallback for compatibility. Old generated values cannot be distinguished from deliberate choices. No automatic migration or rewriting of `ui_density` occurs here.
+
+The Buttons row is available on the Liquid surface. The stored choice carries across surface changes and is included in Appearance resets and portable backups.
 
 The wave style availability reports its parent-disabled reason independently of motion constraints. Stored child choices survive disabling the wave. Battery Saver and the high savings of Energy Saver can constrain material and wave behavior. Disabled Windows transparency or High Contrast can constrain material, and reduced motion can constrain wave behavior. These constraints do not change the file. Only runtime signals already available to the app are used.
 

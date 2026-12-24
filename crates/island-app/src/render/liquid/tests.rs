@@ -146,6 +146,7 @@ fn pose(pill: Rounded, bubble: Rounded) -> Pose {
         area: [0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32],
         neck: 0.0,
         fog: 0.0,
+        rim: [0.0; 4],
     }
 }
 
@@ -215,6 +216,7 @@ fn worker(size: (u32, u32), scale: f32) -> (Worker, Sender<Message>) {
         light: 0.0,
         light_target: 0.0,
         light_at: None,
+        rim: Rim::default(),
         look: Look::default(),
         shoulder: 0.0,
         scale,
@@ -236,7 +238,7 @@ fn play(worker: &mut Worker, script: Vec<(u64, Message)>, length: u64) -> Vec<Po
             worker.take(message);
         }
         let now = Instant::now();
-        worker.step((now - last).as_secs_f32());
+        worker.step((now - last).as_secs_f32(), now);
         last = now;
         poses.push(worker.pose());
     }
@@ -352,6 +354,111 @@ fn the_rim_bends_and_the_middle_does_not() {
     // A pull of 15 DIPs at the left edge moves stripes 8 DIPs wide.
     assert!((47..60).any(|x| differs(x) > 0.05));
     assert!((200..480).all(|x| differs(x) < 0.01));
+}
+
+#[test]
+fn vivid_light_stays_on_the_pill_edge() {
+    let bench = Bench::new(SIZE);
+    let bubble = Rounded {
+        left: 514.0,
+        top: COMPACT.top,
+        width: 54.0,
+        height: 54.0,
+        radius: 27.0,
+    };
+    bench.put(&plain([18, 18, 18, 255]));
+    let look = Look::default();
+    let pose = pose(COMPACT, bubble);
+    let clear = bench.draw(&pose, &look);
+    let rim = [1.0, 159.0 / 255.0, 10.0 / 255.0, 0.5];
+    let vivid = bench.draw_current(&Pose { rim, ..pose }, &look);
+
+    let [b, g, r, a] = at(&clear, 344, 13);
+    assert!(r.abs_diff(g) <= 3 && g.abs_diff(b) <= 3 && r > 25);
+    let [blue, green, red, alpha] = at(&vivid, 344, 13);
+    assert_eq!(alpha, a);
+    assert!(red > green && green > blue && red - blue > 15);
+    let difference = |y| {
+        let [b, _, r, _] = at(&clear, 344, y);
+        let [blue, _, red, _] = at(&vivid, 344, y);
+        u16::from(r.abs_diff(red)) + u16::from(b.abs_diff(blue))
+    };
+    assert!(difference(13) > difference(19) && difference(19) > difference(25));
+    for y in 27..51 {
+        assert_eq!(at(&vivid, 344, y), at(&clear, 344, y));
+    }
+    for x in 514..568 {
+        for y in 12..66 {
+            assert_eq!(at(&vivid, x, y), at(&clear, x, y));
+        }
+    }
+
+    let open = Pose {
+        pill: with_foot(OPEN, SCALE),
+        bubble: Rounded::default(),
+        ..pose
+    };
+    let clear = bench.draw_current(&open, &look);
+    let vivid = bench.draw_current(&Pose { rim, ..open }, &look);
+    let foot = (open.pill.top + open.pill.height) as u32;
+    for y in foot - 6..foot {
+        assert_eq!(at(&vivid, 344, y), at(&clear, 344, y));
+    }
+}
+
+#[test]
+fn the_vivid_rim_keeps_white_text_readable() {
+    let bench = Bench::new(SIZE);
+    for page in [[255, 255, 255, 255], [0, 255, 255, 255], [0, 0, 0, 255]] {
+        bench.put(&plain(page));
+        bench.drawing.take_picture();
+        for rim in [[1.0, 1.0, 1.0, 0.5], [1.0, 0.8, 0.25, 0.5]] {
+            let compact = pose(COMPACT, Rounded::default());
+            let out = bench.draw_current(&Pose { rim, ..compact }, &Look::default());
+            for x in 215..475 {
+                for y in 21..57 {
+                    let contrast = contrast_with_white(at(&out, x, y));
+                    assert!(contrast >= 4.5, "{page:?} {rim:?} {x},{y}: {contrast}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_rim_fades_then_the_worker_has_nothing_to_draw() {
+    let (mut worker, _) = worker(SIZE, SCALE);
+    worker.take(Message::Rim(Some([255, 0, 0]), false));
+    assert_eq!(worker.pose().rim, [1.0, 0.0, 0.0, 0.5]);
+    worker.take(Message::Shown(true, true));
+    worker.take(Message::Pill(COMPACT, None));
+    worker.take(Message::Rim(Some([0, 0, 255]), false));
+    let start = worker.rim.fade.unwrap().0;
+    assert!(worker.step(0.15, start + Duration::from_millis(150)));
+    assert_eq!(worker.pose().rim, [0.5, 0.0, 0.5, 0.5]);
+    assert!(!worker.step(0.15, start + Duration::from_millis(300)));
+    assert_eq!(worker.pose().rim, [0.0, 0.0, 1.0, 0.5]);
+
+    worker.take(Message::Rim(None, false));
+    let start = worker.rim.fade.unwrap().0;
+    assert!(worker.step(0.15, start + Duration::from_millis(150)));
+    assert_eq!(worker.pose().rim, [0.0, 0.0, 1.0, 0.25]);
+    assert!(!worker.step(0.15, start + Duration::from_millis(300)));
+    let wanted = constants(&worker.pose(), &worker.look, SIZE);
+    assert_eq!(wanted.rim, [0.0; 4]);
+    assert!(!worker.step(1.0, start + Duration::from_secs(1)));
+    assert_eq!(constants(&worker.pose(), &worker.look, SIZE), wanted);
+
+    worker.take(Message::Rim(Some([0, 255, 0]), false));
+    assert!(worker.rim.fade.is_some());
+    worker.take(Message::Rim(Some([0, 255, 0]), true));
+    assert!(worker.rim.fade.is_none());
+    assert_eq!(worker.pose().rim, [0.0, 1.0, 0.0, 0.5]);
+
+    worker.take(Message::Rim(None, false));
+    worker.take(Message::Shown(false, false));
+    assert!(worker.rim.fade.is_none());
+    assert_eq!(worker.pose().rim, [0.0; 4]);
 }
 
 #[test]
@@ -749,7 +856,7 @@ fn with_reduced_motion_it_is_just_there() {
     let (mut glass, _messages) = worker(SIZE, SCALE);
     glass.take(Message::Shown(true, true));
     glass.take(Message::Pill(COMPACT, None));
-    assert!(!glass.step(0.016));
+    assert!(!glass.step(0.016, Instant::now()));
     assert_eq!(glass.pose().pill, COMPACT);
     glass.take(Message::Shown(false, true));
     assert!(!glass.shown && glass.plain);
@@ -926,6 +1033,7 @@ fn gallery() {
                 area: [0.0, 0.0, size.0 as f32, size.1 as f32],
                 neck: 0.0,
                 fog: 0.0,
+                rim: [0.0; 4],
             };
             let out = bench.draw(&pose, &Look::default());
             let bytes: Vec<u8> = out.into_iter().flatten().collect();
@@ -961,7 +1069,7 @@ fn gallery() {
 fn liquid_buttons() {
     use super::super::scene::{ClockText, Scene};
     use super::super::text::Painter;
-    use island_core::layout::{StartMode, TIMER_PRESETS};
+    use island_core::layout::{LiquidLook, StartMode, TIMER_PRESETS};
     use island_core::media::{MediaSnapshot, RepeatMode};
     use island_core::quick_controls::{Page, RadioState};
     use island_core::scheduler::{QuickCalendarView, QuickControlsView};
@@ -996,6 +1104,10 @@ fn liquid_buttons() {
             false,
         )
     };
+    let cover: Arc<[u8]> = include_bytes!("../../../../../assets/sample-cover.png")
+        .as_slice()
+        .into();
+    let accent = [255, 159, 10];
     let media = MediaSnapshot {
         new_position: true,
         shuffle: Some(true),
@@ -1011,9 +1123,10 @@ fn liquid_buttons() {
         is_music: true,
         can_previous: true,
         can_next: true,
-        artwork: None,
+        artwork: Some(cover.clone()),
     };
-    let music = scene(Some(media.into_activity(1_000)), None);
+    let mut music = scene(Some(media.into_activity(1_000)), None);
+    music.set_artwork_accent(&cover, accent);
     let timer = scene(
         Some(Activity {
             title: "14:32".into(),
@@ -1069,24 +1182,38 @@ fn liquid_buttons() {
         assert_eq!(bytes.len(), (size.0 * size.1 * 4) as usize, "{page:?}");
         bench.put(bytes.as_chunks::<4>().0);
         let name = page.file_stem().unwrap().to_string_lossy();
-        let glass: Vec<u8> = bench
-            .draw(&pose, &Look::default())
-            .into_iter()
-            .flatten()
-            .collect();
-        for (what, scene) in &scenes {
-            std::fs::write(folder.join(format!("{name}-{what}.glass")), &glass).unwrap();
-            let content =
-                scene.painting(pill, scale, shape.radius / scale, false, Material::Liquid);
-            let path = folder.join(format!("{name}-{what}.text.png"));
-            Painter::render_layers_to_png(
-                size.0,
-                size.1,
-                [0.0; 4],
-                &[(&content, shape.left, shape.top)],
-                &path.to_string_lossy(),
-            )
-            .unwrap();
+        bench.drawing.take_picture();
+        for (look, suffix) in [(LiquidLook::Clear, ""), (LiquidLook::Vivid, "-vivid")] {
+            for (what, scene) in &scenes {
+                let mut scene = scene.clone();
+                scene.liquid_look = look;
+                let mut rim = Rim::default();
+                rim.set(scene.vivid_artwork_accent(look), true, Instant::now());
+                let glass: Vec<u8> = bench
+                    .draw_current(
+                        &Pose {
+                            rim: rim.light(),
+                            ..pose
+                        },
+                        &Look::default(),
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                std::fs::write(folder.join(format!("{name}-{what}{suffix}.glass")), &glass)
+                    .unwrap();
+                let content =
+                    scene.painting(pill, scale, shape.radius / scale, false, Material::Liquid);
+                let path = folder.join(format!("{name}-{what}{suffix}.text.png"));
+                Painter::render_layers_to_png(
+                    size.0,
+                    size.1,
+                    [0.0; 4],
+                    &[(&content, shape.left, shape.top)],
+                    &path.to_string_lossy(),
+                )
+                .unwrap();
+            }
         }
     }
 }

@@ -172,6 +172,25 @@ pub enum Material {
     Liquid,
 }
 
+/// How buttons look on liquid glass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiquidLook {
+    #[default]
+    Clear,
+    Vivid,
+}
+
+impl LiquidLook {
+    pub const ALL: [Self; 2] = [Self::Clear, Self::Vivid];
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Vivid => "vivid",
+        }
+    }
+}
+
 /// How the compact music pill's bars move while music plays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WaveStyle {

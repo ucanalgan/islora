@@ -10,6 +10,7 @@ use crate::settings_view::{
     Action, Control, DISABLED_OPACITY, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page,
     Rect, SettingsState, View, WINDOW_HEIGHT, WINDOW_WIDTH, view_scrolled,
 };
+use island_core::layout::LiquidLook;
 use island_core::presentation::MediaLayout;
 use island_core::settings::{SettingsTheme, WindowBounds};
 use island_core::{IslandStyle, Material, ProgressStyle, TaskLayout};
@@ -2328,7 +2329,8 @@ struct Dress {
 impl Dress {
     fn new(state: &SettingsState) -> Self {
         let notch = state.style == IslandStyle::Notch;
-        let glass = state.material != Material::Black;
+        let material = state.preview_material.unwrap_or(state.material);
+        let glass = material != Material::Black;
         Self {
             top: if notch { 0.0 } else { 12.0 },
             above: if notch { NOTCH_REACH } else { 0.0 },
@@ -2338,12 +2340,22 @@ impl Dress {
             } else {
                 [0.0, 0.0, 0.0, 1.0]
             },
-            border: match state.material {
+            border: match material {
                 Material::Black => [1.0, 1.0, 1.0, 0.0],
                 Material::Glass => [1.0, 1.0, 1.0, 0.3],
+                // A sample colour stands in until a cover brings its own.
+                Material::Liquid
+                    if state.liquid_look == LiquidLook::Vivid && state.album_artwork_color =>
+                {
+                    let [red, green, blue] = state
+                        .artwork_accent
+                        .unwrap_or([255, 159, 10])
+                        .map(|channel| f32::from(channel) / 255.0);
+                    [red, green, blue, 0.9]
+                }
                 Material::Liquid => [1.0, 1.0, 1.0, 0.6],
             },
-            liquid: if state.material == Material::Liquid {
+            liquid: if material == Material::Liquid {
                 1.0
             } else {
                 0.0
@@ -2799,6 +2811,8 @@ mod screenshot_tests {
             page,
             settings_theme: SettingsTheme::Dark,
             material: Material::Liquid,
+            preview_material: None,
+            liquid_look: LiquidLook::Clear,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,
@@ -2891,12 +2905,13 @@ mod screenshot_tests {
         .expect("render settings screenshot");
     }
 
-    #[test]
-    fn music_preview_uses_effective_accent_or_white() {
-        let mut state = SettingsState {
+    fn music_state() -> SettingsState {
+        SettingsState {
             page: Page::MusicPlayer,
             settings_theme: SettingsTheme::Dark,
             material: Material::Black,
+            preview_material: None,
+            liquid_look: LiquidLook::Clear,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,
@@ -2936,7 +2951,12 @@ mod screenshot_tests {
             config_status: None,
             update_check: true,
             update: island_core::update::UpdateStatus::Idle,
-        };
+        }
+    }
+
+    #[test]
+    fn music_preview_uses_effective_accent_or_white() {
+        let mut state = music_state();
 
         let white_bars: Vec<_> = music_marks(&state, false)
             .into_iter()
@@ -2963,5 +2983,28 @@ mod screenshot_tests {
             accented_bars,
             vec![Some([220, 60, 40]); WaveShape::FluidWave.geometry().count]
         );
+    }
+
+    #[test]
+    fn the_preview_shows_the_vivid_rim_only_where_the_island_has_one() {
+        let mut state = music_state();
+        let white = [1.0, 1.0, 1.0, 0.6];
+        state.material = Material::Liquid;
+        state.album_artwork_color = true;
+        assert_eq!(Dress::new(&state).border, white);
+        state.liquid_look = LiquidLook::Vivid;
+        assert_ne!(Dress::new(&state).border, white);
+        state.artwork_accent = Some([255, 0, 51]);
+        assert_eq!(Dress::new(&state).border, [1.0, 0.0, 0.2, 0.9]);
+        state.album_artwork_color = false;
+        assert_eq!(Dress::new(&state).border, white);
+        state.album_artwork_color = true;
+        for material in [Material::Black, Material::Glass] {
+            state.material = material;
+            let vivid = Dress::new(&state).border;
+            state.liquid_look = LiquidLook::Clear;
+            assert_eq!(Dress::new(&state).border, vivid);
+            state.liquid_look = LiquidLook::Vivid;
+        }
     }
 }

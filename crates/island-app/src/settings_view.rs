@@ -3,6 +3,7 @@
 
 use crate::i18n::tf;
 pub use island_core::geometry::Rect;
+use island_core::layout::LiquidLook;
 use island_core::layout::{
     IslandStyle, Material, ProgressStyle, StartMode, TaskLayout, WavePattern, WaveShape, WaveStyle,
 };
@@ -174,6 +175,7 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverrideBadges {
     pub material: PreferenceSource,
+    pub liquid_look: PreferenceSource,
     pub island_style: PreferenceSource,
     pub settings_theme: PreferenceSource,
     pub indicator_style: PreferenceSource,
@@ -192,6 +194,7 @@ impl Default for OverrideBadges {
     fn default() -> Self {
         Self {
             material: PreferenceSource::Default,
+            liquid_look: PreferenceSource::Default,
             island_style: PreferenceSource::Default,
             settings_theme: PreferenceSource::Default,
             indicator_style: PreferenceSource::Default,
@@ -222,6 +225,7 @@ pub fn caption_with_source_in(base: &str, source: PreferenceSource, lang: Langua
 pub enum Action {
     Open(Page),
     Material(Material),
+    LiquidLook(LiquidLook),
     SettingsTheme(SettingsTheme),
     IndicatorStyle(IndicatorStyle),
     SuppressNativeOsd,
@@ -333,6 +337,8 @@ pub struct SettingsState {
     pub page: Page,
     pub settings_theme: SettingsTheme,
     pub material: Material,
+    pub preview_material: Option<Material>,
+    pub liquid_look: LiquidLook,
     pub preferences: PresentationPreferences,
     pub style: IslandStyle,
     pub layout: TaskLayout,
@@ -583,6 +589,15 @@ impl View {
         if key == "calendar_ics_url" {
             return self.address_field.map(|_| Focus::Address);
         }
+        let key = if key == "liquid_look"
+            && self
+                .bounds_of(Action::LiquidLook(LiquidLook::Clear))
+                .is_none()
+        {
+            "material"
+        } else {
+            key
+        };
         let body = &self.controls[self.body.controls.clone()];
         let found = body
             .iter()
@@ -590,6 +605,7 @@ impl View {
                 matches!(
                     (key, control.action),
                     ("material", Action::Material(_))
+                        | ("liquid_look", Action::LiquidLook(_))
                         | ("island_style", Action::Style(_))
                         | ("reduced_motion", Action::ReducedMotion)
                         | ("visible_idle", Action::VisibleIdle)
@@ -946,6 +962,15 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
                     "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
                 ),
             )
+        } else if item.entry.key == "liquid_look" {
+            (
+                tf(lang, "Buttons", item.entry.name),
+                tf(
+                    lang,
+                    "Clear or vivid buttons on liquid glass.",
+                    item.entry.description,
+                ),
+            )
         } else {
             (item.entry.name, item.entry.description)
         };
@@ -1001,6 +1026,23 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             ),
         ],
     );
+    if state.material == Material::Liquid {
+        group.choices(
+            caption_with_source_in(
+                tf(lang, "Buttons", "D\u{fc}\u{11f}meler"),
+                state.overrides.liquid_look,
+                lang,
+            ),
+            (43.0, false, true),
+            LiquidLook::ALL.map(|look| {
+                let label = match look {
+                    LiquidLook::Clear => tf(lang, "Clear", "Berrak"),
+                    LiquidLook::Vivid => tf(lang, "Vivid", "Canl\u{131}"),
+                };
+                (Action::LiquidLook(look), state.liquid_look == look, label)
+            }),
+        );
+    }
     group.choices(
         caption_with_source_in(
             tf(lang, "Shape", "Biçim"),
@@ -2249,6 +2291,8 @@ mod tests {
             page,
             settings_theme: SettingsTheme::System,
             material: Material::Black,
+            preview_material: None,
+            liquid_look: LiquidLook::Clear,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,
@@ -2566,6 +2610,110 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn liquid_look_row_only_takes_space_on_liquid_in_both_languages() {
+        for (language, caption, clear, vivid) in [
+            (Language::English, "Buttons", "Clear", "Vivid"),
+            (
+                Language::Turkish,
+                "D\u{fc}\u{11f}meler",
+                "Berrak",
+                "Canl\u{131}",
+            ),
+        ] {
+            let mut current = state(Page::Appearance);
+            current.language = language;
+            current.liquid_look = LiquidLook::Vivid;
+            let style = Action::Style(IslandStyle::Island);
+            let liquid = Action::Material(Material::Liquid);
+            for (width, height) in [
+                (WINDOW_WIDTH, WINDOW_HEIGHT),
+                (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+            ] {
+                current.material = Material::Liquid;
+                let shown = view_in(&current, width, height);
+                assert!(shown.labels.iter().any(|label| label.text == caption));
+                let surface_y = shown.bounds_of(liquid).unwrap().y;
+                let style_y = shown.bounds_of(style).unwrap().y;
+                for (look, title) in [(LiquidLook::Clear, clear), (LiquidLook::Vivid, vivid)] {
+                    let control = shown
+                        .controls
+                        .iter()
+                        .find(|control| control.action == Action::LiquidLook(look))
+                        .unwrap();
+                    assert_eq!(control.label, title);
+                    assert_eq!(
+                        control.look,
+                        Look::Choice {
+                            selected: look == LiquidLook::Vivid
+                        }
+                    );
+                    assert!(surface_y < control.bounds.y && control.bounds.y < style_y);
+                }
+
+                for material in [Material::Black, Material::Glass] {
+                    current.material = material;
+                    let hidden = view_in(&current, width, height);
+                    assert!(!hidden.labels.iter().any(|label| label.text == caption));
+                    assert_eq!(hidden.bounds_of(style).unwrap().y, surface_y + 43.0);
+                    assert_eq!(style_y, hidden.bounds_of(style).unwrap().y + 43.0);
+                }
+
+                for material in [Material::Black, Material::Glass, Material::Liquid] {
+                    current.material = material;
+                    let view = view_in(&current, width, height);
+                    assert_eq!(view.body.max, 0.0);
+                    let mut rects: Vec<_> = view
+                        .controls
+                        .iter()
+                        .map(|control| control.bounds)
+                        .chain(view.labels.iter().map(|label| label.bounds))
+                        .collect();
+                    rects.extend(view.preview);
+                    for (index, rect) in rects.iter().enumerate() {
+                        assert!(rect.x >= 0.0 && rect.x + rect.width <= width);
+                        assert!(rect.y >= 0.0 && rect.y + rect.height <= height);
+                        assert!(
+                            rects[index + 1..]
+                                .iter()
+                                .all(|other| !overlaps(*rect, *other))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn liquid_look_search_and_tab_order_follow_the_surface() {
+        let mut current = state(Page::Appearance);
+        let clear = Focus::Control(Action::LiquidLook(LiquidLook::Clear));
+        let vivid = Focus::Control(Action::LiquidLook(LiquidLook::Vivid));
+        let liquid = Focus::Control(Action::Material(Material::Liquid));
+        let shape = Focus::Control(Action::Style(IslandStyle::Island));
+
+        for material in [Material::Black, Material::Glass, Material::Liquid] {
+            current.material = material;
+            let view = view(&current);
+            let order = view.focus_order(current.page);
+            let after_surface = order.iter().position(|focus| *focus == liquid).unwrap() + 1;
+            if material == Material::Liquid {
+                assert_eq!(
+                    &order[after_surface..after_surface + 3],
+                    &[clear, vivid, shape]
+                );
+                assert_eq!(view.focus_for_key("liquid_look"), Some(clear));
+            } else {
+                assert!(!order.contains(&clear) && !order.contains(&vivid));
+                assert_eq!(order[after_surface], shape);
+                assert_eq!(
+                    view.focus_for_key("liquid_look"),
+                    view.focus_for_key("material")
+                );
             }
         }
     }

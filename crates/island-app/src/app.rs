@@ -23,6 +23,7 @@ use island_core::files::{DroppedFile, file_name, summary};
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
 use island_core::indicator::{SCREENSHOT_MS, cpu_percent, memory_percent};
+use island_core::layout::LiquidLook;
 use island_core::layout::{
     QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
     on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
@@ -129,6 +130,9 @@ const TIMER_LOAD: usize = 16;
 const TIMER_UPDATE_CHECK: usize = 17;
 /// Looks again for a result that arrived while the app was busy.
 const TIMER_UPDATE_RESULT: usize = 18;
+const TIMER_DROP_PRESS: usize = 19;
+const DROP_PRESS_MIN_MS: Millis = 120;
+const DROP_PRESS_MAX_MS: Millis = 400;
 /// The first look for a new version waits for startup to settle.
 const UPDATE_FIRST_CHECK_MS: u32 = 30_000;
 /// How often it is asked whether the daily check is due.
@@ -286,9 +290,114 @@ impl OpenView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropButton {
+    Media(MediaButton),
+    MediaShortcut,
+    Timer(TimerButton),
+    TimerShortcut,
+    Quick(QuickTarget),
+}
+
+#[derive(Clone, Copy)]
+enum DropButtons<'a> {
+    Media(&'a MediaSnapshot),
+    Timer,
+    Quick,
+}
+
+impl<'a> DropButtons<'a> {
+    fn in_frame(frame: &'a Frame) -> Option<Self> {
+        if frame.presentation != Presentation::Expanded || frame.home.is_some() {
+            return None;
+        }
+        if let Some(panel) = &frame.panel {
+            return matches!(panel, PanelView::QuickControls(view) if view.page == QuickPage::Main)
+                .then_some(Self::Quick);
+        }
+        let activity = frame.activity.as_ref()?;
+        if activity.transfer.is_some() {
+            return None;
+        }
+        if let Some(timer) = activity.timer {
+            return timer.has_controls.then_some(Self::Timer);
+        }
+        activity.media.as_ref().map(Self::Media)
+    }
+
+    fn offers(self, button: DropButton) -> bool {
+        match (self, button) {
+            (Self::Media(media), DropButton::Media(button)) => match button {
+                MediaButton::Shuffle => media.shuffle.is_some(),
+                MediaButton::Repeat => media.repeat.is_some(),
+                MediaButton::Previous => match media.sides() {
+                    Sides::Jumps => true,
+                    Sides::Tracks => media.can_previous,
+                    Sides::Unavailable => false,
+                },
+                MediaButton::Next => match media.sides() {
+                    Sides::Jumps => true,
+                    Sides::Tracks => media.can_next,
+                    Sides::Unavailable => false,
+                },
+                MediaButton::PlayPause => true,
+            },
+            (Self::Media(_), DropButton::MediaShortcut)
+            | (Self::Timer, DropButton::Timer(_) | DropButton::TimerShortcut)
+            | (Self::Quick, DropButton::Quick(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+fn drop_button_at(
+    view: Option<DropButtons<'_>>,
+    material: Material,
+    reduced_motion: bool,
+    (x, y): (f32, f32),
+) -> Option<DropButton> {
+    if material != Material::Liquid || reduced_motion {
+        return None;
+    }
+    let view = view?;
+    let shortcut = on_home_shortcut(x, y);
+    match view {
+        DropButtons::Media(_) if shortcut => Some(DropButton::MediaShortcut),
+        DropButtons::Timer if shortcut => Some(DropButton::TimerShortcut),
+        DropButtons::Media(_) => MediaButton::at(x, y).map(DropButton::Media),
+        DropButtons::Timer => TimerButton::at(x, y).map(DropButton::Timer),
+        DropButtons::Quick => QuickTarget::at(x, y).map(DropButton::Quick),
+    }
+    .filter(|button| view.offers(*button))
+}
+
+#[derive(Clone, Copy)]
+struct DropPress {
+    button: DropButton,
+    started: Millis,
+    released: bool,
+}
+
+impl DropPress {
+    fn deadline(self) -> Millis {
+        self.started
+            + if self.released {
+                DROP_PRESS_MIN_MS
+            } else {
+                DROP_PRESS_MAX_MS
+            }
+    }
+
+    fn until(self, view: Option<DropButtons<'_>>, now: Millis) -> Option<Millis> {
+        let end = self.deadline();
+        (now < end && view.is_some_and(|view| view.offers(self.button))).then_some(end)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PreviewRestore {
     material: Material,
+    liquid_look: LiquidLook,
     style: IslandStyle,
     preferences: island_core::presentation::PresentationPreferences,
     wave_style: WaveStyle,
@@ -333,6 +442,7 @@ struct App {
     pending_import: Option<(island_core::backup::PortableBackup, String)>,
     /// What the user chose, which Energy Saver can overrule for a while.
     material: Material,
+    liquid_look: LiquidLook,
     preferences: island_core::presentation::PresentationPreferences,
     sound_wave: bool,
     album_artwork_color: bool,
@@ -412,6 +522,7 @@ struct App {
     raise_pending: bool,
     pointer_inside: bool,
     open_view: OpenView,
+    drop_press: Option<DropPress>,
     shown_bubble: bool,
     /// What shares the pill on screen, which a click on its part opens.
     companion: Option<Kind>,
@@ -653,6 +764,7 @@ pub fn run() -> Result<()> {
         backup_note: None,
         pending_import: None,
         material: stored_material(),
+        liquid_look: stored_liquid_look(),
         preferences,
         sound_wave,
         album_artwork_color,
@@ -730,6 +842,7 @@ pub fn run() -> Result<()> {
         raise_pending: false,
         pointer_inside: false,
         open_view: OpenView::Other,
+        drop_press: None,
         companion: None,
         shown_bubble: false,
         seekable_ms: None,
@@ -1056,6 +1169,16 @@ impl App {
     }
 
     fn present(&mut self, frame: &Frame, now: Millis) -> Result<()> {
+        if let Some(press) = self.drop_press
+            && (self.reduced_motion
+                || self.renderer.material_in_effect() != Material::Liquid
+                || press.until(DropButtons::in_frame(frame), now).is_none())
+        {
+            self.drop_press = None;
+            self.cancel_timer(TIMER_DROP_PRESS);
+        }
+        self.renderer
+            .set_pressed_drop(self.drop_press.map(|press| press.button));
         let presentation = frame.presentation;
         let appearing = presentation != Presentation::Hidden && !self.window_visible;
         if presentation == Presentation::Hidden && !self.window_visible {
@@ -1097,6 +1220,7 @@ impl App {
         }
         let instant_accent =
             !self.album_artwork_color || self.reduced_motion || accessibility::is_high_contrast();
+        self.renderer.set_liquid_look(self.liquid_look);
         let resized = self.renderer.present(
             frame,
             &clock_text(),
@@ -1197,6 +1321,18 @@ impl App {
                 self.look_again_for_fullscreen();
                 self.apply_fullscreen();
                 self.schedule_fullscreen_check(self.fullscreen_checks + 1);
+            }
+            TIMER_DROP_PRESS => {
+                self.cancel_timer(TIMER_DROP_PRESS);
+                if let Some(press) = self.drop_press {
+                    let now = self.now();
+                    if now >= press.deadline() {
+                        self.refresh();
+                    } else {
+                        // A message for the previous press can still be queued.
+                        self.arm_drop_press(press, now);
+                    }
+                }
             }
             TIMER_LOAD => self.sample_system_load(),
             TIMER_UPDATE_CHECK => self.on_update_timer(),
@@ -1361,6 +1497,37 @@ impl App {
         }
     }
 
+    fn arm_drop_press(&mut self, press: DropPress, now: Millis) {
+        let delay = press.deadline().saturating_sub(now) as u32;
+        if unsafe { SetTimer(Some(self.island_window), TIMER_DROP_PRESS, delay, None) } != 0 {
+            self.drop_press = Some(press);
+        } else {
+            eprintln!(
+                "arming drop press failed: {}",
+                windows::core::Error::from_thread()
+            );
+            if self.drop_press.take().is_some() {
+                self.cancel_timer(TIMER_DROP_PRESS);
+                self.refresh();
+            }
+        }
+    }
+
+    fn release_drop_press(&mut self) {
+        if let Some(press) = &mut self.drop_press
+            && !press.released
+        {
+            press.released = true;
+            let press = *press;
+            let now = self.now();
+            if now >= press.deadline() {
+                self.refresh();
+            } else {
+                self.arm_drop_press(press, now);
+            }
+        }
+    }
+
     fn on_button_down(&mut self, x: i32, y: i32) {
         let now = self.now();
         let pill = self.renderer.pill_for(self.shown);
@@ -1397,6 +1564,30 @@ impl App {
         }
         if self.shown == Presentation::Expanded {
             let (pill_x, pill_y) = self.to_expanded_pill(x, y);
+            let drops = match self.open_view {
+                OpenView::Media => self.shown_media.as_ref().map(DropButtons::Media),
+                // Painting drops the press again where a session has no buttons.
+                OpenView::Timer | OpenView::Focus => Some(DropButtons::Timer),
+                OpenView::QuickControls => self
+                    .island
+                    .quick_controls()
+                    .filter(|controls| controls.page == QuickPage::Main)
+                    .map(|_| DropButtons::Quick),
+                _ => None,
+            };
+            if let Some(button) = drop_button_at(
+                drops,
+                self.renderer.material_in_effect(),
+                self.reduced_motion,
+                (pill_x, pill_y),
+            ) {
+                let press = DropPress {
+                    button,
+                    started: now,
+                    released: false,
+                };
+                self.arm_drop_press(press, now);
+            }
             if self.open_view.has_home_shortcut() && on_home_shortcut(pill_x, pill_y) {
                 self.open_quick_controls(now);
                 return;
@@ -1433,11 +1624,10 @@ impl App {
                     match TimerButton::at(pill_x, pill_y) {
                         Some(TimerButton::Toggle) => self.toggle_focus(),
                         Some(TimerButton::Cancel) => self.end_focus(),
-                        None => {
-                            self.island.click(now);
-                            self.refresh();
-                        }
+                        None => self.island.click(now),
                     }
+                    // Windows reports the new state later, but the drop is under the finger now.
+                    self.refresh();
                     return;
                 }
                 OpenView::Event => {
@@ -1936,7 +2126,13 @@ impl App {
             (MediaButton::Previous | MediaButton::Next, Sides::Unavailable) => {}
             (MediaButton::Previous, _) if !media.can_previous => {}
             (MediaButton::Next, _) if !media.can_next => {}
-            _ => self.media.press(button),
+            _ => {
+                self.media.press(button);
+                if self.drop_press.is_some() {
+                    // The player reports its new state later, but the drop is under the finger now.
+                    self.refresh();
+                }
+            }
         }
     }
 
@@ -2436,6 +2632,7 @@ impl App {
         self.apply_wave();
         self.settings_theme = stored_settings_theme();
         self.material = stored_material();
+        self.liquid_look = stored_liquid_look();
         self.apply_material();
         self.set_style(stored_style());
         self.refresh();
@@ -2504,7 +2701,12 @@ impl App {
         SettingsState {
             page,
             settings_theme: self.settings_theme,
-            material: self.material,
+            // The preview can try another surface without moving the settings rows.
+            material: self
+                .preview_restore
+                .map_or(self.material, |saved| saved.material),
+            preview_material: self.preview_restore.map(|_| self.material),
+            liquid_look: self.liquid_look,
             preferences: self.preferences,
             style: self.placement.style,
             layout: self.task_layout,
@@ -2784,6 +2986,7 @@ impl App {
             .is_some_and(|c| c != island_core::settings::Constraint::WaveDisabled);
         crate::settings_view::OverrideBadges {
             material: preference_source(parsed.appearance.material.is_some(), material_constrained),
+            liquid_look: preference_source(parsed.appearance.liquid_look.is_some(), false),
             island_style: preference_source(parsed.appearance.island_style.is_some(), false),
             settings_theme: preference_source(parsed.appearance.settings_theme.is_some(), false),
             indicator_style: preference_source(parsed.indicators.indicator_style.is_some(), false),
@@ -2807,6 +3010,7 @@ impl App {
 
     fn apply_visual_state(&mut self, state: PreviewRestore) {
         self.material = state.material;
+        self.liquid_look = state.liquid_look;
         self.apply_material();
         if self.placement.style != state.style {
             self.set_style(state.style);
@@ -2851,6 +3055,7 @@ impl App {
             hovered,
             Some(
                 Action::Material(_)
+                    | Action::LiquidLook(_)
                     | Action::Style(_)
                     | Action::IndicatorStyle(_)
                     | Action::MediaLayout(_)
@@ -2867,6 +3072,7 @@ impl App {
         }
         let base = *self.preview_restore.get_or_insert(PreviewRestore {
             material: self.material,
+            liquid_look: self.liquid_look,
             style: self.placement.style,
             preferences: self.preferences,
             wave_style: self.wave_style,
@@ -2878,6 +3084,7 @@ impl App {
         let mut candidate = base;
         match hovered.unwrap() {
             Action::Material(m) => candidate.material = m,
+            Action::LiquidLook(look) => candidate.liquid_look = look,
             Action::Style(s) => candidate.style = s,
             Action::IndicatorStyle(i) => candidate.preferences.indicator_style = i,
             Action::MediaLayout(l) => candidate.preferences.media_layout = l,
@@ -2938,6 +3145,15 @@ impl App {
                 }
             }
             Action::Material(material) => self.choose_material(material),
+            Action::LiquidLook(look) => {
+                let previous = self.liquid_look;
+                self.liquid_look = look;
+                settings::persist_or_rollback("liquid_look", look.setting(), || {
+                    self.liquid_look = previous;
+                    true
+                });
+                self.refresh();
+            }
             Action::SettingsTheme(theme) => {
                 let previous = self.settings_theme;
                 self.settings_theme = theme;
@@ -4150,6 +4366,7 @@ impl App {
 
     /// Jumps on release only, so a drag sends the player a single command.
     fn on_button_up(&mut self, x: i32) {
+        self.release_drop_press();
         if let Some((index, ..)) = self.pressed_file.take() {
             let _ = unsafe { ReleaseCapture() };
             if let Some(item) = self.island.shelf().items().get(index) {
@@ -4198,6 +4415,7 @@ impl App {
     }
 
     fn on_capture_lost(&mut self) {
+        self.release_drop_press();
         self.pressed_file = None;
         if self.quick_scrub.take().is_some() {
             self.settle_hover();
@@ -6478,6 +6696,14 @@ fn stored_wave_shape() -> WaveShape {
     })
 }
 
+fn stored_liquid_look() -> LiquidLook {
+    config_store::text().map_or_else(LiquidLook::default, |text| {
+        island_core::settings::Settings::read(&text)
+            .appearance
+            .liquid_look()
+    })
+}
+
 fn stored_wave_pattern() -> WavePattern {
     config_store::text().map_or_else(WavePattern::default, |text| {
         island_core::settings::Settings::read(&text)
@@ -6966,6 +7192,10 @@ unsafe extern "system" fn island_proc(
         }
         WM_CAPTURECHANGED => {
             with_app(App::on_capture_lost);
+        }
+        WM_CANCELMODE => {
+            with_app(App::release_drop_press);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_MOUSEMOVE => {
             let (x, y) = pointer_position(lparam);
@@ -7469,6 +7699,177 @@ fn calendar_address() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn liquid_press_uses_the_existing_button_targets() {
+        use island_core::layout::{HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y, TIMER_RING_Y};
+
+        let media = demo_track("Track", true, 0);
+        let at = |view, x, y| drop_button_at(Some(view), Material::Liquid, false, (x, y));
+        for button in MediaButton::ALL {
+            assert_eq!(
+                at(
+                    DropButtons::Media(&media),
+                    button.center_x(),
+                    MEDIA_BUTTON_Y
+                ),
+                Some(DropButton::Media(button))
+            );
+        }
+        for button in TimerButton::ALL {
+            assert_eq!(
+                at(DropButtons::Timer, button.center_x(), TIMER_RING_Y),
+                Some(DropButton::Timer(button))
+            );
+        }
+        assert_eq!(
+            at(DropButtons::Media(&media), HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+            Some(DropButton::MediaShortcut)
+        );
+        assert_eq!(
+            at(DropButtons::Timer, HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+            Some(DropButton::TimerShortcut)
+        );
+        for target in QuickTarget::ALL {
+            let area = match target {
+                QuickTarget::Control(control) => control.bounds(),
+                QuickTarget::Privacy => quick_controls::PRIVACY_BOUNDS,
+                QuickTarget::Settings => quick_controls::SETTINGS_BOUNDS,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                at(
+                    DropButtons::Quick,
+                    area.x + area.width / 2.0,
+                    area.y + area.height / 2.0
+                ),
+                Some(DropButton::Quick(target))
+            );
+        }
+        assert_eq!(at(DropButtons::Quick, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn unavailable_buttons_and_reduced_motion_do_not_press() {
+        use island_core::layout::{MEDIA_BUTTON_Y, TIMER_RING_Y};
+
+        let mut media = demo_track("Track", true, 0);
+        media.shuffle = None;
+        media.repeat = None;
+        media.can_seek = false;
+        media.can_previous = false;
+        media.can_next = false;
+        for button in [
+            MediaButton::Shuffle,
+            MediaButton::Previous,
+            MediaButton::Next,
+            MediaButton::Repeat,
+        ] {
+            assert_eq!(
+                drop_button_at(
+                    Some(DropButtons::Media(&media)),
+                    Material::Liquid,
+                    false,
+                    (button.center_x(), MEDIA_BUTTON_Y),
+                ),
+                None
+            );
+        }
+        let point = (TimerButton::Toggle.center_x(), TIMER_RING_Y);
+        assert_eq!(
+            drop_button_at(Some(DropButtons::Timer), Material::Liquid, true, point),
+            None
+        );
+        assert_eq!(drop_button_at(None, Material::Liquid, false, point), None);
+        for material in [Material::Black, Material::Glass] {
+            assert_eq!(
+                drop_button_at(Some(DropButtons::Timer), material, false, point),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn drop_press_waits_for_release_with_a_minimum_and_a_limit() {
+        let press = DropPress {
+            button: DropButton::Timer(TimerButton::Toggle),
+            started: 1_000,
+            released: false,
+        };
+        let view = Some(DropButtons::Timer);
+        assert_eq!(press.until(view, 1_399), Some(1_400));
+        assert_eq!(press.until(view, 1_400), None);
+        let released = DropPress {
+            released: true,
+            ..press
+        };
+        assert_eq!(released.until(view, 1_119), Some(1_120));
+        assert_eq!(released.until(view, 1_120), None);
+        assert_eq!(released.until(view, 1_300), None);
+    }
+
+    #[test]
+    fn a_focus_session_offers_its_buttons_only_when_it_has_them() {
+        for has_controls in [true, false] {
+            let frame = Frame {
+                presentation: Presentation::Expanded,
+                activity: Some(Activity {
+                    timer: Some(island_core::activity::TimerView {
+                        running: true,
+                        has_controls,
+                        left: None,
+                    }),
+                    ..Activity::new(Kind::Focus)
+                }),
+                secondary: None,
+                companion: None,
+                home: None,
+                panel: None,
+                chime: false,
+                wake_at: None,
+            };
+            let press = DropPress {
+                button: DropButton::Timer(TimerButton::Toggle),
+                started: 1_000,
+                released: false,
+            };
+            let view = DropButtons::in_frame(&frame);
+            assert_eq!(view.is_some(), has_controls);
+            assert_eq!(press.until(view, 1_010).is_some(), has_controls);
+        }
+    }
+
+    #[test]
+    fn a_press_cannot_follow_the_view_it_opens_or_survive_hiding() {
+        let press = DropPress {
+            button: DropButton::TimerShortcut,
+            started: 1_000,
+            released: false,
+        };
+        assert_eq!(press.until(Some(DropButtons::Timer), 1_010), Some(1_400));
+        assert_eq!(press.until(Some(DropButtons::Quick), 1_010), None);
+        assert_eq!(press.until(None, 1_010), None);
+        let main_press = DropPress {
+            button: DropButton::Quick(QuickTarget::Settings),
+            ..press
+        };
+        let mut island = Island::new();
+        island.open_quick_controls(1_000, None);
+        assert!(
+            main_press
+                .until(DropButtons::in_frame(&island.frame(1_010)), 1_010)
+                .is_some()
+        );
+        island
+            .quick_controls_mut()
+            .unwrap()
+            .set_page(QuickPage::Volume, 1_010);
+        assert_eq!(
+            main_press.until(DropButtons::in_frame(&island.frame(1_010)), 1_010),
+            None
+        );
+    }
+
     use super::*;
     use crate::platform::config_migrate::FallbackReason;
 

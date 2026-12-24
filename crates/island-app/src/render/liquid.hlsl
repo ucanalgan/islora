@@ -31,6 +31,7 @@ cbuffer Glass : register(b0) {
     float gShadow;
     float gFog;          // 1 while nothing is known of what lies behind: all ink
     float gCeiling;      // brightest the glass may get behind white text
+    float4 gRim;         // color and strength of the pill's light
 };
 
 Texture2D gBack : register(t0);
@@ -159,10 +160,12 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
 
     // Which of the two this point belongs to.
     float4 body = gPill;
+    float pill_share = 1;
     if (has_bubble()) {
         float near_pill = round_rect(p - gPill.xy, gPill.zw, gPillRadius);
         float near_bubble = round_rect(p - gBubble.xy, gBubble.zw, gBubbleRadius);
-        body = lerp(gBubble, gPill, saturate(0.5 + (near_bubble - near_pill) / max(gMelt, 1.0)));
+        pill_share = saturate(0.5 + (near_bubble - near_pill) / max(gMelt, 1.0));
+        body = lerp(gBubble, gPill, pill_share);
     }
     float tall = smoothstep(80, 140, 2 * body.w / gDip);
     float lens = lens_of(body.zw);
@@ -232,6 +235,17 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         + exp(-at / 7) * 0.05 * close
         + 0.05 * smoothstep(0.6, 1, deep) * solid;
     glass += white * gShine;
+    [branch] if (gRim.w > 0 && at < 10 && pill_share > 0) {
+        // Leave the foot open to the page and white light under the color.
+        float edge = saturate(1 - at / 10);
+        float tint = gRim.w * edge * edge * pill_share * (1 - foot * tall) * solid;
+        float light = white * gShine;
+        float3 colored = saturate(glass + tint * (gRim.rgb * max(light, 1.1 * gShine) - light));
+        // The color must never lift the glass past the room left for text. No text
+        // comes near the very edge, where it may glow.
+        float limit = lerp(max(ceiling, dot(saturate(glass), LUMA)), 1, saturate(1 - at / 5));
+        glass = colored * min(1, limit / max(dot(colored, LUMA), 1e-3));
+    }
 
     // Light let in where the pointer pressed.
     glass = lerp(glass, 1, saturate(gLight.w * max(1 - length(p - gLight.xy) / max(gLight.z, 1e-3), 0)));
