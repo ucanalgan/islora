@@ -144,7 +144,7 @@ pub struct SymbolRun {
     pub color: [f32; 4],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropKind {
     Clear,
     Lit,
@@ -159,6 +159,7 @@ pub struct DropRun {
     pub tint: [f32; 3],
     pub kind: DropKind,
     pub level: Option<f32>,
+    pub accent: Option<[u8; 3]>,
 }
 
 /// A line along the inside of a rounded rectangle, from the middle of its top
@@ -1257,6 +1258,36 @@ fn drop_level(level: Option<f32>) -> f32 {
         .clamp(0., 1.)
 }
 
+fn relative_luminance(rgb: [f32; 3]) -> f32 {
+    let [red, green, blue] = rgb.map(|channel| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
+fn drop_accent(rgb: [u8; 3]) -> [f32; 3] {
+    // White needs 3:1. Leave room for the rounding of the fill into eight bits.
+    const LIMIT: f32 = 0.297;
+    let rgb = rgb.map(|channel| f32::from(channel) / 255.);
+    if relative_luminance(rgb) <= LIMIT {
+        return rgb;
+    }
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..10 {
+        let middle = (low + high) * 0.5;
+        if relative_luminance(rgb.map(|channel| channel * middle)) <= LIMIT {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    rgb.map(|channel| channel * low)
+}
+
 fn draw_drop(dc: &ID2D1DeviceContext, run: &DropRun) -> Result<()> {
     let bounds = run.bounds;
     let short = bounds.width.min(bounds.height);
@@ -1271,11 +1302,25 @@ fn draw_drop(dc: &ID2D1DeviceContext, run: &DropRun) -> Result<()> {
         radiusY: radius,
     };
     let white = |a| [1., 1., 1., a];
-    let [r, g, b] = run.tint;
+    let accent = run.accent.map(drop_accent);
+    let body_accent = accent.filter(|_| run.level.is_none());
+    let [r, g, b] = body_accent.unwrap_or(run.tint);
     let foot = |a| [r * 0.66, g * 0.66, b * 0.66, a];
     let main = matches!(run.kind, DropKind::Main);
     let lit = matches!(run.kind, DropKind::Lit);
-    let body = if main {
+    let body = if let Some([r, g, b]) = body_accent {
+        let color = |light, alpha| [r * light, g * light, b * light, alpha];
+        let (top, middle, bottom) = if main {
+            (0.74, 0.85, 0.97)
+        } else {
+            (0.55, 0.62, 0.80)
+        };
+        [
+            (0., color(0.73, top)),
+            (0.45, color(0.85, middle)),
+            (1., color(1., bottom)),
+        ]
+    } else if main {
         [(0., white(0.95)), (0.45, white(0.9)), (1., white(0.82))]
     } else {
         [
@@ -1287,14 +1332,14 @@ fn draw_drop(dc: &ID2D1DeviceContext, run: &DropRun) -> Result<()> {
 
     // SAFETY: All brushes and shapes are used on their creating target.
     unsafe {
-        if !main {
+        if !main || body_accent.is_some() {
             // Keep the white symbol legible even when the surface below is white.
             let veil =
                 dc.CreateSolidColorBrush(&rgba([0., 0., 0., if lit { 0.38 } else { 0.24 }]), None)?;
             dc.FillRoundedRectangle(&shape, &veil);
         }
         dc.FillRoundedRectangle(&shape, &vertical_brush(dc, rect.top, rect.bottom, &body)?);
-        if !main {
+        if !main && body_accent.is_none() {
             let stops = gradient_stops(
                 dc,
                 &[
@@ -1321,7 +1366,7 @@ fn draw_drop(dc: &ID2D1DeviceContext, run: &DropRun) -> Result<()> {
 
         let level = drop_level(run.level);
         if level > 0. {
-            draw_drop_liquid(dc, run, &shape, level)?;
+            draw_drop_liquid(dc, run, &shape, level, accent)?;
         }
 
         let width = (0.75 * run.scale).clamp(0., short / 2.);
@@ -1359,6 +1404,7 @@ fn draw_drop_liquid(
     run: &DropRun,
     shape: &D2D1_ROUNDED_RECT,
     level: f32,
+    accent: Option<[f32; 3]>,
 ) -> Result<()> {
     let D2D_RECT_F {
         left,
@@ -1373,13 +1419,21 @@ fn draw_drop_liquid(
         point2: vector([right - run.bounds.width * 0.24, y - rise]),
         point3: vector([right, y]),
     };
-    let [r, g, b] = run.tint;
+    let [r, g, b] = accent.unwrap_or(run.tint);
     let liquid = |light, a| [r * light, g * light, b * light, a];
+    let (top_light, bottom_light) = if accent.is_some() {
+        (1., 0.68)
+    } else {
+        (0.57, 0.41)
+    };
     let fill = vertical_brush(
         dc,
         (y - rise).min(bottom - 0.01),
         bottom,
-        &[(0., liquid(0.57, 0.86)), (1., liquid(0.41, 0.7))],
+        &[
+            (0., liquid(top_light, 0.86)),
+            (1., liquid(bottom_light, 0.7)),
+        ],
     )?;
     let width = (1.25 * run.scale).clamp(0., run.bounds.height / 2.);
     // SAFETY: Every geometry comes from this target's factory, and each sink is closed.
@@ -1423,7 +1477,12 @@ fn draw_drop_liquid(
             let sink = line.Open()?;
             path(false)?.Widen(width, None, None, D2D1_DEFAULT_FLATTENING_TOLERANCE, &sink)?;
             sink.Close()?;
-            let highlight = dc.CreateSolidColorBrush(&rgba([1., 1., 1., 0.53]), None)?;
+            let highlight = if accent.is_some() {
+                liquid(1., 0.95)
+            } else {
+                [1., 1., 1., 0.53]
+            };
+            let highlight = dc.CreateSolidColorBrush(&rgba(highlight), None)?;
             dc.FillGeometry(&within(&line)?, &highlight, None);
         }
     }
@@ -1585,6 +1644,7 @@ mod drop_symbol_tests {
                     },
                     kind,
                     level,
+                    accent: None,
                 });
                 painting.symbols.push(SymbolRun {
                     symbol,
@@ -1624,8 +1684,8 @@ mod drop_symbol_tests {
         let out = path.to_str().unwrap();
         // The glass is never brighter than this behind white text.
         let ceiling = super::super::liquid::Look::default().ceiling;
-        let result =
-            paint_sheet(out, [ceiling, ceiling, ceiling, 1.]).and_then(|()| read_sheet_pixels(out));
+        let result = paint_sheet(out, [ceiling, ceiling, ceiling, 1.])
+            .and_then(|()| read_sheet_pixels(out, SHEET_WIDTH, SHEET_HEIGHT));
         let cleanup = std::fs::remove_file(path);
         let pixels = result.unwrap();
         cleanup.unwrap();
@@ -1675,7 +1735,102 @@ mod drop_symbol_tests {
         }
     }
 
-    fn read_sheet_pixels(path: &str) -> Result<Vec<u8>> {
+    #[test]
+    fn vivid_drops_keep_white_icons_readable() {
+        const TILE: u32 = 36;
+        const ACROSS: u32 = 24;
+        let mut accents = vec![
+            [64, 156, 255],
+            [182, 120, 255],
+            [255, 204, 64],
+            [255, 92, 86],
+            [255, 159, 10],
+        ];
+        let grid = [0, 51, 102, 153, 204, 255];
+        for r in grid {
+            for g in grid {
+                for b in grid {
+                    accents.push([r, g, b]);
+                }
+            }
+        }
+        let mut painting = Painting::default();
+        let styles = [
+            (DropKind::Main, None),
+            (DropKind::Lit, None),
+            (DropKind::Clear, Some(0.25)),
+            (DropKind::Clear, Some(0.6)),
+            (DropKind::Clear, Some(1.0)),
+        ];
+        let origin = |i: usize| ((i as u32 % ACROSS) * TILE, (i as u32 / ACROSS) * TILE);
+        for (i, (accent, (kind, level))) in accents
+            .iter()
+            .flat_map(|&accent| styles.map(|style| (accent, style)))
+            .enumerate()
+        {
+            let (x, y) = origin(i);
+            painting.drops.push(DropRun {
+                bounds: Bounds {
+                    x: (x + 2) as f32,
+                    y: (y + 2) as f32,
+                    width: 32.,
+                    height: 32.,
+                },
+                radius: 16.,
+                scale: 1.,
+                tint: [1.; 3],
+                kind,
+                level,
+                accent: Some(accent),
+            });
+        }
+
+        let width = TILE * ACROSS;
+        let height = TILE * (painting.drops.len() as u32).div_ceil(ACROSS);
+        let ceiling = super::super::liquid::Look::default().ceiling;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "islora-vivid-drops-{}-{nonce}.png",
+            std::process::id()
+        ));
+        let out = path.to_str().unwrap();
+        let written = Painter::render_layers_to_png(
+            width,
+            height,
+            [ceiling, ceiling, ceiling, 1.],
+            &[(&painting, 0., 0.)],
+            out,
+        )
+        .and_then(|()| read_sheet_pixels(out, width, height));
+        let cleanup = std::fs::remove_file(path);
+        let pixels = written.unwrap();
+        cleanup.unwrap();
+
+        for (i, drop) in painting.drops.iter().enumerate() {
+            let (x, y) = origin(i);
+            // Measure the background across the whole space the icon can use.
+            for dy in 9..27 {
+                for dx in 9..27 {
+                    let at = (4 * ((y + dy) * width + x + dx)) as usize;
+                    let [b, g, r] = [pixels[at], pixels[at + 1], pixels[at + 2]];
+                    let luminance = relative_luminance([r, g, b].map(|c| f32::from(c) / 255.));
+                    let contrast = 1.05 / (luminance + 0.05);
+                    assert!(
+                        contrast >= 3.,
+                        "{:?} {:?} {:?} at {dx},{dy}: {contrast}",
+                        drop.accent,
+                        drop.kind,
+                        drop.level,
+                    );
+                }
+            }
+        }
+    }
+
+    fn read_sheet_pixels(path: &str, width: u32, height: u32) -> Result<Vec<u8>> {
         use windows::Win32::Foundation::GENERIC_READ;
         use windows::Win32::System::Com::{
             COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
@@ -1704,8 +1859,8 @@ mod drop_symbol_tests {
                     0.,
                     WICBitmapPaletteTypeMedianCut,
                 )?;
-                let mut pixels = vec![0; (SHEET_WIDTH * SHEET_HEIGHT * 4) as usize];
-                converter.CopyPixels(std::ptr::null(), SHEET_WIDTH * 4, &mut pixels)?;
+                let mut pixels = vec![0; (width * height * 4) as usize];
+                converter.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
                 Ok(pixels)
             })();
             CoUninitialize();

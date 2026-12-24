@@ -63,6 +63,12 @@ const ICON_CLOSE: &str = "\u{E8BB}";
 const ICON_BACK: &str = "\u{E76B}";
 const ICON_FORWARD: &str = "\u{E76C}";
 
+const VIVID_BLUE: [u8; 3] = [64, 156, 255];
+const VIVID_VIOLET: [u8; 3] = [182, 120, 255];
+const VIVID_YELLOW: [u8; 3] = [255, 204, 64];
+const VIVID_RED: [u8; 3] = [255, 92, 86];
+const VIVID_AMBER: [u8; 3] = [255, 159, 10];
+
 const SHELF_COLOR: [f32; 3] = [0.33, 0.58, 1.0];
 const PHONE_COLOR: [f32; 3] = [0.25, 0.82, 0.48];
 const CONVERT_COLOR: [f32; 3] = [0.68, 0.49, 1.0];
@@ -509,6 +515,23 @@ impl Scene {
             .artwork_accent
     }
 
+    pub fn vivid_artwork_accent(&self, look: LiquidLook) -> Option<[u8; 3]> {
+        if look != LiquidLook::Vivid
+            || !matches!(
+                self.presentation,
+                Presentation::Compact | Presentation::Expanded
+            )
+            || self.panel.is_some()
+            || self.home.is_some()
+            || (self.presentation == Presentation::Expanded
+                && (self.timer.is_some() || self.transfer.is_some()))
+        {
+            return None;
+        }
+        self.media.as_ref()?.artwork.as_ref()?;
+        self.artwork_accent()
+    }
+
     /// Music along the bottom of the open code, which makes the pill taller.
     pub fn has_strip(&self) -> bool {
         matches!(self.companion, Some(Companion::Strip { .. }))
@@ -703,6 +726,7 @@ impl Scene {
             corner,
             notch,
             liquid: material == Material::Liquid,
+            vivid: material == Material::Liquid && self.liquid_look == LiquidLook::Vivid,
         };
         if let Some(clock) = &self.clock {
             let mut painting = Painting::default();
@@ -1570,7 +1594,11 @@ impl Scene {
                     bounds,
                     radius: half * canvas.scale,
                     width: TIMER_RING_WIDTH * canvas.scale,
-                    color: [1.0, 1.0, 1.0, alpha],
+                    color: if canvas.vivid && alpha == 1.0 {
+                        with_alpha(VIVID_AMBER.map(|channel| f32::from(channel) / 255.0), alpha)
+                    } else {
+                        [1.0, 1.0, 1.0, alpha]
+                    },
                     fraction,
                     dash: None,
                     open_top: false,
@@ -1645,7 +1673,16 @@ impl Scene {
             let (label_bounds, label_size, label_bold) = if canvas.liquid {
                 // The drop reaches seven DIPs above the hit area.
                 let bounds = canvas.centered_bounds(button.center_x(), 78.0, half);
-                canvas.drop(&mut painting, bounds, DropKind::Clear, [1.0; 3], None);
+                let accent = canvas.vivid.then_some(match button {
+                    TimerButton::Toggle => VIVID_AMBER,
+                    TimerButton::Cancel => VIVID_RED,
+                });
+                let kind = if accent.is_some() {
+                    DropKind::Main
+                } else {
+                    DropKind::Clear
+                };
+                canvas.drop(&mut painting, bounds, kind, [1.0; 3], None, accent);
                 painting.texts.push(canvas.icon(glyph, bounds, 20.0));
                 (
                     canvas.bounds(button.center_x() - 40.0, 105.0, 80.0, 18.0),
@@ -1993,6 +2030,9 @@ impl Scene {
             ));
         }
 
+        let accent = self
+            .vivid_artwork_accent(self.liquid_look)
+            .filter(|_| canvas.vivid);
         for button in MediaButton::TRANSPORT {
             let (glyph, size, opacity) = match (button, media.sides) {
                 (MediaButton::PlayPause, _) if media.playing => (ICON_PAUSE, 25.0, 1.0),
@@ -2034,8 +2074,9 @@ impl Scene {
                     },
                     [opacity; 3],
                     None,
+                    accent.filter(|_| main),
                 );
-                if main {
+                if main && accent.is_none() {
                     painting.colored.push((icon, [0.09, 0.075, 0.12]));
                     continue;
                 }
@@ -2043,7 +2084,13 @@ impl Scene {
             painting.texts.push(icon);
         }
         if let Some(on) = media.shuffle {
-            canvas.mode_button(&mut painting, MediaButton::Shuffle, ICON_SHUFFLE, on);
+            canvas.mode_button(
+                &mut painting,
+                MediaButton::Shuffle,
+                ICON_SHUFFLE,
+                on,
+                accent,
+            );
         }
         if let Some(repeat) = media.repeat {
             let glyph = if repeat == RepeatMode::One {
@@ -2056,6 +2103,7 @@ impl Scene {
                 MediaButton::Repeat,
                 glyph,
                 repeat != RepeatMode::Off,
+                accent,
             );
         }
         painting
@@ -2162,6 +2210,7 @@ pub fn bubble_painting(bubble: &Bubble, size: f32, scale: f32, material: Materia
         corner: size / scale / 2.0,
         notch: false,
         liquid: material == Material::Liquid,
+        vivid: false,
     };
     let middle = canvas.width / 2.0;
     let mut painting = Painting::default();
@@ -2309,7 +2358,7 @@ fn quick_controls_panel<'a>(
     let settings = canvas.rect(SETTINGS_BOUNDS);
     if round {
         for bounds in [privacy, settings] {
-            canvas.drop(&mut painting, bounds, DropKind::Clear, [1.0; 3], None);
+            canvas.drop(&mut painting, bounds, DropKind::Clear, [1.0; 3], None, None);
         }
         if view.privacy {
             // Bars are drawn over the glass, so the mark still shows when focused.
@@ -2606,12 +2655,23 @@ fn quick_controls_panel<'a>(
                 QuickControl::Brightness => view.brightness,
                 _ => None,
             };
+            let accent = match control {
+                QuickControl::Wifi | QuickControl::Bluetooth if radio == Some(RadioState::On) => {
+                    Some(VIVID_BLUE)
+                }
+                QuickControl::Volume if level.is_some_and(|level| level > 0) => Some(VIVID_VIOLET),
+                QuickControl::Brightness if level.is_some_and(|level| level > 0) => {
+                    Some(VIVID_YELLOW)
+                }
+                _ => None,
+            };
             canvas.drop(
                 &mut painting,
                 drop,
                 kind,
                 [1.0; 3],
                 level.map(|level| f32::from(level) / 100.0),
+                accent.filter(|_| canvas.vivid),
             );
             drop
         } else {
@@ -2951,6 +3011,7 @@ struct Canvas {
     corner: f32,
     notch: bool,
     liquid: bool,
+    vivid: bool,
 }
 
 impl Canvas {
@@ -2979,6 +3040,7 @@ impl Canvas {
         kind: DropKind,
         tint: [f32; 3],
         level: Option<f32>,
+        accent: Option<[u8; 3]>,
     ) {
         painting.drops.push(DropRun {
             bounds,
@@ -2987,6 +3049,7 @@ impl Canvas {
             tint,
             kind,
             level,
+            accent,
         });
     }
 
@@ -3031,6 +3094,7 @@ impl Canvas {
         button: MediaButton,
         glyph: &'static str,
         on: bool,
+        accent: Option<[u8; 3]>,
     ) {
         const DOT: f32 = 4.0;
         let (center, half) = (button.center_x(), 21.0);
@@ -3047,6 +3111,7 @@ impl Canvas {
                 if on { DropKind::Lit } else { DropKind::Clear },
                 [1.0; 3],
                 None,
+                accent.filter(|_| on),
             );
         }
         if on {
@@ -3069,6 +3134,7 @@ impl Canvas {
                 self.centered_bounds(HOME_SHORTCUT_X, HOME_SHORTCUT_Y, 17.0),
                 DropKind::Clear,
                 [1.0; 3],
+                None,
                 None,
             );
             painting.symbols.push(SymbolRun {
@@ -3324,6 +3390,90 @@ mod tests {
         assert_eq!(paint(&scene).drops.len(), 4);
     }
 
+    #[test]
+    fn vivid_music_uses_the_cover_for_play_and_active_modes() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.liquid_look = LiquidLook::Vivid;
+        let cover: Arc<[u8]> = Arc::from([1, 2, 3]);
+        scene.media.as_mut().unwrap().artwork = Some(cover.clone());
+        let accent = [255, 255, 255];
+        scene.set_artwork_accent(&cover, accent);
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = Some(true);
+        media.repeat = Some(RepeatMode::One);
+        let pill = Pill::EXPANDED;
+        let drops = |scene: &Scene, material| {
+            scene
+                .painting(pill, 1.0, pill.radius, false, material)
+                .drops
+                .into_iter()
+                .map(|drop| {
+                    let (x, y) = center(drop.bounds);
+                    (
+                        MediaButton::at(x, y),
+                        drop.kind,
+                        drop.tint,
+                        drop.level,
+                        drop.accent,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let vivid = drops(&scene, Material::Liquid);
+        for (button, kind, tint, level, color) in vivid {
+            let (expected_kind, expected_color) = match button {
+                Some(MediaButton::PlayPause) => (DropKind::Main, Some(accent)),
+                Some(MediaButton::Shuffle | MediaButton::Repeat) => (DropKind::Lit, Some(accent)),
+                _ => (DropKind::Clear, None),
+            };
+            assert_eq!(
+                (kind, tint, level, color),
+                (expected_kind, [1.0; 3], None, expected_color)
+            );
+        }
+        let paint = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+        assert!(
+            paint
+                .symbols
+                .iter()
+                .any(|run| { run.symbol == Symbol::Pause && run.color == [1.0; 4] })
+        );
+
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = Some(false);
+        media.repeat = Some(RepeatMode::Off);
+        assert_eq!(
+            drops(&scene, Material::Liquid)
+                .iter()
+                .filter(|drop| drop.4.is_some())
+                .count(),
+            1
+        );
+
+        let mut clear = scene.clone();
+        clear.liquid_look = LiquidLook::Clear;
+        for material in [Material::Black, Material::Glass] {
+            assert_eq!(drops(&scene, material), drops(&clear, material));
+            assert!(drops(&scene, material).is_empty());
+        }
+        let clear_drops = drops(&clear, Material::Liquid);
+        let mut no_accent = scene.clone();
+        no_accent.media.as_mut().unwrap().artwork_accent = None;
+        assert_eq!(drops(&no_accent, Material::Liquid), clear_drops);
+        let mut no_cover = scene.clone();
+        no_cover.media.as_mut().unwrap().artwork = None;
+        assert_eq!(drops(&no_cover, Material::Liquid), clear_drops);
+        scene.media.as_mut().unwrap().is_music = false;
+        assert_eq!(drops(&scene, Material::Liquid), clear_drops);
+        let fallback = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+        assert!(
+            fallback.symbols.iter().any(|run| {
+                run.symbol == Symbol::Pause && run.color == [0.09, 0.075, 0.12, 1.0]
+            })
+        );
+    }
+
     fn check_home_drop(painting: &Painting<'_>) {
         assert!(painting.drops.iter().any(|drop| {
             let (x, y) = center(drop.bounds);
@@ -3349,6 +3499,13 @@ mod tests {
             assert_eq!(painting.shapes.len(), 1);
             assert_eq!(painting.shapes[0].fill, [0.0, 0.0, 0.0, 0.45]);
             assert_eq!(painting.outlines[0].color, [1.0, 1.0, 1.0, 0.16]);
+            assert_eq!(painting.outlines[1].color, [1.0; 4]);
+            assert!(painting.drops.iter().all(|drop| {
+                drop.kind == DropKind::Clear
+                    && drop.tint == [1.0; 3]
+                    && drop.level.is_none()
+                    && drop.accent.is_none()
+            }));
             check_drop_spacing(&painting, pill);
             check_home_drop(&painting);
             if has_controls {
@@ -3421,6 +3578,8 @@ mod tests {
                     _ => (17.0, None),
                 };
                 assert_eq!(drop.level, level);
+                assert_eq!(drop.tint, [1.0; 3]);
+                assert_eq!(drop.accent, None);
                 assert_eq!(drop.radius, radius);
                 assert_eq!(
                     matches!(drop.kind, DropKind::Lit),
@@ -3450,6 +3609,80 @@ mod tests {
                     .iter()
                     .any(|bar| bar.rgb == Some([255, 159, 10]))
             );
+        }
+    }
+
+    #[test]
+    fn vivid_timer_colors_only_the_buttons_and_filled_ring() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.liquid_look = LiquidLook::Vivid;
+        scene.media = None;
+        scene.timer = Some(TimerView {
+            has_controls: true,
+            running: true,
+            left: Some(580),
+        });
+        let pill = Pill::EXPANDED;
+        let paint = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+        for drop in &paint.drops {
+            let (x, y) = center(drop.bounds);
+            let accent = match TimerButton::at(x, y) {
+                Some(TimerButton::Cancel) => Some([255, 92, 86]),
+                Some(TimerButton::Toggle) => Some([255, 159, 10]),
+                None => None,
+            };
+            assert_eq!(drop.accent, accent);
+        }
+        assert_eq!(
+            paint
+                .drops
+                .iter()
+                .filter(|drop| drop.accent.is_some())
+                .count(),
+            2
+        );
+        assert_eq!(paint.outlines[0].color, [1.0, 1.0, 1.0, 0.16]);
+        assert_eq!(
+            paint.outlines[1].color,
+            [1.0, 159.0 / 255.0, 10.0 / 255.0, 1.0]
+        );
+        assert_eq!(paint.outlines[1].fraction, 0.58);
+    }
+
+    #[test]
+    fn vivid_quick_controls_color_only_radios_on_and_liquid_levels() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.liquid_look = LiquidLook::Vivid;
+        let pill = Pill::EXPANDED;
+        let mut view = quick_view(QuickPage::Main);
+        for state in [RadioState::On, RadioState::Off, RadioState::Unknown] {
+            view.wifi = state;
+            view.bluetooth = state;
+            let on = state == RadioState::On;
+            view.volume = Some((72, !on));
+            view.brightness = Some(if on { 80 } else { 0 });
+            scene.panel = Some(PanelView::QuickControls(view.clone()));
+            let paint = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+            assert_eq!(paint.drops.len(), QuickTarget::ALL.len());
+            for drop in &paint.drops {
+                let (x, y) = center(drop.bounds);
+                let (accent, level) = match QuickTarget::at(x, y).unwrap() {
+                    QuickTarget::Control(QuickControl::Wifi | QuickControl::Bluetooth) if on => {
+                        (Some([64, 156, 255]), None)
+                    }
+                    QuickTarget::Control(QuickControl::Volume) if on => {
+                        (Some([182, 120, 255]), Some(0.72))
+                    }
+                    QuickTarget::Control(QuickControl::Brightness) if on => {
+                        (Some([255, 204, 64]), Some(0.8))
+                    }
+                    QuickTarget::Control(QuickControl::Brightness) => (None, Some(0.0)),
+                    _ => (None, None),
+                };
+                assert_eq!((drop.accent, drop.level), (accent, level));
+            }
         }
     }
 
@@ -3550,6 +3783,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
                 liquid: false,
+                vivid: false,
             };
             let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.owned_colored_labels.len(), 4);
@@ -3585,6 +3819,7 @@ mod tests {
             corner: 42.0,
             notch: false,
             liquid: false,
+            vivid: false,
         };
         let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
         assert_eq!(painting.owned_colored_labels.len(), 4);
@@ -3675,6 +3910,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
                 liquid: false,
+                vivid: false,
             };
             let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.shapes.len(), 7);
@@ -3724,6 +3960,7 @@ mod tests {
                 corner: 42.0,
                 notch: false,
                 liquid: false,
+                vivid: false,
             };
             let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.outlines.len(), 1);
@@ -3863,6 +4100,7 @@ mod tests {
             corner: Pill::EXPANDED.radius,
             notch: false,
             liquid: false,
+            vivid: false,
         };
         let mut strip = Painting::default();
         music_strip(&mut strip, scene.media.as_ref().unwrap(), "Track", &canvas);

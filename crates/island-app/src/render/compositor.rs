@@ -1692,7 +1692,13 @@ impl Renderer {
         let (Some(liquid), Some(pill)) = (&self.liquid, self.pill) else {
             return;
         };
-        liquid.set_shown(pill != self.pill_for(Presentation::Hidden), self.hwnd);
+        let shown = pill != self.pill_for(Presentation::Hidden);
+        let accent = self
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.vivid_artwork_accent(self.liquid_look));
+        liquid.set_rim(accent.filter(|_| shown), true);
+        liquid.set_shown(shown, self.hwnd);
         liquid.move_pill(self.pill_shape(pill), None);
         if let Some((left, _)) = self.bubble.spot.filter(|_| self.has_bubble()) {
             liquid.move_bubble(self.bubble_shape(left, pill), None, None);
@@ -2010,6 +2016,7 @@ impl Renderer {
         if let Some(liquid) = &self.liquid {
             liquid.move_pill(self.pill_shape(pill), None);
             liquid.move_bubble(Rounded::default(), None, None);
+            liquid.set_rim(None, true);
             liquid.set_shown(false, self.hwnd);
         }
 
@@ -2233,10 +2240,16 @@ impl Renderer {
         (self.owner, self.aside) = if hidden { (None, None) } else { (owner, aside) };
 
         let was_gone = self.pill == Some(self.pill_for(Presentation::Hidden));
+        if !hidden && was_gone && self.material == Material::Liquid && self.liquid.is_none() {
+            self.redress_liquid(false)?;
+        }
+        if let Some(liquid) = &self.liquid {
+            liquid.set_rim(
+                scene.vivid_artwork_accent(self.liquid_look),
+                hidden || was_gone,
+            );
+        }
         if !hidden && was_gone {
-            if self.material == Material::Liquid && self.liquid.is_none() {
-                self.redress_liquid(false)?;
-            }
             if let Some(liquid) = &self.liquid {
                 liquid.set_shown(true, self.hwnd);
                 for property in [h!("Opacity"), h!("Scale")] {
