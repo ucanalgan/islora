@@ -1,5 +1,6 @@
 mod compositor;
 mod glass;
+mod icons;
 mod liquid;
 mod scene;
 mod spring;
