@@ -661,6 +661,38 @@ mod liquid_retry_tests {
     use super::*;
 
     #[test]
+    fn a_shown_bubble_repaints_without_popping_when_its_material_changes() {
+        let picture = Bubble::Symbol(island_core::Icon::Camera);
+        let other = Bubble::Symbol(island_core::Icon::Music);
+        for (before, after) in [
+            (Material::Black, Material::Liquid),
+            (Material::Liquid, Material::Black),
+            (Material::Glass, Material::Liquid),
+            (Material::Liquid, Material::Glass),
+            (Material::Black, Material::Glass),
+            (Material::Glass, Material::Black),
+        ] {
+            let shown = (picture.clone(), before);
+            assert_eq!(
+                bubble_update(Some(&shown), &picture, after, true),
+                BubbleUpdate::Repaint { pop: false }
+            );
+            assert_eq!(
+                bubble_update(Some(&shown), &picture, before, true),
+                BubbleUpdate::Move
+            );
+            assert_eq!(
+                bubble_update(Some(&shown), &other, after, true),
+                BubbleUpdate::Repaint { pop: true }
+            );
+        }
+        assert_eq!(
+            bubble_update(None, &picture, Material::Liquid, false),
+            BubbleUpdate::Arrive
+        );
+    }
+
+    #[test]
     fn a_glass_that_never_worked_rests_at_once() {
         let now = Instant::now();
         assert_eq!(
@@ -1204,9 +1236,30 @@ struct BubbleShape {
     geometry: CompositionRoundedRectangleGeometry,
     visual: SpriteVisual,
     brush: CompositionSurfaceBrush,
-    shown: Option<Bubble>,
+    shown: Option<(Bubble, Material)>,
     /// Its left and top edge in window pixels.
     spot: Option<(f32, f32)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BubbleUpdate {
+    Move,
+    Repaint { pop: bool },
+    Arrive,
+}
+
+fn bubble_update(
+    shown: Option<&(Bubble, Material)>,
+    wanted: &Bubble,
+    material: Material,
+    pop: bool,
+) -> BubbleUpdate {
+    match shown {
+        None => BubbleUpdate::Arrive,
+        Some((picture, _)) if picture != wanted => BubbleUpdate::Repaint { pop },
+        Some((_, painted_for)) if *painted_for != material => BubbleUpdate::Repaint { pop: false },
+        Some(_) => BubbleUpdate::Move,
+    }
 }
 
 /// Whether the pill and the bubble trade what they show.
@@ -2127,7 +2180,6 @@ impl Renderer {
             self.accent_fade,
             compact,
         );
-        let content = content_update(self.scene.as_ref(), &scene, resized, snap_accent);
         let bubble = frame.secondary.as_ref().map(|activity| activity.bubble());
         let bubble_changed = self.bubble.shown.is_some() != bubble.is_some();
 
@@ -2199,6 +2251,8 @@ impl Renderer {
             }
         }
 
+        // Restarting the glass above can invalidate the cached scene.
+        let content = content_update(self.scene.as_ref(), &scene, resized, snap_accent);
         if resized || bubble_changed {
             let shrinking = self
                 .pill
@@ -2384,23 +2438,24 @@ impl Renderer {
             }
             return Ok(());
         };
-        if self.bubble.shown.as_ref() == Some(&content) {
+        let material = self.worn(self.material);
+        let update = bubble_update(self.bubble.shown.as_ref(), &content, material, pop);
+        if update == BubbleUpdate::Move {
             return self.move_bubble(pill, spring);
         }
 
-        let arriving = self.bubble.shown.is_none();
-        let painting = bubble_painting(&content, size.width, self.scale);
+        let painting = bubble_painting(&content, size.width, self.scale, material);
         let surface = self.painter.create_surface(size.width, size.height)?;
         self.painter.draw(&surface, &painting)?;
         self.bubble.brush.SetSurface(&surface)?;
 
-        // The left edge is only known once the bubble counts as shown.
-        self.bubble.shown = Some(content);
         self.bubble.visual.SetSize(Vector2 {
             X: size.width,
             Y: size.height,
         })?;
-        if !arriving {
+        // The left edge is only known once the bubble counts as shown.
+        self.bubble.shown = Some((content, material));
+        if let BubbleUpdate::Repaint { pop } = update {
             // A new picture in a bubble that is already there follows the pill,
             // shape and all, as the same picture would.
             if pop {

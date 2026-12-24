@@ -146,7 +146,6 @@ pub struct SymbolRun {
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // The island will choose these when it lays out its controls.
 pub enum DropKind {
     Clear,
     Lit,
@@ -1275,9 +1274,9 @@ fn draw_drop(dc: &ID2D1DeviceContext, run: &DropRun) -> Result<()> {
         [(0., white(0.95)), (0.45, white(0.9)), (1., white(0.82))]
     } else {
         [
-            (0., white(if lit { 0.17 } else { 0.13 })),
-            (0.45, white(0.03)),
-            (1., white(0.08)),
+            (0., white(if lit { 0.4 } else { 0.16 })),
+            (0.45, white(if lit { 0.34 } else { 0.05 })),
+            (1., white(if lit { 0.38 } else { 0.1 })),
         ]
     };
 
@@ -1285,7 +1284,8 @@ fn draw_drop(dc: &ID2D1DeviceContext, run: &DropRun) -> Result<()> {
     unsafe {
         if !main {
             // Keep the white symbol legible even when the surface below is white.
-            let veil = dc.CreateSolidColorBrush(&rgba([0., 0., 0., 0.38]), None)?;
+            let veil =
+                dc.CreateSolidColorBrush(&rgba([0., 0., 0., if lit { 0.38 } else { 0.24 }]), None)?;
             dc.FillRoundedRectangle(&shape, &veil);
         }
         dc.FillRoundedRectangle(&shape, &vertical_brush(dc, rect.top, rect.bottom, &body)?);
@@ -1564,7 +1564,10 @@ mod drop_symbol_tests {
         let path =
             std::env::temp_dir().join(format!("islora-symbols-{}-{nonce}.png", std::process::id()));
         let out = path.to_str().unwrap();
-        let result = paint_sheet(out, [1.; 4]).and_then(|()| read_sheet_pixels(out));
+        // The glass is never brighter than this behind white text.
+        let ceiling = super::super::liquid::Look::default().ceiling;
+        let result =
+            paint_sheet(out, [ceiling, ceiling, ceiling, 1.]).and_then(|()| read_sheet_pixels(out));
         let cleanup = std::fs::remove_file(path);
         let pixels = result.unwrap();
         cleanup.unwrap();
@@ -1573,13 +1576,34 @@ mod drop_symbol_tests {
             let offset = (4 * (y * SHEET_WIDTH + x)) as usize;
             &pixels[offset..offset + 3]
         };
-        assert_eq!(pixel(0, 0), [255; 3]);
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        // WCAG contrast of a white symbol, against the 3:1 it asks for.
+        let contrast = |bgr: &[u8]| {
+            1.05 / (0.0722 * linear(bgr[0])
+                + 0.7152 * linear(bgr[1])
+                + 0.2126 * linear(bgr[2])
+                + 0.05)
+        };
+        // On must stand out from off, not only by its dot or its label.
+        let off = contrast(pixel(13, 32));
+        let on = contrast(pixel(13, 2 * CELL + 32));
+        assert!(off / on >= 1.8, "off {off}, on {on}");
         for row in 0..5 {
             for i in 0..ALL.len() as u32 {
                 let x = i % COLS * CELL;
                 let y = (row * 2 + i / COLS) * CELL;
                 if row != 2 {
-                    assert!(pixel(x + 13, y + 32).iter().all(|&c| c < 184));
+                    for (px, py) in [(13, 24), (13, 32), (13, 40), (50, 32)] {
+                        let found = contrast(pixel(x + px, y + py));
+                        assert!(found >= 3., "row {row}, {px} {py}: {found}");
+                    }
                 }
                 let symbol_visible = (y + 18..y + 46).any(|py| {
                     (x + 18..x + 46).any(|px| {

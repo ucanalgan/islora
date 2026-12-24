@@ -932,7 +932,12 @@ fn gallery() {
             std::fs::write(folder.join(format!("{name}-{what}.glass")), bytes).unwrap();
             let content =
                 scene.painting(pill, scale, shape.radius / scale, notch, Material::Liquid);
-            let camera = bubble_painting(&Bubble::Symbol(Icon::Camera), bubble.width, scale);
+            let camera = bubble_painting(
+                &Bubble::Symbol(Icon::Camera),
+                bubble.width,
+                scale,
+                Material::Liquid,
+            );
             let mut layers = vec![(&content, left, top)];
             if let Some(left) = beside {
                 layers.push((&camera, left, top));
@@ -943,6 +948,142 @@ fn gallery() {
                 size.1,
                 [0.0; 4],
                 &layers,
+                &path.to_string_lossy(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// Shows the open controls over the same pages as the gallery.
+#[test]
+#[ignore = "writes pictures"]
+fn liquid_buttons() {
+    use super::super::scene::{ClockText, Scene};
+    use super::super::text::Painter;
+    use island_core::layout::{StartMode, TIMER_PRESETS};
+    use island_core::media::{MediaSnapshot, RepeatMode};
+    use island_core::quick_controls::{Page, RadioState};
+    use island_core::scheduler::{QuickCalendarView, QuickControlsView};
+    use island_core::{
+        Activity, CalendarState, Frame, Icon, Kind, Material, PanelView, Pill, Presentation,
+        TimerView,
+    };
+
+    let folder = PathBuf::from(std::env::var_os("ISLORA_LIQUID_GALLERY").unwrap());
+    let size = (920, 440);
+    let scale = 2.0;
+    let bench = Bench::new(size);
+    let clock = ClockText {
+        time: String::new(),
+        date: String::new(),
+    };
+    let scene = |activity, panel| {
+        Scene::new(
+            &Frame {
+                presentation: Presentation::Expanded,
+                activity,
+                secondary: None,
+                companion: None,
+                home: None,
+                panel,
+                chime: false,
+                wake_at: None,
+            },
+            &clock,
+            1_000,
+            None,
+            false,
+        )
+    };
+    let media = MediaSnapshot {
+        new_position: true,
+        shuffle: Some(true),
+        repeat: Some(RepeatMode::All),
+        title: "Late Train Home".into(),
+        artist: "Paper Lanterns".into(),
+        playing: true,
+        position_ms: 102_000,
+        duration_ms: 243_000,
+        rate: 1.0,
+        sampled_at: 1_000,
+        can_seek: true,
+        is_music: true,
+        can_previous: true,
+        can_next: true,
+        artwork: None,
+    };
+    let music = scene(Some(media.into_activity(1_000)), None);
+    let timer = scene(
+        Some(Activity {
+            title: "14:32".into(),
+            icon: Some(Icon::Timer),
+            timer: Some(TimerView {
+                running: true,
+                has_controls: true,
+                left: Some(580),
+            }),
+            ..Activity::new(Kind::TimerRunning)
+        }),
+        None,
+    );
+    let quick = scene(
+        None,
+        Some(PanelView::QuickControls(QuickControlsView {
+            page: Page::Main,
+            focused: None,
+            calendar: QuickCalendarView {
+                state: CalendarState::NotSet,
+                coming: Vec::new(),
+            },
+            presets: TIMER_PRESETS,
+            mode: StartMode::Timer,
+            modes_offered: true,
+            volume: Some((72, false)),
+            brightness: Some(80),
+            wifi: RadioState::On,
+            bluetooth: RadioState::On,
+            privacy: false,
+        })),
+    );
+    let pill = Pill::EXPANDED.scaled(scale);
+    let shape = Rounded {
+        left: (size.0 as f32 - pill.width) / 2.0,
+        top: 10.0 * scale,
+        width: pill.width,
+        height: pill.height,
+        radius: pill.radius,
+    };
+    let pose = Pose {
+        scale,
+        area: [0.0, 0.0, size.0 as f32, size.1 as f32],
+        ..pose(with_foot(shape, scale), Rounded::default())
+    };
+    let scenes = [("music", music), ("timer", timer), ("quick", quick)];
+    for page in std::fs::read_dir(&folder).unwrap() {
+        let page = page.unwrap().path();
+        if page.extension().is_none_or(|end| end != "bgra") {
+            continue;
+        }
+        let bytes = std::fs::read(&page).unwrap();
+        assert_eq!(bytes.len(), (size.0 * size.1 * 4) as usize, "{page:?}");
+        bench.put(bytes.as_chunks::<4>().0);
+        let name = page.file_stem().unwrap().to_string_lossy();
+        let glass: Vec<u8> = bench
+            .draw(&pose, &Look::default())
+            .into_iter()
+            .flatten()
+            .collect();
+        for (what, scene) in &scenes {
+            std::fs::write(folder.join(format!("{name}-{what}.glass")), &glass).unwrap();
+            let content =
+                scene.painting(pill, scale, shape.radius / scale, false, Material::Liquid);
+            let path = folder.join(format!("{name}-{what}.text.png"));
+            Painter::render_layers_to_png(
+                size.0,
+                size.1,
+                [0.0; 4],
+                &[(&content, shape.left, shape.top)],
                 &path.to_string_lossy(),
             )
             .unwrap();
@@ -1155,7 +1296,7 @@ fn readme_hero() {
             icon: None,
             ring: Some(64),
         };
-        let content = bubble_painting(&bubble, round.width, SCALE);
+        let content = bubble_painting(&bubble, round.width, SCALE, Material::Liquid);
         write(
             "bubble",
             &[(&content, pose.bubble.left, pose.bubble.top)],

@@ -1,5 +1,4 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(dead_code)] // Symbols are ready for the island layouts to use.
 pub enum Symbol {
     Play,
     Pause,
