@@ -316,7 +316,7 @@ impl<'a> DropButtons<'a> {
                 .then_some(Self::Quick);
         }
         let activity = frame.activity.as_ref()?;
-        if activity.kind == Kind::Focus || activity.transfer.is_some() {
+        if activity.transfer.is_some() {
             return None;
         }
         if let Some(timer) = activity.timer {
@@ -1566,7 +1566,8 @@ impl App {
             let (pill_x, pill_y) = self.to_expanded_pill(x, y);
             let drops = match self.open_view {
                 OpenView::Media => self.shown_media.as_ref().map(DropButtons::Media),
-                OpenView::Timer => Some(DropButtons::Timer),
+                // Painting drops the press again where a session has no buttons.
+                OpenView::Timer | OpenView::Focus => Some(DropButtons::Timer),
                 OpenView::QuickControls => self
                     .island
                     .quick_controls()
@@ -1623,11 +1624,10 @@ impl App {
                     match TimerButton::at(pill_x, pill_y) {
                         Some(TimerButton::Toggle) => self.toggle_focus(),
                         Some(TimerButton::Cancel) => self.end_focus(),
-                        None => {
-                            self.island.click(now);
-                            self.refresh();
-                        }
+                        None => self.island.click(now),
                     }
+                    // Windows reports the new state later, but the drop is under the finger now.
+                    self.refresh();
                     return;
                 }
                 OpenView::Event => {
@@ -7806,6 +7806,37 @@ mod tests {
         assert_eq!(released.until(view, 1_119), Some(1_120));
         assert_eq!(released.until(view, 1_120), None);
         assert_eq!(released.until(view, 1_300), None);
+    }
+
+    #[test]
+    fn a_focus_session_offers_its_buttons_only_when_it_has_them() {
+        for has_controls in [true, false] {
+            let frame = Frame {
+                presentation: Presentation::Expanded,
+                activity: Some(Activity {
+                    timer: Some(island_core::activity::TimerView {
+                        running: true,
+                        has_controls,
+                        left: None,
+                    }),
+                    ..Activity::new(Kind::Focus)
+                }),
+                secondary: None,
+                companion: None,
+                home: None,
+                panel: None,
+                chime: false,
+                wake_at: None,
+            };
+            let press = DropPress {
+                button: DropButton::Timer(TimerButton::Toggle),
+                started: 1_000,
+                released: false,
+            };
+            let view = DropButtons::in_frame(&frame);
+            assert_eq!(view.is_some(), has_controls);
+            assert_eq!(press.until(view, 1_010).is_some(), has_controls);
+        }
     }
 
     #[test]
