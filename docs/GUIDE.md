@@ -72,7 +72,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `language` | `en` or `tr`. | Windows display language |
 | `settings_theme` | Settings window theme: `system`, `dark` or `light`. High Contrast overrides it. | `system` |
 | `material` | `liquid` for glass that clears towards the bottom and bends what is behind it at its rim, `glass` for a frosted view, or `black`. Both kinds of glass turn black in Battery Saver, with the high savings of Energy Saver and with Windows transparency off. Where the screen cannot be read, liquid looks like `glass`. | `black` |
-| `liquid_look` | `clear` or `vivid`, under Buttons in Appearance when Surface is Liquid. Both currently use the same drawing. | `clear` |
+| `liquid_look` | `clear` or `vivid`, under Buttons in Appearance when Surface is Liquid. `vivid` colours the buttons, and while music plays the rim takes the colour of the cover; `clear` leaves them clear. | `clear` |
 | `island_style` | `island` floats below the top edge, `notch` is attached to it. | `island` |
 | `ui_density` | `minimal`, `balanced` or `detailed`. | `balanced` |
 | `reduced_motion` | `on` minimizes transitions and keeps the sound wave still. | `off` |

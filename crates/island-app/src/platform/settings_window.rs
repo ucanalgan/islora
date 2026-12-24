@@ -2235,7 +2235,6 @@ struct Outline {
     border: [f32; 4],
     /// How much it is liquid glass: black at the top, clearing towards the bottom.
     liquid: f32,
-    liquid_look: LiquidLook,
 }
 
 impl Outline {
@@ -2252,7 +2251,6 @@ impl Outline {
             fill: lerp_color(self.fill, other.fill, t),
             border: lerp_color(self.border, other.border, t),
             liquid: lerp(self.liquid, other.liquid, t),
-            liquid_look: other.liquid_look,
         }
     }
 
@@ -2326,7 +2324,6 @@ struct Dress {
     fill: [f32; 4],
     border: [f32; 4],
     liquid: f32,
-    liquid_look: LiquidLook,
 }
 
 impl Dress {
@@ -2346,9 +2343,18 @@ impl Dress {
             border: match material {
                 Material::Black => [1.0, 1.0, 1.0, 0.0],
                 Material::Glass => [1.0, 1.0, 1.0, 0.3],
+                // A sample colour stands in until a cover brings its own.
+                Material::Liquid
+                    if state.liquid_look == LiquidLook::Vivid && state.album_artwork_color =>
+                {
+                    let [red, green, blue] = state
+                        .artwork_accent
+                        .unwrap_or([255, 159, 10])
+                        .map(|channel| f32::from(channel) / 255.0);
+                    [red, green, blue, 0.9]
+                }
                 Material::Liquid => [1.0, 1.0, 1.0, 0.6],
             },
-            liquid_look: state.liquid_look,
             liquid: if material == Material::Liquid {
                 1.0
             } else {
@@ -2380,7 +2386,6 @@ impl Dress {
             fill: self.fill,
             border: self.border,
             liquid: self.liquid,
-            liquid_look: self.liquid_look,
         };
         Shape {
             part,
@@ -2900,9 +2905,8 @@ mod screenshot_tests {
         .expect("render settings screenshot");
     }
 
-    #[test]
-    fn music_preview_uses_effective_accent_or_white() {
-        let mut state = SettingsState {
+    fn music_state() -> SettingsState {
+        SettingsState {
             page: Page::MusicPlayer,
             settings_theme: SettingsTheme::Dark,
             material: Material::Black,
@@ -2947,7 +2951,12 @@ mod screenshot_tests {
             config_status: None,
             update_check: true,
             update: island_core::update::UpdateStatus::Idle,
-        };
+        }
+    }
+
+    #[test]
+    fn music_preview_uses_effective_accent_or_white() {
+        let mut state = music_state();
 
         let white_bars: Vec<_> = music_marks(&state, false)
             .into_iter()
@@ -2974,5 +2983,28 @@ mod screenshot_tests {
             accented_bars,
             vec![Some([220, 60, 40]); WaveShape::FluidWave.geometry().count]
         );
+    }
+
+    #[test]
+    fn the_preview_shows_the_vivid_rim_only_where_the_island_has_one() {
+        let mut state = music_state();
+        let white = [1.0, 1.0, 1.0, 0.6];
+        state.material = Material::Liquid;
+        state.album_artwork_color = true;
+        assert_eq!(Dress::new(&state).border, white);
+        state.liquid_look = LiquidLook::Vivid;
+        assert_ne!(Dress::new(&state).border, white);
+        state.artwork_accent = Some([255, 0, 51]);
+        assert_eq!(Dress::new(&state).border, [1.0, 0.0, 0.2, 0.9]);
+        state.album_artwork_color = false;
+        assert_eq!(Dress::new(&state).border, white);
+        state.album_artwork_color = true;
+        for material in [Material::Black, Material::Glass] {
+            state.material = material;
+            let vivid = Dress::new(&state).border;
+            state.liquid_look = LiquidLook::Clear;
+            assert_eq!(Dress::new(&state).border, vivid);
+            state.liquid_look = LiquidLook::Vivid;
+        }
     }
 }
