@@ -72,6 +72,9 @@ float3 frosted(float2 p, float sigma) {
     return saturate(lerp(dot(soft, LUMA).xxx, soft, gSaturation));
 }
 
+// How soft the picture is where the lens pulls hardest, in steps of half the size.
+static const float SOFT = 1.6;
+
 float round_rect(float2 p, float2 half_size, float r) {
     float2 q = abs(p) - half_size + r;
     return length(max(q, 0)) + min(max(q.x, q.y), 0) - r;
@@ -208,10 +211,13 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         // Red bends a little more than blue, which gives the faint rainbow of thick glass.
         float2 pull = way * lens * gBend * close * close * solid;
         float frost = max(1 - 0.9 * foot, 0.27);
-        float3 sharp = backdrop(p - pull, 0);
+        // At the edge the lens stretches a thin stroke of text until its colours part
+        // into a rainbow. The more it pulls, the softer the picture it pulls at.
+        float soft = SOFT * close;
+        float3 sharp = backdrop(p - pull, soft);
         [branch] if (dot(pull, pull) * gSplit * gSplit > 0.02) {
-            sharp.r = backdrop(p - pull * (1 + gSplit), 0).r;
-            sharp.b = backdrop(p - pull * (1 - gSplit), 0).b;
+            sharp.r = backdrop(p - pull * (1 + gSplit), soft).r;
+            sharp.b = backdrop(p - pull * (1 - gSplit), soft).b;
         }
         // Frost only where there is ink: the shell shows the page as it is.
         frost = lerp(0.27, frost, smoothstep(0, rim, depth));
