@@ -357,6 +357,33 @@ fn the_rim_bends_and_the_middle_does_not() {
 }
 
 #[test]
+fn text_under_the_edge_does_not_part_into_a_rainbow() {
+    let bench = Bench::new(SIZE);
+    for (paper, stroke) in [(255, 30), (24, 215)] {
+        // Lines two pixels thick, moved on so that each meets the lens differently.
+        for shift in 0..12 {
+            let page: Picture = (0..SIZE.1)
+                .flat_map(|y| {
+                    let c = if (y + shift) % 12 < 2 { stroke } else { paper };
+                    vec![[c, c, c, 255]; SIZE.0 as usize]
+                })
+                .collect();
+            bench.put(&page);
+            let out = bench.draw(
+                &pose(with_foot(OPEN, SCALE), Rounded::default()),
+                &Look::default(),
+            );
+            let most = out
+                .iter()
+                .map(|[b, g, r, _]| b.max(g).max(r) - b.min(g).min(r))
+                .max()
+                .unwrap();
+            assert!(most <= 48, "paper {paper}, shift {shift}: {most}");
+        }
+    }
+}
+
+#[test]
 fn vivid_light_stays_on_the_pill_edge() {
     let bench = Bench::new(SIZE);
     let bubble = Rounded {

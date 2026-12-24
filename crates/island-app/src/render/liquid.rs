@@ -177,7 +177,7 @@ impl Default for Look {
             frost: 12.0,
             lens: 22.0,
             bend: 0.8,
-            split: 0.05,
+            split: 0.012,
             saturation: 1.4,
             shine: 1.0,
             shadow: 1.0,
