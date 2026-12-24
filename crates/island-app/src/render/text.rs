@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::mem::ManuallyDrop;
 
 use super::icons::{self, Paint, Part, Point, Segment, Symbol};
 use crate::platform::accessibility;
@@ -30,9 +29,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Factory, ID2D1GradientStopCollection, ID2D1Layer,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Factory, ID2D1GradientStopCollection,
     ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -249,7 +248,8 @@ pub struct Painter {
     wic: IWICImagingFactory,
     /// The last cover, since the expanded view repaints once a second.
     decoded: RefCell<Option<DecodedImage>>,
-    symbols: RefCell<HashMap<Symbol, SymbolGeometry>>,
+    /// Made by the factory they are kept with, and of no use to another one.
+    symbols: RefCell<(Option<ID2D1Factory>, HashMap<Symbol, SymbolGeometry>)>,
     /// Active Windows text scale factor applied to `Font::Text` runs.
     text_scale: Cell<f32>,
 }
@@ -286,7 +286,7 @@ impl Painter {
                 dwrite,
                 wic,
                 decoded: RefCell::new(None),
-                symbols: RefCell::new(HashMap::new()),
+                symbols: RefCell::default(),
                 text_scale: Cell::new(initial_scale),
             })
         }
@@ -331,7 +331,7 @@ impl Painter {
                     dwrite,
                     wic: wic.clone(),
                     decoded: RefCell::new(None),
-                    symbols: RefCell::new(HashMap::new()),
+                    symbols: RefCell::default(),
                     text_scale: Cell::new(1.0),
                 };
                 let bitmap = wic.CreateBitmap(
@@ -716,12 +716,17 @@ impl Painter {
             run.symbol
         };
         let mut cache = self.symbols.borrow_mut();
-        // SAFETY: These geometries share the painter's Direct2D factory.
+        let (made_by, cache) = &mut *cache;
+        // SAFETY: The geometries come from the factory of this target.
         unsafe {
+            let factory = dc.GetFactory()?;
+            if made_by.as_ref() != Some(&factory) {
+                cache.clear();
+                *made_by = Some(factory.clone());
+            }
             let symbol = match cache.entry(key) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let factory = dc.GetFactory()?;
                     let parts = key
                         .parts()
                         .iter()
@@ -1377,7 +1382,7 @@ fn draw_drop_liquid(
         &[(0., liquid(0.57, 0.86)), (1., liquid(0.41, 0.7))],
     )?;
     let width = (1.25 * run.scale).clamp(0., run.bounds.height / 2.);
-    // SAFETY: Prepare fallible resources before pushing the mask so it is always popped.
+    // SAFETY: Every geometry comes from this target's factory, and each sink is closed.
     unsafe {
         let factory = dc.GetFactory()?;
         let path = |body: bool| -> Result<ID2D1PathGeometry> {
@@ -1397,26 +1402,30 @@ fn draw_drop_liquid(
             sink.Close()?;
             Ok(path)
         };
-        let body = path(true)?;
-        let line = path(false)?;
-        let highlight = dc.CreateSolidColorBrush(&rgba([1., 1., 1., 0.53]), None)?;
-        let mask = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: shape.rect,
-            geometricMask: ManuallyDrop::new(Some(
-                factory.CreateRoundedRectangleGeometry(shape)?.cast()?,
-            )),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.,
-            ..Default::default()
+        // Cut to the drop as shapes: a layer would cost the software device megabytes.
+        let drop = factory.CreateRoundedRectangleGeometry(shape)?;
+        let within = |geometry: &ID2D1PathGeometry| -> Result<ID2D1PathGeometry> {
+            let cut = factory.CreatePathGeometry()?;
+            let sink = cut.Open()?;
+            geometry.CombineWithGeometry(
+                &drop,
+                D2D1_COMBINE_MODE_INTERSECT,
+                None,
+                D2D1_DEFAULT_FLATTENING_TOLERANCE,
+                &sink,
+            )?;
+            sink.Close()?;
+            Ok(cut)
         };
-        dc.PushLayer(&mask, None::<&ID2D1Layer>);
-        dc.FillGeometry(&body, &fill, None);
+        dc.FillGeometry(&within(&path(true)?)?, &fill, None);
         if width > 0. {
-            dc.DrawGeometry(&line, &highlight, width, None);
+            let line = factory.CreatePathGeometry()?;
+            let sink = line.Open()?;
+            path(false)?.Widen(width, None, None, D2D1_DEFAULT_FLATTENING_TOLERANCE, &sink)?;
+            sink.Close()?;
+            let highlight = dc.CreateSolidColorBrush(&rgba([1., 1., 1., 0.53]), None)?;
+            dc.FillGeometry(&within(&line)?, &highlight, None);
         }
-        dc.PopLayer();
-        drop(ManuallyDrop::into_inner(mask.geometricMask));
     }
     Ok(())
 }
@@ -1473,6 +1482,55 @@ mod drop_symbol_tests {
         assert_eq!(next.M22, previous.M22);
         assert_eq!(next.M32, previous.M32);
         assert_eq!([next.M31, next.M32], [26., 20.]);
+    }
+
+    #[test]
+    fn a_painter_draws_symbols_for_more_than_one_factory() -> Result<()> {
+        // The thread of the test ends with it, and COM along with the thread.
+        let painter = unsafe {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            Painter {
+                graphics: None,
+                dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?,
+                decoded: RefCell::default(),
+                symbols: RefCell::default(),
+                text_scale: Cell::new(1.),
+            }
+        };
+        let painting = Painting {
+            symbols: vec![SymbolRun {
+                symbol: Symbol::Wifi,
+                bounds: Bounds {
+                    x: 0.,
+                    y: 0.,
+                    width: 24.,
+                    height: 24.,
+                },
+                color: [1.; 4],
+            }],
+            ..Painting::default()
+        };
+        for _ in 0..3 {
+            unsafe {
+                let factory: ID2D1Factory1 =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+                let bitmap = painter.wic.CreateBitmap(
+                    24,
+                    24,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    windows::Win32::Graphics::Imaging::WICBitmapCacheOnLoad,
+                )?;
+                let dc: ID2D1DeviceContext = factory
+                    .CreateWicBitmapRenderTarget(&bitmap, &Default::default())?
+                    .cast()?;
+                dc.BeginDraw();
+                painter.draw_on(&dc, &painting)?;
+                dc.EndDraw(None, None)?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
