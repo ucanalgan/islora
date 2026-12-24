@@ -1919,7 +1919,7 @@ mod drop_symbol_tests {
                 (level * 10.) as u32
             ));
             let out = path.to_str().unwrap();
-            let mut draw = |painting: &Painting| {
+            let draw = |painting: &Painting| {
                 let pixels = Painter::render_layers_to_png(
                     SIZE,
                     SIZE,
