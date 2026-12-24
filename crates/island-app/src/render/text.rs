@@ -32,7 +32,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Factory, ID2D1GradientStopCollection,
-    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use windows::Win32::Graphics::Direct3D11::{
@@ -142,6 +143,8 @@ pub struct SymbolRun {
     pub symbol: Symbol,
     pub bounds: Bounds,
     pub color: [f32; 4],
+    /// From this height down the symbol lies in bright liquid and has this colour.
+    pub dipped: Option<(f32, [f32; 4])>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +163,18 @@ pub struct DropRun {
     pub kind: DropKind,
     pub level: Option<f32>,
     pub accent: Option<[u8; 3]>,
+    /// Keeps the accent as bright as it is, for a dark symbol instead of a white one.
+    pub bright: bool,
+}
+
+/// Where the surface of the liquid crosses the middle of a drop.
+pub fn liquid_line(bounds: Bounds, scale: f32, level: f32) -> f32 {
+    bounds.y + bounds.height * (1. - level) - 0.7 * liquid_rise(bounds, scale)
+}
+
+/// How far the surface of the liquid bulges up.
+fn liquid_rise(bounds: Bounds, scale: f32) -> f32 {
+    (5. * scale).min(bounds.height * 0.12).max(0.)
 }
 
 /// A line along the inside of a rounded rectangle, from the middle of its top
@@ -742,16 +757,51 @@ impl Painter {
                 }
             };
             let brush = dc.CreateSolidColorBrush(&rgba(run.color), None)?;
+            let dipped = run
+                .dipped
+                .map(|(line, color)| {
+                    dc.CreateSolidColorBrush(&rgba(color), None)
+                        .map(|brush| (line, brush))
+                })
+                .transpose()?;
             let mut old = Matrix3x2::identity();
             dc.GetTransform(&mut old);
-            dc.SetTransform(&(symbol_transform(run.symbol, run.bounds) * old));
-            for (path, paint) in &symbol.parts {
-                match paint {
-                    Paint::Stroke(width) => {
-                        dc.DrawGeometry(path, &brush, *width, symbol.stroke.as_ref())
+            let fit = symbol_transform(run.symbol, run.bounds) * old;
+            let paint = |brush: &ID2D1SolidColorBrush| {
+                dc.SetTransform(&fit);
+                for (path, paint) in &symbol.parts {
+                    match paint {
+                        Paint::Stroke(width) => {
+                            dc.DrawGeometry(path, brush, *width, symbol.stroke.as_ref())
+                        }
+                        _ => dc.FillGeometry(path, brush, None),
                     }
-                    _ => dc.FillGeometry(path, &brush, None),
                 }
+                dc.SetTransform(&old);
+            };
+            if let Some((line, brush_below)) = dipped {
+                let whole = run.bounds.rect();
+                for (top, bottom, brush) in [
+                    (whole.top, line.clamp(whole.top, whole.bottom), &brush),
+                    (
+                        line.clamp(whole.top, whole.bottom),
+                        whole.bottom,
+                        &brush_below,
+                    ),
+                ] {
+                    if bottom > top {
+                        let part = D2D_RECT_F {
+                            top,
+                            bottom,
+                            ..whole
+                        };
+                        dc.PushAxisAlignedClip(&part, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        paint(brush);
+                        dc.PopAxisAlignedClip();
+                    }
+                }
+            } else {
+                paint(&brush);
             }
             dc.SetTransform(&old);
         }
@@ -1302,7 +1352,13 @@ fn draw_drop(dc: &ID2D1DeviceContext, run: &DropRun) -> Result<()> {
         radiusY: radius,
     };
     let white = |a| [1., 1., 1., a];
-    let accent = run.accent.map(drop_accent);
+    let accent = run.accent.map(|rgb| {
+        if run.bright {
+            rgb.map(|channel| f32::from(channel) / 255.)
+        } else {
+            drop_accent(rgb)
+        }
+    });
     let body_accent = accent.filter(|_| run.level.is_none());
     let [r, g, b] = body_accent.unwrap_or(run.tint);
     let foot = |a| [r * 0.66, g * 0.66, b * 0.66, a];
@@ -1413,7 +1469,7 @@ fn draw_drop_liquid(
         ..
     } = shape.rect;
     let y = bottom - run.bounds.height * level;
-    let rise = (5. * run.scale).min(run.bounds.height * 0.12).max(0.);
+    let rise = liquid_rise(run.bounds, run.scale);
     let curve = D2D1_BEZIER_SEGMENT {
         point1: vector([left + run.bounds.width * 0.24, y - rise]),
         point2: vector([right - run.bounds.width * 0.24, y - rise]),
@@ -1568,6 +1624,7 @@ mod drop_symbol_tests {
                     height: 24.,
                 },
                 color: [1.; 4],
+                dipped: None,
             }],
             ..Painting::default()
         };
@@ -1645,6 +1702,7 @@ mod drop_symbol_tests {
                     kind,
                     level,
                     accent: None,
+                    bright: false,
                 });
                 painting.symbols.push(SymbolRun {
                     symbol,
@@ -1659,6 +1717,7 @@ mod drop_symbol_tests {
                     } else {
                         [1.; 4]
                     },
+                    dipped: None,
                 });
             }
         }
@@ -1782,6 +1841,7 @@ mod drop_symbol_tests {
                 kind,
                 level,
                 accent: Some(accent),
+                bright: false,
             });
         }
 
@@ -1825,6 +1885,71 @@ mod drop_symbol_tests {
                         drop.kind,
                         drop.level,
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dipped_icon_shows_in_bright_liquid_and_above_it() {
+        const SIZE: u32 = 100;
+        const DARK: [f32; 4] = [0.09, 0.075, 0.12, 1.];
+        let ceiling = super::super::liquid::Look::default().ceiling;
+        let whole = |size: f32| Bounds {
+            x: (SIZE as f32 - size) / 2.,
+            y: (SIZE as f32 - size) / 2.,
+            width: size,
+            height: size,
+        };
+        for level in [0.2, 0.5, 0.8, 1.] {
+            let mut painting = Painting::default();
+            painting.drops.push(DropRun {
+                bounds: whole(100.),
+                radius: 50.,
+                scale: 2.,
+                tint: [1.; 3],
+                kind: DropKind::Clear,
+                level: Some(level),
+                accent: Some([255, 204, 64]),
+                bright: true,
+            });
+            let path = std::env::temp_dir().join(format!(
+                "islora-dipped-{}-{}.png",
+                std::process::id(),
+                (level * 10.) as u32
+            ));
+            let out = path.to_str().unwrap();
+            let mut draw = |painting: &Painting| {
+                let pixels = Painter::render_layers_to_png(
+                    SIZE,
+                    SIZE,
+                    [ceiling, ceiling, ceiling, 1.],
+                    &[(painting, 0., 0.)],
+                    out,
+                )
+                .and_then(|()| read_sheet_pixels(out, SIZE, SIZE));
+                std::fs::remove_file(&path).unwrap();
+                pixels.unwrap()
+            };
+            let bare = draw(&painting);
+            painting.symbols.push(SymbolRun {
+                symbol: Symbol::Brightness,
+                bounds: whole(50.),
+                color: [1.; 4],
+                dipped: Some((liquid_line(whole(100.), 2., level), DARK)),
+            });
+            let drawn = draw(&painting);
+            let light = |pixels: &[u8], at: usize| {
+                relative_luminance([2, 1, 0].map(|c| f32::from(pixels[at + c]) / 255.))
+            };
+            // The middle of the sun, all of it icon, but for the surface line itself.
+            for y in 42..59 {
+                let at = ((y * SIZE + 50) * 4) as usize;
+                let (icon, below) = (light(&drawn, at), light(&bare, at));
+                let contrast = (icon.max(below) + 0.05) / (icon.min(below) + 0.05);
+                let line = liquid_line(whole(100.), 2., level);
+                if (y as f32 - line).abs() > 4. {
+                    assert!(contrast >= 3., "level {level}, row {y}: {contrast}");
                 }
             }
         }

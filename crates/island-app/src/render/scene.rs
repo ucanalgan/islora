@@ -38,7 +38,7 @@ use island_core::{
 use super::icons::Symbol;
 use super::text::{
     Align, BarRun, Bounds, CodeRun, DropKind, DropRun, Font, ImageRun, OutlineRun, Painting,
-    RingRun, ShapeRun, SymbolRun, TextRun,
+    RingRun, ShapeRun, SymbolRun, TextRun, liquid_line,
 };
 
 const ICON_NOTE: &str = "\u{E8D6}";
@@ -175,6 +175,7 @@ fn use_filled_icons(painting: &mut Painting<'_>) {
                     height: size,
                 },
                 color: with_alpha(color, run.opacity),
+                dipped: None,
             });
             false
         } else {
@@ -2700,7 +2701,27 @@ fn quick_controls_panel<'a>(
             QuickControl::Timer => (Icon::Timer, tf(lang, "Timer", "Saya\u{e7}")),
             QuickControl::Calendar => (Icon::Calendar, tf(lang, "Calendar", "Takvim")),
         };
-        painting.texts.push(canvas.icon(glyph(icon), bounds, 22.0));
+        let bright = painting
+            .drops
+            .last()
+            .filter(|drop| round && drop.bright)
+            .and_then(|drop| Some((drop.bounds, drop.level?)));
+        if let Some((drop, level)) = bright {
+            // White would vanish in yellow, and a dark icon in the glass above it.
+            let size = 22.0 * 1.15 / 2.0;
+            let (x, y) = (area.x + area.width / 2.0, area.y + area.height / 2.0);
+            painting.symbols.push(SymbolRun {
+                symbol: Symbol::Brightness,
+                bounds: canvas.centered_bounds(x, y, size),
+                color: [1.0; 4],
+                dipped: Some((
+                    liquid_line(drop, canvas.scale, level),
+                    [0.09, 0.075, 0.12, 1.0],
+                )),
+            });
+        } else {
+            painting.texts.push(canvas.icon(glyph(icon), bounds, 22.0));
+        }
         painting.texts.push(canvas.text(
             label,
             canvas.bounds(
@@ -3050,6 +3071,7 @@ impl Canvas {
             kind,
             level,
             accent,
+            bright: accent == Some(VIVID_YELLOW),
         });
     }
 
@@ -3141,6 +3163,7 @@ impl Canvas {
                 symbol: Symbol::Sliders,
                 bounds: self.centered_bounds(HOME_SHORTCUT_X, HOME_SHORTCUT_Y, 8.5),
                 color: [1.0; 4],
+                dipped: None,
             });
             return;
         }
