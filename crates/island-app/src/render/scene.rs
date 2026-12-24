@@ -4,6 +4,7 @@
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 use std::sync::Arc;
 
+use crate::app::DropButton;
 use crate::i18n::{self, t, tf};
 use island_core::MediaSnapshot;
 use island_core::convert::Target;
@@ -62,6 +63,9 @@ const ICON_FOLDER: &str = "\u{E8B7}";
 const ICON_CLOSE: &str = "\u{E8BB}";
 const ICON_BACK: &str = "\u{E76B}";
 const ICON_FORWARD: &str = "\u{E76C}";
+
+const TIMER_DROP_Y: f32 = 78.0;
+const PRESSED_SCALE: f32 = 0.9;
 
 const VIVID_BLUE: [u8; 3] = [64, 156, 255];
 const VIVID_VIOLET: [u8; 3] = [182, 120, 255];
@@ -707,6 +711,44 @@ impl Scene {
         let mut painting = self.paint_scene(pill, scale, corner, notch, material);
         if material == Material::Liquid {
             use_filled_icons(&mut painting);
+        }
+        painting
+    }
+
+    pub fn shows_drop_view(&self, button: DropButton) -> bool {
+        if self.presentation != Presentation::Expanded || self.home.is_some() {
+            return false;
+        }
+        if let Some(panel) = &self.panel {
+            return matches!(button, DropButton::Quick(_))
+                && matches!(panel, PanelView::QuickControls(view) if view.page == QuickPage::Main);
+        }
+        if self.transfer.is_some() {
+            return false;
+        }
+        match button {
+            DropButton::Media(_) | DropButton::MediaShortcut => self.media.is_some(),
+            DropButton::Timer(_) | DropButton::TimerShortcut => {
+                self.timer.is_some_and(|timer| timer.has_controls)
+            }
+            DropButton::Quick(_) => false,
+        }
+    }
+
+    pub fn painting_with_press(
+        &self,
+        pill: Pill,
+        scale: f32,
+        corner: f32,
+        notch: bool,
+        material: Material,
+        pressed: Option<DropButton>,
+    ) -> Painting<'_> {
+        let mut painting = self.painting(pill, scale, corner, notch, material);
+        if material == Material::Liquid
+            && let Some(button) = pressed.filter(|&button| self.shows_drop_view(button))
+        {
+            press_drop(&mut painting, button, scale);
         }
         painting
     }
@@ -1673,7 +1715,7 @@ impl Scene {
             let top = TIMER_RING_Y - half;
             let (label_bounds, label_size, label_bold) = if canvas.liquid {
                 // The drop reaches seven DIPs above the hit area.
-                let bounds = canvas.centered_bounds(button.center_x(), 78.0, half);
+                let bounds = canvas.centered_bounds(button.center_x(), TIMER_DROP_Y, half);
                 let accent = canvas.vivid.then_some(match button {
                     TimerButton::Toggle => VIVID_AMBER,
                     TimerButton::Cancel => VIVID_RED,
@@ -2108,6 +2150,68 @@ impl Scene {
             );
         }
         painting
+    }
+}
+
+fn press_drop(painting: &mut Painting<'_>, button: DropButton, scale: f32) {
+    let (x, y) = match button {
+        DropButton::Media(button) => (button.center_x(), MEDIA_BUTTON_Y),
+        DropButton::Timer(button) => (button.center_x(), TIMER_DROP_Y),
+        DropButton::MediaShortcut | DropButton::TimerShortcut => (HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+        DropButton::Quick(target) => {
+            let area = match target {
+                QuickTarget::Control(control) => control.bounds(),
+                QuickTarget::Privacy => PRIVACY_BOUNDS,
+                QuickTarget::Settings => SETTINGS_BOUNDS,
+                _ => return,
+            };
+            (area.x + area.width / 2.0, area.y + area.height / 2.0)
+        }
+    };
+    let (x, y) = (x * scale, y * scale);
+    // The drop and icon share a centre, including at fractional display scales.
+    let centered = |b: Bounds| {
+        (b.x + b.width / 2.0 - x).abs() < 0.01 && (b.y + b.height / 2.0 - y).abs() < 0.01
+    };
+    let shrink = |b: Bounds| Bounds {
+        x: b.x + b.width * (1.0 - PRESSED_SCALE) / 2.0,
+        y: b.y + b.height * (1.0 - PRESSED_SCALE) / 2.0,
+        width: b.width * PRESSED_SCALE,
+        height: b.height * PRESSED_SCALE,
+    };
+    let Some(drop) = painting.drops.iter_mut().find(|drop| centered(drop.bounds)) else {
+        return;
+    };
+    drop.bounds = shrink(drop.bounds);
+    drop.radius *= PRESSED_SCALE;
+    drop.scale *= PRESSED_SCALE;
+    // The original bars, including the on dots, paint over the highlight.
+    painting.bars.insert(
+        0,
+        BarRun {
+            bounds: drop.bounds,
+            opacity: 0.08,
+            rgb: None,
+        },
+    );
+
+    if let Some(icon) = painting
+        .symbols
+        .iter_mut()
+        .find(|icon| centered(icon.bounds))
+    {
+        icon.bounds = shrink(icon.bounds);
+        if let Some((line, _)) = &mut icon.dipped {
+            *line = y + (*line - y) * PRESSED_SCALE;
+        }
+    } else if let Some(icon) = painting
+        .texts
+        .iter_mut()
+        .chain(painting.colored.iter_mut().map(|(icon, _)| icon))
+        .find(|icon| matches!(icon.font, Font::Icons) && centered(icon.bounds))
+    {
+        icon.bounds = shrink(icon.bounds);
+        icon.size *= PRESSED_SCALE;
     }
 }
 
@@ -3226,6 +3330,287 @@ impl Canvas {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_liquid_press_moves_only_the_drop_and_its_icon() {
+        let mut media = playing_music(false);
+        media.presentation = Presentation::Expanded;
+        let track = media.media.as_mut().unwrap();
+        track.shuffle = Some(true);
+        track.repeat = Some(RepeatMode::One);
+        let mut timer = media.clone();
+        timer.media = None;
+        timer.timer = Some(TimerView {
+            has_controls: true,
+            running: true,
+            left: Some(500),
+        });
+        let mut quick = timer.clone();
+        quick.timer = None;
+        let mut view = quick_view(QuickPage::Main);
+        view.privacy = true;
+        view.focused = Some(QuickTarget::Control(QuickControl::Brightness));
+        quick.panel = Some(PanelView::QuickControls(view));
+        let brightness = QuickControl::Brightness.bounds();
+
+        for (mut scene, buttons) in [
+            (
+                media,
+                [
+                    (
+                        DropButton::Media(MediaButton::Shuffle),
+                        MediaButton::Shuffle.center_x(),
+                        MEDIA_BUTTON_Y,
+                    ),
+                    (DropButton::MediaShortcut, HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+                ]
+                .as_slice(),
+            ),
+            (
+                timer,
+                [
+                    (
+                        DropButton::Timer(TimerButton::Toggle),
+                        TimerButton::Toggle.center_x(),
+                        78.0,
+                    ),
+                    (DropButton::TimerShortcut, HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+                ]
+                .as_slice(),
+            ),
+            (
+                quick,
+                [
+                    (
+                        DropButton::Quick(QuickTarget::Control(QuickControl::Brightness)),
+                        brightness.x + brightness.width / 2.0,
+                        brightness.y + brightness.height / 2.0,
+                    ),
+                    (DropButton::Quick(QuickTarget::Privacy), 325.0, 31.0),
+                ]
+                .as_slice(),
+            ),
+        ] {
+            for look in [LiquidLook::Clear, LiquidLook::Vivid] {
+                scene.liquid_look = look;
+                for &(button, x, y) in buttons {
+                    let pill = Pill::EXPANDED.scaled(1.25);
+                    let paint = |material, press| {
+                        scene.painting_with_press(pill, 1.25, pill.radius, false, material, press)
+                    };
+                    let mut before = paint(Material::Liquid, None);
+                    let mut after = paint(Material::Liquid, Some(button));
+                    let highlight = after.bars.remove(0);
+                    assert!((0.0..0.2).contains(&highlight.opacity) && highlight.opacity > 0.0);
+                    assert_eq!(highlight.rgb, None);
+                    let index = before
+                        .drops
+                        .iter()
+                        .position(|drop| {
+                            let (drop_x, drop_y) = center(drop.bounds);
+                            (drop_x - x * 1.25).abs() < 0.001 && (drop_y - y * 1.25).abs() < 0.001
+                        })
+                        .unwrap();
+                    let drop = before.drops.remove(index);
+                    let pressed = after.drops.remove(index);
+                    assert_shrunk(drop.bounds, pressed.bounds);
+                    assert_eq!(rect_key(pressed.bounds), rect_key(highlight.bounds));
+                    assert!((pressed.scale - 0.9 * drop.scale).abs() < 0.001);
+                    assert!((pressed.radius - 0.9 * drop.radius).abs() < 0.001);
+                    assert_eq!(
+                        (
+                            pressed.kind,
+                            pressed.tint,
+                            pressed.level,
+                            pressed.accent,
+                            pressed.bright
+                        ),
+                        (drop.kind, drop.tint, drop.level, drop.accent, drop.bright)
+                    );
+
+                    let index = before
+                        .symbols
+                        .iter()
+                        .position(|symbol| {
+                            let (x, y) = center(symbol.bounds);
+                            let (drop_x, drop_y) = center(drop.bounds);
+                            (x - drop_x).abs() < 0.001 && (y - drop_y).abs() < 0.001
+                        })
+                        .unwrap();
+                    let symbol = before.symbols.remove(index);
+                    let pressed_symbol = after.symbols.remove(index);
+                    assert_shrunk(symbol.bounds, pressed_symbol.bounds);
+                    assert_eq!(pressed_symbol.symbol, symbol.symbol);
+                    assert_eq!(pressed_symbol.color, symbol.color);
+                    if let Some((line, color)) = symbol.dipped {
+                        let (pressed_line, pressed_color) = pressed_symbol.dipped.unwrap();
+                        let y = center(symbol.bounds).1;
+                        assert!((pressed_line - (y + 0.9 * (line - y))).abs() < 0.001);
+                        assert_eq!(pressed_color, color);
+                    } else {
+                        assert_eq!(pressed_symbol.dipped, None);
+                    }
+                    assert_same_painting(&before, &after);
+
+                    for material in [Material::Black, Material::Glass] {
+                        assert_same_painting(
+                            &paint(material, None),
+                            &paint(material, Some(button)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pressed_glyph_keeps_its_centre_when_it_has_no_filled_symbol() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.media.as_mut().unwrap().repeat = Some(RepeatMode::One);
+        let pill = Pill::EXPANDED;
+        let paint = |pressed| {
+            scene.painting_with_press(pill, 1.0, pill.radius, false, Material::Liquid, pressed)
+        };
+        let mut before = paint(None);
+        let mut after = paint(Some(DropButton::Media(MediaButton::Repeat)));
+        let icon = before
+            .texts
+            .iter()
+            .position(|run| run.text == ICON_REPEAT_ONE)
+            .unwrap();
+        let icon_before = before.texts.remove(icon);
+        let icon_after = after.texts.remove(icon);
+        assert_eq!(icon_after.text, icon_before.text);
+        assert_shrunk(icon_before.bounds, icon_after.bounds);
+        assert!((icon_after.size - 0.9 * icon_before.size).abs() < 0.001);
+    }
+
+    fn assert_shrunk(before: Bounds, after: Bounds) {
+        let (x, y) = center(before);
+        let (after_x, after_y) = center(after);
+        assert!((after_x - x).abs() < 0.001);
+        assert!((after_y - y).abs() < 0.001);
+        assert!((after.width - 0.9 * before.width).abs() < 0.001);
+        assert!((after.height - 0.9 * before.height).abs() < 0.001);
+    }
+
+    fn rect_key(bounds: Bounds) -> [f32; 4] {
+        [bounds.x, bounds.y, bounds.width, bounds.height]
+    }
+
+    fn assert_same_painting(a: &Painting<'_>, b: &Painting<'_>) {
+        macro_rules! runs {
+            ($field:ident, $key:expr) => {{
+                assert_eq!(a.$field.len(), b.$field.len(), stringify!($field));
+                for (a, b) in a.$field.iter().zip(&b.$field) {
+                    assert_eq!($key(a), $key(b), stringify!($field));
+                }
+            }};
+        }
+        let shape = |r: &ShapeRun| (rect_key(r.bounds), r.radius, r.fill, r.border);
+        let text = |r: &TextRun<'_>| {
+            (
+                r.text.to_owned(),
+                rect_key(r.bounds),
+                r.size,
+                r.bold,
+                r.opacity,
+                r.align as u8,
+                r.font as u8,
+                r.even_digits,
+            )
+        };
+        runs!(shapes, shape);
+        runs!(clipped, |(r, bounds, radius): &(ShapeRun, Bounds, f32)| (
+            shape(r),
+            rect_key(*bounds),
+            *radius
+        ));
+        runs!(drops, |r: &DropRun| (
+            rect_key(r.bounds),
+            r.radius,
+            r.scale,
+            r.tint,
+            r.kind,
+            r.level,
+            r.accent,
+            r.bright
+        ));
+        runs!(symbols, |r: &SymbolRun| (
+            r.symbol,
+            rect_key(r.bounds),
+            r.color,
+            r.dipped
+        ));
+        runs!(outlines, |r: &OutlineRun| (
+            rect_key(r.bounds),
+            r.radius,
+            r.width,
+            r.color,
+            r.fraction,
+            r.dash,
+            r.open_top
+        ));
+        runs!(codes, |r: &CodeRun<'_>| (
+            rect_key(r.bounds),
+            std::ptr::from_ref(r.code)
+        ));
+        runs!(texts, text);
+        runs!(colored, |(r, color): &(TextRun<'_>, [f32; 3])| (
+            text(r),
+            *color
+        ));
+        runs!(bars, |r: &BarRun| (rect_key(r.bounds), r.opacity, r.rgb));
+        runs!(rings, |r: &RingRun| (
+            r.center_x,
+            r.center_y,
+            r.radius,
+            r.width,
+            r.fraction,
+            r.opacity,
+            r.track_color
+        ));
+        runs!(images, |r: &ImageRun<'_>| (
+            Arc::as_ptr(r.encoded),
+            r.x,
+            r.y,
+            r.size,
+            r.radius
+        ));
+        runs!(owned_labels, |(text, bounds): &(String, Bounds)| (
+            text.clone(),
+            rect_key(*bounds)
+        ));
+        runs!(owned_colored_labels, |(text, bounds, color): &(
+            String,
+            Bounds,
+            [f32; 3]
+        )| (
+            text.clone(),
+            rect_key(*bounds),
+            *color
+        ));
+        runs!(
+            owned_texts,
+            |(text, bounds, size, bold, opacity, align): &(
+                String,
+                Bounds,
+                f32,
+                bool,
+                f32,
+                Align
+            )| (
+                text.clone(),
+                rect_key(*bounds),
+                *size,
+                *bold,
+                *opacity,
+                *align as u8
+            )
+        );
+    }
+
     use super::*;
 
     #[test]

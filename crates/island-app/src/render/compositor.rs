@@ -45,6 +45,7 @@ use super::spring::{
     spring_vector3, trailing,
 };
 use super::text::Painter;
+use crate::app::DropButton;
 
 const FADE_IN: Duration = Duration::from_millis(240);
 const FADE_OUT: Duration = Duration::from_millis(130);
@@ -89,6 +90,37 @@ fn wave_origin(shape: WaveShape, pill: Pill, origin: Vector2, scale: f32) -> Vec
 
 #[cfg(test)]
 mod wave_geometry_tests {
+
+    #[test]
+    fn drop_press_paints_in_place_on_press_and_release() {
+        let artwork = Arc::from([1, 2, 3].as_slice());
+        let scene = music_scene(&artwork, 0, Presentation::Expanded);
+        let mut paused = scene.clone();
+        paused.media.as_mut().unwrap().playing = false;
+        let press = Some(DropButton::Media(island_core::MediaButton::PlayPause));
+        for (shown, previous, next, current, expected) in [
+            (&scene, None, &scene, press, ContentUpdate::SnapRepaint),
+            (&scene, press, &scene, press, ContentUpdate::Keep),
+            (&scene, press, &paused, press, ContentUpdate::SnapRepaint),
+            (&paused, press, &paused, None, ContentUpdate::SnapRepaint),
+        ] {
+            assert_eq!(
+                pressed_content_update(Some((shown, previous)), (next, current), false, false),
+                expected,
+            );
+        }
+        assert_eq!(
+            pressed_content_update(Some((&scene, None)), (&scene, press), true, false),
+            ContentUpdate::SnapNew,
+        );
+        let mut another_view = scene.clone();
+        another_view.media = None;
+        assert_eq!(
+            pressed_content_update(Some((&scene, press)), (&another_view, None), false, false),
+            ContentUpdate::CrossFade,
+        );
+    }
+
     use super::*;
 
     fn music_scene(artwork: &Arc<[u8]>, now: Millis, presentation: Presentation) -> Scene {
@@ -1383,6 +1415,28 @@ fn content_update(
     }
 }
 
+fn pressed_content_update(
+    shown: Option<(&Scene, Option<DropButton>)>,
+    (scene, pressed): (&Scene, Option<DropButton>),
+    resized: bool,
+    snap: bool,
+) -> ContentUpdate {
+    let snap_press = shown.map_or(pressed.is_some(), |(previous, previous_press)| {
+        (previous_press != pressed || previous != scene)
+            && (pressed.is_some()
+                || previous_press.is_some_and(|button| scene.shows_drop_view(button)))
+    });
+    if snap_press {
+        // A press should be visible at once, even if the surface was replaced.
+        return if resized || shown.is_none() {
+            ContentUpdate::SnapNew
+        } else {
+            ContentUpdate::SnapRepaint
+        };
+    }
+    content_update(shown.map(|(scene, _)| scene), scene, resized, snap)
+}
+
 pub struct Renderer {
     preferences: island_core::presentation::PresentationPreferences,
     indicator_alert: bool,
@@ -1415,6 +1469,8 @@ pub struct Renderer {
     wave_motion: WaveMotion,
     painter: Painter,
     scene: Option<Scene>,
+    pressed_drop: Option<DropButton>,
+    painted_drop: Option<DropButton>,
     pill: Option<Pill>,
     scale: f32,
     window_width: f32,
@@ -1578,6 +1634,8 @@ impl Renderer {
             wave_motion,
             painter,
             scene: None,
+            pressed_drop: None,
+            painted_drop: None,
             pill: None,
             scale,
             window_width,
@@ -1881,6 +1939,20 @@ impl Renderer {
             }
             None => Ok(()),
         }
+    }
+
+    pub fn material_in_effect(&self) -> Material {
+        self.worn(self.material)
+    }
+
+    pub fn set_pressed_drop(&mut self, button: Option<DropButton>) {
+        self.pressed_drop = button;
+    }
+
+    fn drop_to_paint(&self, scene: &Scene) -> Option<DropButton> {
+        self.pressed_drop.filter(|&button| {
+            self.material_in_effect() == Material::Liquid && scene.shows_drop_view(button)
+        })
     }
 
     pub fn set_liquid_look(&mut self, look: LiquidLook) {
@@ -2304,7 +2376,13 @@ impl Renderer {
 
         scene.liquid_look = liquid_look_in_effect(self.worn(self.material), self.liquid_look);
         // Restarting the glass above can invalidate the cached scene.
-        let content = content_update(self.scene.as_ref(), &scene, resized, snap_accent);
+        let pressed = self.drop_to_paint(&scene);
+        let content = pressed_content_update(
+            self.scene.as_ref().map(|shown| (shown, self.painted_drop)),
+            (&scene, pressed),
+            resized,
+            snap_accent,
+        );
         if resized || bubble_changed {
             let shrinking = self
                 .pill
@@ -2371,7 +2449,7 @@ impl Renderer {
             }
             ContentUpdate::Keep => unreachable!(),
         }
-        if snap_accent {
+        if matches!(content, ContentUpdate::SnapRepaint | ContentUpdate::SnapNew) {
             self.snap_content_opacity()?;
             self.accent_fade = false;
         }
@@ -2381,6 +2459,7 @@ impl Renderer {
             .place(&self.compositor, pill, origin, self.scale)?;
         self.update_wave(&scene, instant_accent)?;
         self.scene = Some(scene);
+        self.painted_drop = pressed;
         Ok(resized)
     }
 
@@ -2640,12 +2719,13 @@ impl Renderer {
 
     /// Updates running time without any fade, which would flicker every second.
     fn repaint_front(&mut self, scene: &Scene, pill: Pill) -> Result<()> {
-        let painting = scene.painting(
+        let painting = scene.painting_with_press(
             pill,
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
             self.worn(self.material),
+            self.drop_to_paint(scene),
         );
         match &self.layers[self.front].surface {
             Some(surface) => self.painter.draw(surface, &painting),
@@ -2664,12 +2744,13 @@ impl Renderer {
     }
 
     fn cross_fade(&mut self, scene: &Scene, pill: Pill, resized: bool, trade: Trade) -> Result<()> {
-        let painting = scene.painting(
+        let painting = scene.painting_with_press(
             pill,
             self.scale,
             self.corner(pill),
             self.style == IslandStyle::Notch,
             self.worn(self.material),
+            self.drop_to_paint(scene),
         );
         let surface = self.painter.create_surface(pill.width, pill.height)?;
         self.painter.draw(&surface, &painting)?;
