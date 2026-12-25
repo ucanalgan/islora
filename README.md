@@ -19,22 +19,31 @@
 
 Islora is a live island at the top of your screen. It shows the music that plays, timers, files on their way and what changes on your computer. When there is nothing to show, it hides.
 
-<img src="assets/screenshots/liquid.png" align="right" width="50%" alt="The open player in liquid glass over a sunset">
-
 #### Liquid glass
 
-The island drops out of the edge of the screen, spreads, and goes back the same way. It is dark behind the text, clears towards the bottom and bends what is behind it at its rim.
+The island drops out of the edge of the screen, spreads, and goes back the same way. It is dark behind the text, clears towards the bottom and bends what is behind it at its rim. The buttons are drops of glass that give way under a press.
 
-- Or keep it plain: black, or frosted glass.
-- Let it float, or attach it to the edge as a notch.
+| | |
+| :---: | :---: |
+| <img src="assets/screenshots/liquid.png" alt="The open player in liquid glass over a sunset, with clear glass buttons"> | <img src="assets/screenshots/liquid_vivid.png" alt="The same player with buttons and rim in the orange of the album cover"> |
+| **Clear** buttons | **Vivid**, here with the colour of the album cover |
 
-**Settings → Appearance → Surface**
+#### Your look
 
-<br clear="right">
+Keep it plain if you like that better. Every surface can float as an island or hang from the edge as a notch.
+
+| | |
+| :---: | :---: |
+| <img src="assets/screenshots/island.png" alt="The small island in black, with a camera bubble beside it"> | <img src="assets/screenshots/glass.png" alt="The small island in frosted glass over coloured shapes"> |
+| **Black** | **Glass**, which is frosted |
+| <img src="assets/screenshots/liquid_island.png" alt="The small island in liquid glass over a sunset, with a camera bubble beside it"> | <img src="assets/screenshots/notch.png" alt="The small island as a black notch at the edge of the screen"> |
+| **Liquid** | Black as a **Notch** |
+
+You find these under **Settings → Appearance**. The colour of the cover is **Album artwork color** under **Settings → Music Player**.
 
 #### What it does
 
-- **Music and video.** Controls any player that reports to Windows, such as Spotify or YouTube in a browser. The colours can follow the album cover.
+- **Music and video.** Controls any player that reports to Windows, such as Spotify or YouTube in a browser. A click on the song takes you to the player, and the colours can follow the album cover.
 - **Files.** Drag them to the top of the screen to keep them at hand, send them to a phone, or convert pictures.
 - **Send to phone.** Scan a code with the phone's camera. No app, no account, and the files stay on your network.
 - **Timers and calendar.** Countdowns, Windows Focus sessions, and your next event from a private calendar link.
@@ -52,7 +61,7 @@ The island drops out of the edge of the screen, spreads, and goes back the same 
 
 <br>
 
-<div align="center"><img src="assets/screenshots/settings.png" width="75%" alt="The appearance page of the settings with a preview of the island"><br>Your look</div>
+<div align="center"><img src="assets/screenshots/settings.png" width="75%" alt="The appearance page of the settings with a preview of the island"><br>Settings</div>
 
 <br>
 
@@ -68,6 +77,7 @@ The island drops out of the edge of the screen, spreads, and goes back the same 
 |---|---|
 | Open the island | Press `Win+Alt+Space`, or rest the pointer on the middle of the top screen edge |
 | Expand or collapse it | Click it |
+| Go to the player | Expand the island and click the cover or the title |
 | Keep, send or convert files | Drag them to the middle of the top screen edge |
 | Open Quick Controls | Expand the island and choose the icon at the upper right |
 | Change settings | Use the tray icon, or run Islora again |
@@ -129,22 +139,31 @@ The binary is `target\release\islora.exe`. `crates/island-core` holds the logic 
 
 Islora, ekranının üstünde duran canlı bir ada. Çalan müziği, zamanlayıcıyı, gönderilen dosyaları ve bilgisayarında değişenleri gösterir. Gösterecek bir şey yoksa gizlenir.
 
-<img src="assets/screenshots/liquid.png" align="right" width="50%" alt="Gün batımının üstünde, sıvı cam görünümünde açık müzik çalar">
-
 #### Sıvı cam
 
-Ada, ekranın kenarından bir damla gibi iner, yayılır ve aynı yoldan geri döner. Yazıların arkasında koyudur, aşağı doğru saydamlaşır ve arkasındaki görüntüyü kenarında büker.
+Ada, ekranın kenarından bir damla gibi iner, yayılır ve aynı yoldan geri döner. Yazıların arkasında koyudur, aşağı doğru saydamlaşır ve arkasındaki görüntüyü kenarında büker. Düğmeler, basınca esneyen cam damlalarıdır.
 
-- Sade seversen siyah ya da buzlu cam seç.
-- İster havada dursun, ister çentik gibi kenara yapışsın.
+| | |
+| :---: | :---: |
+| <img src="assets/screenshots/liquid.png" alt="Gün batımının üstünde, saydam cam düğmelerle sıvı cam müzik çalar"> | <img src="assets/screenshots/liquid_vivid.png" alt="Aynı müzik çalar; düğmeleri ve kenarı albüm kapağının turuncusunda"> |
+| **Berrak** düğmeler | **Canlı**, burada albüm kapağının rengiyle |
 
-**Ayarlar → Görünüm → Tasarım**
+#### Senin görünümün
 
-<br clear="right">
+Sade seversen o da var. Her tasarım ister ada gibi havada durur, ister çentik gibi kenara yapışır.
+
+| | |
+| :---: | :---: |
+| <img src="assets/screenshots/island.png" alt="Siyah küçük ada, yanında kamera baloncuğu"> | <img src="assets/screenshots/glass.png" alt="Renkli şekillerin üstünde buzlu cam küçük ada"> |
+| **Siyah** | **Cam**, buzlu |
+| <img src="assets/screenshots/liquid_island.png" alt="Gün batımının üstünde sıvı cam küçük ada, yanında kamera baloncuğu"> | <img src="assets/screenshots/notch.png" alt="Ekranın kenarında siyah çentik olarak küçük ada"> |
+| **Sıvı** | **Çentik** olarak siyah |
+
+Bunlar **Ayarlar → Görünüm** sayfasında. Kapağın rengi ise **Ayarlar → Müzik Çalar** sayfasındaki **Albüm kapağı rengi**.
 
 #### Ne işe yarar?
 
-- **Müzik ve video.** Spotify ya da tarayıcıdaki YouTube gibi, Windows'a bilgi veren her oynatıcıyı yönetir. Renkler albüm kapağına uyabilir.
+- **Müzik ve video.** Spotify ya da tarayıcıdaki YouTube gibi, Windows'a bilgi veren her oynatıcıyı yönetir. Şarkıya tıklayınca oynatıcıya gidersin; renkler albüm kapağına uyabilir.
 - **Dosyalar.** Ekranın üstüne sürükle: elinin altında tut, telefona gönder ya da resimleri dönüştür.
 - **Telefona gönder.** Kodu telefonun kamerasıyla okut. Uygulama ve hesap gerekmez, dosyalar kendi ağında kalır.
 - **Zamanlayıcı ve takvim.** Geri sayım, Windows odak oturumları ve özel takvim bağlantındaki sıradaki etkinlik.
@@ -153,16 +172,16 @@ Ada, ekranın kenarından bir damla gibi iner, yayılır ve aynı yoldan geri d�
 
 | | |
 | :---: | :---: |
-| <img src="assets/screenshots/music.png" alt="Kapak, ilerleme ve oynatma düğmeleriyle açık müzik çalar"> | <img src="assets/screenshots/drop.png" alt="Adaya sürüklenen iki dosya; raf, telefona gönder ve dönüştür bölmeleri"> |
+| <img src="assets/screenshots/music.png" alt="Kapak, ilerleme ve oynatma düğmeleriyle açık müzik çalar"> | <img src="assets/screenshots/tr/drop.png" alt="Adaya sürüklenen iki dosya; raf, telefona gönder ve dönüştür bölmeleri"> |
 | Müzik ve video | Dosyaları buraya bırak |
-| <img src="assets/screenshots/phone.png" alt="Telefonun iki dosyayı indirmek için okuttuğu kod"> | <img src="assets/screenshots/timer.png" alt="Durdur ve duraklat düğmeleriyle çalışan zamanlayıcı"> |
+| <img src="assets/screenshots/tr/phone.png" alt="Telefonun iki dosyayı indirmek için okuttuğu kod"> | <img src="assets/screenshots/tr/timer.png" alt="Durdur ve duraklat düğmeleriyle çalışan zamanlayıcı"> |
 | Telefona gönder | Zamanlayıcı |
 
-<div align="center"><img src="assets/screenshots/quick_controls.png" width="50%" alt="Wi-Fi, Bluetooth, ses, parlaklık, zamanlayıcı ve takvimle Hızlı Kontroller"><br>Hızlı Kontroller</div>
+<div align="center"><img src="assets/screenshots/tr/quick_controls.png" width="50%" alt="Wi-Fi, Bluetooth, ses, parlaklık, zamanlayıcı ve takvimle Hızlı Kontroller"><br>Hızlı Kontroller</div>
 
 <br>
 
-<div align="center"><img src="assets/screenshots/settings.png" width="75%" alt="Ayarların görünüm sayfası ve adanın önizlemesi"><br>Senin görünümün</div>
+<div align="center"><img src="assets/screenshots/tr/settings.png" width="75%" alt="Ayarların görünüm sayfası ve adanın önizlemesi"><br>Ayarlar</div>
 
 <br>
 
@@ -178,6 +197,7 @@ Ada, ekranın kenarından bir damla gibi iner, yayılır ve aynı yoldan geri d�
 |---|---|
 | Adayı açmak | `Win+Alt+Boşluk`'a bas ya da imleci ekranın üst kenarının ortasında beklet |
 | Büyütmek ya da küçültmek | Adaya tıkla |
+| Oynatıcıya gitmek | Adayı büyüt, kapağa ya da şarkı adına tıkla |
 | Dosya saklamak, göndermek, dönüştürmek | Dosyaları üst kenarın ortasına sürükle |
 | Hızlı Kontroller'i açmak | Adayı büyüt, sağ üstteki simgeyi seç |
 | Ayarları değiştirmek | Bildirim alanındaki simgeyi kullan ya da Islora'yı yeniden çalıştır |
