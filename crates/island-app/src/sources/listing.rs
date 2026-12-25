@@ -34,6 +34,7 @@ pub enum Item {
         size: u64,
     },
     Folder {
+        root: PathBuf,
         name: String,
         entries: Vec<Listed>,
         skipped: usize,
@@ -63,9 +64,10 @@ impl Item {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ListError {
     TooMany,
+    Unreadable(String),
     Stopped,
 }
 
@@ -73,16 +75,19 @@ pub fn list(paths: &[DroppedFile], stop: &AtomicBool) -> Result<Vec<Item>, ListE
     check_stop(stop)?;
     // Reserve file names even when those files come after a folder in the drop.
     let mut names = HashSet::new();
+    let mut counts = Counts::default();
     for file in paths {
         check_stop(stop)?;
-        if !file.is_folder {
+        if file.is_folder {
+            count(&mut counts.folders)?;
+        } else {
+            count(&mut counts.files)?;
             names.insert(file.name().to_lowercase());
         }
     }
 
     let mut items = Vec::with_capacity(paths.len());
     let mut next_suffix = HashMap::new();
-    let mut seen = 0;
     for file in paths {
         check_stop(stop)?;
         let path: PathBuf = Path::new(&file.path).components().collect();
@@ -97,7 +102,7 @@ pub fn list(paths: &[DroppedFile], stop: &AtomicBool) -> Result<Vec<Item>, ListE
                 candidate = format!("{base} ({suffix})");
                 *suffix += 1;
             }
-            items.push(list_folder(path, candidate, &mut seen, stop)?);
+            items.push(list_folder(path, candidate, name, &mut counts, stop)?);
         } else {
             items.push(Item::File {
                 path,
@@ -116,57 +121,83 @@ fn check_stop(stop: &AtomicBool) -> Result<(), ListError> {
     Ok(())
 }
 
+#[derive(Default)]
+struct Counts {
+    files: usize,
+    folders: usize,
+}
+
+fn count(seen: &mut usize) -> Result<(), ListError> {
+    *seen += 1;
+    if *seen > MOST_FILES {
+        return Err(ListError::TooMany);
+    }
+    Ok(())
+}
+
+fn read_folder(path: &Path) -> std::io::Result<(fs::Metadata, fs::ReadDir)> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok((metadata, fs::read_dir(path)?))
+}
+
 fn list_folder(
-    path: PathBuf,
+    root: PathBuf,
     name: String,
-    seen: &mut usize,
+    original_name: &str,
+    counts: &mut Counts,
     stop: &AtomicBool,
 ) -> Result<Item, ListError> {
     let mut entries = Vec::new();
     let mut skipped = 0;
-    let mut pending = vec![(path, name.clone())];
+    let mut pending = vec![(root.clone(), name.clone())];
     while let Some((path, relative)) = pending.pop() {
         check_stop(stop)?;
         if relative.len() > MOST_NAME_BYTES {
             skipped += 1;
             continue;
         }
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            skipped += 1;
-            continue;
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            skipped += 1;
-            continue;
-        }
-        let Ok(children) = fs::read_dir(&path) else {
-            skipped += 1;
-            continue;
+        let (metadata, children) = match read_folder(&path) {
+            Ok(folder) => folder,
+            Err(_) if path == root => return Err(ListError::Unreadable(original_name.to_owned())),
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         };
         for child in children {
             check_stop(stop)?;
-            *seen += 1;
-            if *seen > MOST_FILES {
-                return Err(ListError::TooMany);
-            }
             let Ok(child) = child else {
                 skipped += 1;
                 continue;
             };
-            let child_name = format!("{relative}/{}", child.file_name().to_string_lossy());
-            if child_name.len() > MOST_NAME_BYTES {
-                skipped += 1;
-                continue;
-            }
             let Ok(info) = child.metadata() else {
                 skipped += 1;
                 continue;
             };
             if info.file_type().is_symlink() {
                 skipped += 1;
-            } else if info.is_dir() {
-                pending.push((child.path(), child_name));
+                continue;
+            }
+            let is_folder = info.is_dir();
+            if is_folder {
+                count(&mut counts.folders)?;
             } else if info.is_file() {
+                count(&mut counts.files)?;
+            } else {
+                skipped += 1;
+                continue;
+            }
+            let child_name = format!("{relative}/{}", child.file_name().to_string_lossy());
+            if child_name.len() > MOST_NAME_BYTES {
+                skipped += 1;
+                continue;
+            }
+            if is_folder {
+                pending.push((child.path(), child_name));
+            } else {
                 entries.push(Listed {
                     path: child.path(),
                     name: child_name,
@@ -174,8 +205,6 @@ fn list_folder(
                     modified: info.modified().ok(),
                     is_folder: false,
                 });
-            } else {
-                skipped += 1;
             }
         }
         entries.push(Listed {
@@ -189,6 +218,7 @@ fn list_folder(
     entries.sort_by(|left, right| left.name.cmp(&right.name));
     check_stop(stop)?;
     Ok(Item::Folder {
+        root,
         name,
         entries,
         skipped,
@@ -350,7 +380,70 @@ pub(super) mod tests {
         let stop = AtomicBool::new(false);
         assert!(list(&paths, &stop).is_ok());
         fs::create_dir(second.join("empty")).unwrap();
-        assert_eq!(list(&paths, &stop).unwrap_err(), ListError::TooMany);
+        assert!(list(&paths, &stop).is_ok());
+        assert!(matches!(
+            list(
+                &[paths[0].clone(), dropped(Path::new("direct"), false)],
+                &stop
+            ),
+            Err(ListError::TooMany)
+        ));
+        fs::write(second.join("extra.txt"), []).unwrap();
+        assert!(matches!(list(&paths, &stop), Err(ListError::TooMany)));
+        let folders = vec![dropped(&second, true); MOST_FILES + 1];
+        assert!(matches!(list(&folders, &stop), Err(ListError::TooMany)));
+    }
+
+    pub(in crate::sources) fn junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let result = std::process::Command::new("cmd.exe")
+            .args(["/d", "/v:off", "/c"])
+            .raw_arg(r#"mklink /J "%ISLORA_TEST_LINK%" "%ISLORA_TEST_TARGET%""#)
+            .env("ISLORA_TEST_LINK", link)
+            .env("ISLORA_TEST_TARGET", target)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    #[test]
+    fn missing_dropped_root_is_unreadable() {
+        let dir = TempDir::new();
+        let error = list(
+            &[dropped(&dir.0.join("missing"), true)],
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error, ListError::Unreadable("missing".into()));
+    }
+
+    #[test]
+    fn direct_files_count_towards_the_listing_limit() {
+        let paths = vec![dropped(Path::new("file.txt"), false); MOST_FILES + 1];
+        let stop = AtomicBool::new(false);
+        assert!(list(&paths[..MOST_FILES], &stop).is_ok());
+        assert!(matches!(list(&paths, &stop), Err(ListError::TooMany)));
+    }
+
+    #[test]
+    fn file_symlinks_and_directory_junctions_are_never_listed() {
+        let dir = TempDir::new();
+        let root = dir.0.join("root");
+        let target = dir.0.join("target");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&target).unwrap();
+        let secret = target.join("secret");
+        fs::write(&secret, b"secret").unwrap();
+        junction(&root.join("junction"), &target);
+        let file_link = match std::os::windows::fs::symlink_file(&secret, root.join("file-link")) {
+            Ok(()) => true,
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 1314)) => false,
+            Err(error) => panic!("{error}"),
+        };
+        let items = list(&[dropped(&root, true)], &AtomicBool::new(false)).unwrap();
+        assert!(matches!(&items[..], [Item::Folder { entries, skipped, .. }]
+            if entries.len() == 1 && *skipped == 1 + usize::from(file_link)));
     }
 
     #[test]
@@ -380,7 +473,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn links_are_skipped_inside_a_folder_and_as_a_drop() {
+    fn linked_drop_is_unreadable() {
         let dir = TempDir::new();
         let root = dir.0.join("root");
         let target = dir.0.join("target");
@@ -388,26 +481,15 @@ pub(super) mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("secret"), b"abc").unwrap();
         let link = root.join("link");
-        match std::os::windows::fs::symlink_dir(&target, &link) {
-            Ok(()) => {}
-            Err(error)
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    || error.raw_os_error() == Some(1314) =>
-            {
-                return;
-            }
-            Err(error) => panic!("{error}"),
-        }
-        let items = list(
-            &[dropped(&root, true), dropped(&link, true)],
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        junction(&link, &target);
+        let stop = AtomicBool::new(false);
+        let items = list(&[dropped(&root, true)], &stop).unwrap();
         assert!(
             matches!(&items[0], Item::Folder { entries, skipped: 1, .. } if entries.len() == 1)
         );
-        assert!(
-            matches!(&items[1], Item::Folder { entries, skipped: 1, .. } if entries.is_empty())
+        assert_eq!(
+            list(&[dropped(&link, true)], &stop).unwrap_err(),
+            ListError::Unreadable("link".into()),
         );
     }
 }

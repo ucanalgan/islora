@@ -93,7 +93,7 @@ use crate::sources::focus::{self, FocusWatch, MSG_FOCUS, MSG_FOCUS_REFUSED};
 use crate::sources::fullscreen::{self, MSG_APPBAR, MSG_FRONT_CHANGED, MSG_WINDOW_DRAG, Presence};
 use crate::sources::imaging::{Imaging, MSG_IMAGING, Made};
 use crate::sources::keys::KeyEvent;
-use crate::sources::listing::{Item, ListError, Listing, MSG_LISTED};
+use crate::sources::listing::{Item, ListError, Listing, MOST_FILES, MSG_LISTED};
 use crate::sources::media::{MSG_MEDIA, MediaEvent, MediaSource};
 use crate::sources::notifications::{
     self, Health as NotificationHealth, MSG_NOTIFICATIONS, NotificationSource,
@@ -103,7 +103,7 @@ use crate::sources::power::{self, PowerEvent, PowerWatch};
 use crate::sources::privacy::{CameraWatch, MSG_CAMERA};
 use crate::sources::quick_brightness::{MSG_QUICK_BRIGHTNESS, QuickBrightness};
 use crate::sources::quick_radios::{MSG_QUICK_RADIOS, QuickRadios, RadioTarget, RadioUpdate};
-use crate::sources::sharing::{self, LocalNetwork, MSG_SHARING, Sharing, SharingEvent};
+use crate::sources::sharing::{self, Kept, LocalNetwork, MSG_SHARING, Sharing, SharingEvent};
 use crate::sources::update;
 use crate::sources::{
     EarEvent, IndicatorSink, MSG_EAR_CHANGED, MSG_INDICATOR, MSG_NETWORK_CHANGED, clipboard, keys,
@@ -134,6 +134,9 @@ const TIMER_UPDATE_CHECK: usize = 17;
 /// Looks again for a result that arrived while the app was busy.
 const TIMER_UPDATE_RESULT: usize = 18;
 const TIMER_DROP_PRESS: usize = 19;
+const TIMER_LISTED_RESULT: usize = 20;
+const TIMER_SHARING_RESULT: usize = 21;
+const PHONE_RESULT_RETRY_MS: u32 = 50;
 const DROP_PRESS_MIN_MS: Millis = 120;
 const DROP_PRESS_MAX_MS: Millis = 400;
 /// The first look for a new version waits for startup to settle.
@@ -561,7 +564,7 @@ struct App {
     firewall_ticket: usize,
     shared_items: Option<Arc<Vec<Item>>>,
     /// Completed items to carry over when the server is down.
-    shared_finished: Vec<bool>,
+    shared_kept: Option<Kept>,
     imaging: Imaging,
     media_session: Option<u64>,
     media_snapshot: Option<MediaSnapshot>,
@@ -869,7 +872,7 @@ pub fn run() -> Result<()> {
         waiting_for_wifi: false,
         firewall_ticket: 0,
         shared_items: None,
-        shared_finished: Vec::new(),
+        shared_kept: None,
         imaging: Imaging::new(island_window),
         media_session: None,
         media_snapshot: None,
@@ -1068,6 +1071,19 @@ impl App {
     /// its next deadline. This is the only path that changes what is shown.
     fn refresh(&mut self) {
         let now = self.now();
+        if let Some(Stage::Waiting { until }) = self.island.transfer_stage()
+            && until <= now
+            && let Some(server) = &self.sharing
+        {
+            // The server owns the deadline while it can accept downloads.
+            if let Some(sent) = server.active_progress() {
+                self.island.transfer_total(server.total());
+                self.island.transfer_progress(sent);
+            } else {
+                self.island
+                    .transfer_paused(now, server.keep().finished_count());
+            }
+        }
         let mut frame = self.island.frame(now);
         if self.island.take_transfer_timeout() {
             self.phone_code_timed_out();
@@ -1354,6 +1370,14 @@ impl App {
             TIMER_UPDATE_RESULT => {
                 self.cancel_timer(TIMER_UPDATE_RESULT);
                 self.on_update();
+            }
+            TIMER_LISTED_RESULT => {
+                self.cancel_timer(TIMER_LISTED_RESULT);
+                self.on_listed();
+            }
+            TIMER_SHARING_RESULT => {
+                self.cancel_timer(TIMER_SHARING_RESULT);
+                self.on_sharing();
             }
             _ => {}
         }
@@ -4781,21 +4805,21 @@ impl App {
         // One send at a time, including any folder still being read.
         self.clear_phone_send();
         let preparing = files.iter().any(|file| file.is_folder);
-        self.begin_transfer(&files, placeholder, "Islora".into(), preparing);
         if preparing {
+            self.begin_transfer(&files, placeholder, "Islora".into(), true);
             self.listing = Some((Listing::start(self.island_window, files), false));
         } else {
-            self.shared_items = Some(Arc::new(
-                files
-                    .iter()
-                    .map(|file| Item::File {
-                        path: Path::new(&file.path).components().collect(),
-                        name: file.name().to_owned(),
-                        size: file.size,
-                    })
-                    .collect(),
-            ));
-            self.start_initial_sharing(false);
+            match plain_phone_items(&files) {
+                Ok(items) => {
+                    self.begin_transfer(&files, placeholder, "Islora".into(), false);
+                    self.shared_items = Some(Arc::new(items));
+                    self.start_initial_sharing(false);
+                }
+                Err(error) => {
+                    self.island.cancel_transfer();
+                    self.phone_send_failed(listing_error(self.language, &error));
+                }
+            }
         }
     }
 
@@ -4805,7 +4829,7 @@ impl App {
         self.direct = None;
         self.waiting_for_wifi = false;
         self.shared_items = None;
-        self.shared_finished.clear();
+        self.shared_kept = None;
     }
 
     fn on_listed(&mut self) {
@@ -4821,7 +4845,7 @@ impl App {
             Ok(items) => items,
             Err(error) => {
                 self.island.cancel_transfer();
-                self.phone_send_failed(listing_error(self.language, error));
+                self.phone_send_failed(listing_error(self.language, &error));
                 self.refresh();
                 return;
             }
@@ -4833,24 +4857,10 @@ impl App {
             _ => format!("{count} {}", tf(self.language, "items", "\u{f6}\u{11f}e")),
         };
         let summary = format!("{name} \u{b7} {}", format_size(total, self.language));
-        let skipped = items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Folder { skipped, .. } => Some(*skipped),
-                Item::File { .. } => None,
-            })
-            .sum();
         self.shared_items = Some(Arc::new(items));
         self.island
             .transfer_listed(self.now(), name, summary, total, count);
         self.start_initial_sharing(direct);
-        if skipped > 0 && self.island.transfer_stage().is_some() {
-            self.raise_notice(
-                &skipped_phone_files(self.language, skipped),
-                "",
-                Icon::Warning,
-            );
-        }
         self.refresh();
     }
 
@@ -4873,26 +4883,17 @@ impl App {
         }
     }
 
-    fn finished_phone_items(&self) -> Vec<bool> {
-        if let Some(server) = &self.sharing {
-            return server.finished();
-        }
-        let mut finished = self.shared_finished.clone();
-        if let Some(items) = &self.shared_items {
-            finished.resize(items.len(), false);
-        }
-        finished
+    fn kept_phone_send(&self) -> Option<Kept> {
+        self.sharing
+            .as_ref()
+            .map(Sharing::keep)
+            .or_else(|| self.shared_kept.clone())
     }
 
     fn phone_server(&self, address: Ipv4Addr, label: &str) -> Option<(Sharing, QrMatrix)> {
         let items = self.shared_items.as_ref()?.clone();
-        let server = Sharing::start(
-            self.island_window,
-            items,
-            address,
-            self.finished_phone_items(),
-        )
-        .ok()?;
+        let server =
+            Sharing::start(self.island_window, items, address, self.kept_phone_send()).ok()?;
         let code = QrMatrix::encode(&server.url)?;
         if address.is_loopback() || prints_address() {
             eprintln!("{label} listening on {}", server.endpoint());
@@ -4902,7 +4903,7 @@ impl App {
 
     fn install_phone_server(&mut self, server: Sharing, profile: Option<u32>) {
         self.sharing = Some(server);
-        self.shared_finished.clear();
+        self.shared_kept = None;
         self.waiting_for_wifi = false;
         self.island.transfer_warning(None);
         self.island.transfer_offline(false);
@@ -4916,8 +4917,8 @@ impl App {
         let Some((server, code)) = self.phone_server(network.address, "sharing") else {
             return false;
         };
-        if self.sharing.is_some() {
-            self.pause_replaced_phone_server(&server);
+        if !self.pause_replaced_phone_server(&server) {
+            return true;
         }
         self.island
             .transfer_new_code(self.now(), code, sharing::describe(network));
@@ -4957,6 +4958,19 @@ impl App {
         };
         let network = sharing::local_network();
         let change = network_change(current, network.as_ref().map(|network| network.address));
+        if change == NetworkChange::None {
+            return false;
+        }
+        if let Some(server) = &self.sharing {
+            if !server.retire() {
+                return false;
+            }
+            // A request may have finished while the network was being checked.
+            self.read_sharing_events();
+            if !matches!(self.island.transfer_stage(), Some(Stage::Waiting { .. })) {
+                return true;
+            }
+        }
         match (change, network) {
             (NetworkChange::NewCode, Some(network)) => {
                 if !self.serve_computer_network(&network) {
@@ -4975,9 +4989,10 @@ impl App {
 
     fn phone_send_offline(&mut self) {
         if let Some(server) = self.sharing.take() {
-            self.shared_finished = server.finished();
-            let finished = self.shared_finished.iter().filter(|&&done| done).count();
-            self.island.transfer_paused(self.now(), finished);
+            let kept = server.keep();
+            self.island
+                .transfer_paused(self.now(), kept.finished_count());
+            self.shared_kept = Some(kept);
         }
         self.island.transfer_offline(true);
         self.waiting_for_wifi = true;
@@ -4996,7 +5011,10 @@ impl App {
     }
 
     fn phone_code_timed_out(&mut self) {
-        let detail = transfer_timeout_detail(self.language, &self.finished_phone_items());
+        let (sent, count) = self
+            .kept_phone_send()
+            .map_or((0, 0), |kept| (kept.finished_count(), kept.count()));
+        let detail = transfer_timeout_detail(self.language, sent, count);
         self.island.cancel_transfer();
         self.clear_phone_send();
         self.raise_notice(
@@ -5101,7 +5119,9 @@ impl App {
         if let (Some(join), Some((server, download))) =
             (join, self.phone_server(address, "direct sharing"))
         {
-            self.pause_replaced_phone_server(&server);
+            if !self.pause_replaced_phone_server(&server) {
+                return;
+            }
             self.island
                 .transfer_direct_ready(self.now(), join, network, download);
             self.install_phone_server(server, Some(sharing::profile_at(address)));
@@ -5112,7 +5132,10 @@ impl App {
 
     fn serve_hotspot(&mut self, address: Ipv4Addr) {
         if let Some((server, download)) = self.phone_server(address, "hotspot sharing") {
-            self.pause_replaced_phone_server(&server);
+            if !self.pause_replaced_phone_server(&server) {
+                self.refresh();
+                return;
+            }
             self.island.transfer_hotspot(
                 download,
                 tf(self.language, "Mobile hotspot", "Mobil etkin nokta").into(),
@@ -5135,9 +5158,17 @@ impl App {
         self.refresh();
     }
 
-    fn pause_replaced_phone_server(&mut self, server: &Sharing) {
-        let finished = server.finished().into_iter().filter(|&done| done).count();
-        self.island.transfer_paused(self.now(), finished);
+    fn pause_replaced_phone_server(&mut self, server: &Sharing) -> bool {
+        if let Some(previous) = &self.sharing {
+            previous.close();
+            self.read_sharing_events();
+            if self.sharing.is_none() {
+                return false;
+            }
+            let finished = server.keep().finished_count();
+            self.island.transfer_paused(self.now(), finished);
+        }
+        true
     }
 
     /// Wi-Fi is off. With a network of the computer's still there, its code
@@ -5179,8 +5210,18 @@ impl App {
     }
 
     fn on_sharing(&mut self) {
-        let Some(events) = self.sharing.as_ref().map(Sharing::events) else {
+        if self.sharing.is_none() {
             return;
+        }
+        if self.read_sharing_events() {
+            self.update_phone_network();
+        }
+        self.refresh();
+    }
+
+    fn read_sharing_events(&mut self) -> bool {
+        let Some(events) = self.sharing.as_ref().map(Sharing::events) else {
+            return false;
         };
         let now = self.now();
         let mut paused = false;
@@ -5227,10 +5268,7 @@ impl App {
                 ),
             }
         }
-        if paused {
-            self.update_phone_network();
-        }
-        self.refresh();
+        paused
     }
 
     fn start_convert(&mut self, target: Target) {
@@ -6944,9 +6982,24 @@ fn connection_failed(lang: Language) -> &'static str {
     )
 }
 
-fn listing_error(lang: Language, error: ListError) -> &'static str {
+fn plain_phone_items(files: &[DroppedFile]) -> std::result::Result<Vec<Item>, ListError> {
+    if files.len() > MOST_FILES {
+        return Err(ListError::TooMany);
+    }
+    Ok(files
+        .iter()
+        .map(|file| Item::File {
+            path: Path::new(&file.path).components().collect(),
+            name: file.name().to_owned(),
+            size: file.size,
+        })
+        .collect())
+}
+
+fn listing_error(lang: Language, error: &ListError) -> &str {
     match error {
         ListError::TooMany => tf(lang, "More than 20,000 files", "20.000'den fazla dosya var"),
+        ListError::Unreadable(name) => name,
         ListError::Stopped => tf(
             lang,
             "Couldn't list the folder",
@@ -6962,8 +7015,7 @@ fn skipped_phone_files(lang: Language, count: usize) -> String {
     )
 }
 
-fn transfer_timeout_detail(lang: Language, finished: &[bool]) -> String {
-    let sent = finished.iter().filter(|&&done| done).count();
+fn transfer_timeout_detail(lang: Language, sent: usize, count: usize) -> String {
     if sent == 0 {
         tf(
             lang,
@@ -6972,11 +7024,7 @@ fn transfer_timeout_detail(lang: Language, finished: &[bool]) -> String {
         )
         .into()
     } else {
-        format!(
-            "{sent}/{} {}",
-            finished.len(),
-            tf(lang, "sent", "g\u{f6}nderildi")
-        )
+        format!("{sent}/{count} {}", tf(lang, "sent", "g\u{f6}nderildi"))
     }
 }
 
@@ -7449,10 +7497,21 @@ unsafe extern "system" fn island_proc(
             with_app(App::on_pointer_left);
         }
         MSG_SHARING => {
-            with_app(App::on_sharing);
+            if with_app(App::on_sharing).is_none() {
+                unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        TIMER_SHARING_RESULT,
+                        PHONE_RESULT_RETRY_MS,
+                        None,
+                    )
+                };
+            }
         }
         MSG_LISTED => {
-            with_app(App::on_listed);
+            if with_app(App::on_listed).is_none() {
+                unsafe { SetTimer(Some(hwnd), TIMER_LISTED_RESULT, PHONE_RESULT_RETRY_MS, None) };
+            }
         }
         MSG_IMAGING => {
             with_app(App::on_imaging);
@@ -7973,12 +8032,36 @@ mod tests {
                 "Klas\u{f6}r listelenemedi",
             ),
         ] {
-            assert_eq!(transfer_timeout_detail(lang, &[false, false, false]), none);
-            assert_eq!(transfer_timeout_detail(lang, &[true, false, false]), some);
+            assert_eq!(transfer_timeout_detail(lang, 0, 3), none);
+            assert_eq!(transfer_timeout_detail(lang, 1, 3), some);
             assert_eq!(skipped_phone_files(lang, 2), skipped);
-            assert_eq!(listing_error(lang, ListError::TooMany), too_many);
-            assert_eq!(listing_error(lang, ListError::Stopped), listing_failed);
+            assert_eq!(listing_error(lang, &ListError::TooMany), too_many);
+            assert_eq!(listing_error(lang, &ListError::Stopped), listing_failed);
         }
+    }
+
+    #[test]
+    fn plain_phone_drop_enforces_the_file_limit() {
+        let files = vec![
+            DroppedFile {
+                path: "a.txt".into(),
+                size: 1,
+                is_folder: false
+            };
+            MOST_FILES + 1
+        ];
+        assert_eq!(
+            plain_phone_items(&files[..MOST_FILES]).unwrap().len(),
+            MOST_FILES
+        );
+        assert!(matches!(plain_phone_items(&files), Err(ListError::TooMany)));
+    }
+
+    #[test]
+    fn unreadable_phone_folder_uses_its_name_as_detail() {
+        let error = ListError::Unreadable("Docs".into());
+        assert_eq!(listing_error(Language::English, &error), "Docs");
+        assert_eq!(listing_error(Language::Turkish, &error), "Docs");
     }
 
     #[test]

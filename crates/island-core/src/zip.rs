@@ -114,6 +114,12 @@ impl Plan {
         for entry in &mut entries {
             entry.name = clean_name(&entry.name);
             if entry.is_folder {
+                names.insert(entry.name.to_lowercase());
+            }
+        }
+
+        for entry in &mut entries {
+            if entry.is_folder {
                 entry.name.push('/');
                 entry.size = 0;
             } else {
@@ -694,7 +700,7 @@ mod tests {
                 "file",
                 "c___",
                 "nested/folder/",
-                "nested/folder",
+                "nested/folder (2)",
                 "X (2)",
                 "a/report (2).txt",
                 "a/report.TXT",
@@ -704,6 +710,21 @@ mod tests {
                 "\u{e9} (2).txt",
             ]
         );
+    }
+
+    #[test]
+    fn duplicate_file_suffix_avoids_a_later_folder() {
+        let plan = Plan::new(vec![
+            entry("a.txt", 0, false),
+            entry("a.txt", 0, false),
+            entry("A (2).txt", 0, true),
+        ]);
+        let names: Vec<_> = plan
+            .entries()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["a.txt", "a (3).txt", "A (2).txt/"]);
     }
 
     #[test]

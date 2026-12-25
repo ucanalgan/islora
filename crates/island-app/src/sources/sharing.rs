@@ -3,10 +3,12 @@
 //! the Wi-Fi or Ethernet adapter, answers only under a one-time token, and
 //! stops once the files are down or nobody came for them.
 
-use std::fs::{File, Metadata};
+use std::collections::HashSet;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::windows::io::AsRawSocket;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, AsRawSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -21,13 +23,18 @@ use island_core::transfer::WAIT_MS;
 use island_core::zip::{self, Crc32, DosTime};
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Networking::{HostName, HostNameType};
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, SYSTEMTIME, WPARAM};
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::Networking::NetworkListManager::{
     INetworkConnection, INetworkListManager, NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED,
     NLM_NETWORK_CATEGORY_PRIVATE, NetworkListManager,
 };
 use windows::Win32::Networking::WinSock::{POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_OPENED,
+    GetFinalPathNameByHandleW,
+};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::Time::FileTimeToSystemTime;
@@ -202,8 +209,8 @@ pub enum SharingEvent {
 
 #[derive(PartialEq, Eq)]
 enum Content {
-    File(Option<SystemTime>),
-    Folder(Vec<(usize, u64, Option<SystemTime>)>),
+    File(u64),
+    Folder(Vec<(usize, u64, u64)>),
 }
 
 struct ItemProgress {
@@ -212,25 +219,80 @@ struct ItemProgress {
     content: Option<Content>,
     revision: u64,
     finished: bool,
-    reported_skipped: bool,
 }
 
-struct Progress {
+struct ItemStates {
     items: Vec<ItemProgress>,
     total: u128,
     covered: u128,
+    reported_gone: HashSet<String>,
+    reported_skipped: bool,
+    done_reported: bool,
+}
+
+impl ItemStates {
+    fn finished_count(&self) -> usize {
+        self.items.iter().filter(|item| item.finished).count()
+    }
+}
+
+#[derive(Clone)]
+pub struct Kept {
+    offered: Arc<Vec<Item>>,
+    states: Arc<Mutex<ItemStates>>,
+}
+
+impl Kept {
+    fn new(offered: Arc<Vec<Item>>) -> Self {
+        let items: Vec<_> = offered
+            .iter()
+            .map(|item| ItemProgress {
+                coverage: Coverage::new(item.size()),
+                size: item.size(),
+                content: None,
+                revision: 0,
+                finished: false,
+            })
+            .collect();
+        let total = items.iter().map(|item| u128::from(item.size)).sum();
+        Self {
+            offered,
+            states: Arc::new(Mutex::new(ItemStates {
+                items,
+                total,
+                covered: 0,
+                reported_gone: HashSet::new(),
+                reported_skipped: false,
+                done_reported: false,
+            })),
+        }
+    }
+
+    // Take the server's progress lock first when both locks are needed.
+    fn states(&self) -> MutexGuard<'_, ItemStates> {
+        self.states.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn finished_count(&self) -> usize {
+        self.states().finished_count()
+    }
+
+    pub fn count(&self) -> usize {
+        self.offered.len()
+    }
+}
+
+struct Progress {
     downloads: usize,
     connections: usize,
     /// When the server gives up, unless a download is under way.
     deadline: Option<Instant>,
     reported_percent: u128,
-    download_reported: bool,
-    done_reported: bool,
 }
 
 struct Shared {
     token: String,
-    items: Arc<Vec<Item>>,
+    kept: Kept,
     stop: AtomicBool,
     /// A phone got through, which is told once.
     visited: AtomicBool,
@@ -241,52 +303,17 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(
-        window: HWND,
-        token: String,
-        items: Arc<Vec<Item>>,
-        finished: Vec<bool>,
-        events: Sender<SharingEvent>,
-    ) -> Self {
-        let states: Vec<_> = items
-            .iter()
-            .zip(finished.into_iter().chain(std::iter::repeat(false)))
-            .map(|(item, finished)| {
-                let size = item.size();
-                let mut coverage = Coverage::new(size);
-                if finished {
-                    coverage.add(0, size);
-                }
-                ItemProgress {
-                    coverage,
-                    size,
-                    content: None,
-                    revision: 0,
-                    finished,
-                    reported_skipped: false,
-                }
-            })
-            .collect();
-        let total = states.iter().map(|item| u128::from(item.size)).sum();
-        let covered = states
-            .iter()
-            .map(|item| u128::from(item.coverage.covered()))
-            .sum();
+    fn new(window: HWND, token: String, kept: Kept, events: Sender<SharingEvent>) -> Self {
         Self {
             token,
-            items,
+            kept,
             stop: AtomicBool::new(false),
             visited: AtomicBool::new(false),
             progress: Mutex::new(Progress {
-                total,
-                covered,
-                items: states,
                 downloads: 0,
                 connections: 0,
                 deadline: Some(Instant::now() + Duration::from_millis(WAIT_MS)),
                 reported_percent: 0,
-                download_reported: false,
-                done_reported: false,
             }),
             wake: Condvar::new(),
             window: window.0 as isize,
@@ -312,13 +339,20 @@ impl Shared {
         }
     }
 
-    fn report_progress(&self, progress: &mut Progress, always: bool) {
-        let percent = (progress.covered * 100)
-            .checked_div(progress.total)
+    fn report_progress(&self, progress: &mut Progress, states: &ItemStates, always: bool) {
+        let percent = (states.covered * 100)
+            .checked_div(states.total)
             .unwrap_or(100);
         if always || percent != progress.reported_percent {
             progress.reported_percent = percent;
-            self.report(SharingEvent::Progress(reported_bytes(progress.covered)));
+            self.report(SharingEvent::Progress(reported_bytes(states.covered)));
+        }
+    }
+
+    fn report_gone(&self, name: &str) {
+        let _progress = self.progress();
+        if !self.stopped() && self.kept.states().reported_gone.insert(name.to_owned()) {
+            self.report(SharingEvent::Gone(name.to_owned()));
         }
     }
 
@@ -350,15 +384,25 @@ impl Sharing {
         window: HWND,
         items: Arc<Vec<Item>>,
         address: Ipv4Addr,
-        finished: Vec<bool>,
+        kept: Option<Kept>,
     ) -> io::Result<Self> {
+        let kept = match kept {
+            Some(kept) if Arc::ptr_eq(&kept.offered, &items) => kept,
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "send items changed",
+                ));
+            }
+            None => Kept::new(items),
+        };
         let listener = TcpListener::bind((address, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let token = http::token(&random_bytes()?);
         let url = format!("http://{}:{}/{token}", address.ip(), address.port());
         let (sender, events) = channel();
-        let shared = Arc::new(Shared::new(window, token, items, finished, sender));
+        let shared = Arc::new(Shared::new(window, token, kept, sender));
         let accepting = shared.clone();
         Builder::new().spawn(move || accept(listener, accepting))?;
         let watching = shared.clone();
@@ -378,18 +422,32 @@ impl Sharing {
         self.events.try_iter().collect()
     }
 
-    pub fn finished(&self) -> Vec<bool> {
-        self.shared
-            .progress()
-            .items
-            .iter()
-            .map(|item| item.finished)
-            .collect()
+    pub fn keep(&self) -> Kept {
+        self.shared.kept.clone()
+    }
+
+    pub fn retire(&self) -> bool {
+        let progress = self.shared.progress();
+        if progress.downloads != 0 {
+            return false;
+        }
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.wake.notify_all();
+        true
+    }
+
+    pub fn close(&self) {
+        stop(&self.shared);
+    }
+
+    pub fn active_progress(&self) -> Option<u64> {
+        let progress = self.shared.progress();
+        (progress.downloads != 0).then(|| reported_bytes(self.shared.kept.states().covered))
     }
 
     /// The current total may change once the server opens the files.
     pub fn total(&self) -> u64 {
-        reported_bytes(self.shared.progress().total)
+        reported_bytes(self.shared.kept.states().total)
     }
 
     /// The bound IP and port, safe for diagnostics (contains no secret token).
@@ -400,7 +458,7 @@ impl Sharing {
 
 impl Drop for Sharing {
     fn drop(&mut self) {
-        stop(&self.shared);
+        self.close();
     }
 }
 
@@ -567,20 +625,22 @@ fn respond(stream: &mut impl Write, shared: &Shared, head: &str) -> io::Result<(
     if request.method == Method::Other {
         return answer(stream, 405, "text/plain", &[], request.method, b"");
     }
-    match http::route(&request.path, &shared.token, shared.items.len()) {
+    match http::route(&request.path, &shared.token, shared.kept.count()) {
         Route::NotFound => answer(stream, 404, "text/plain", &[], request.method, b""),
         Route::Page => {
-            if !shared.visited.swap(true, Ordering::Relaxed) {
+            if request.method != Method::Head && !shared.visited.swap(true, Ordering::Relaxed) {
                 shared.report(SharingEvent::Visited);
             }
             let sizes: Vec<_> = shared
-                .progress()
+                .kept
+                .states()
                 .items
                 .iter()
                 .map(|item| item.size)
                 .collect();
             let listed: Vec<_> = shared
-                .items
+                .kept
+                .offered
                 .iter()
                 .zip(sizes)
                 .map(|(item, size)| http::Offered {
@@ -592,7 +652,7 @@ fn respond(stream: &mut impl Write, shared: &Shared, head: &str) -> io::Result<(
             let page = http::page(&shared.token, &listed, crate::i18n::current());
             html_answer(stream, 200, request.method, &page)
         }
-        Route::File(index) => match &shared.items[index] {
+        Route::File(index) => match &shared.kept.offered[index] {
             Item::File { path, name, .. } => send_file(stream, shared, index, path, name, &request),
             Item::Folder { name, .. } => send_zip(
                 stream,
@@ -605,7 +665,7 @@ fn respond(stream: &mut impl Write, shared: &Shared, head: &str) -> io::Result<(
         Route::All => send_zip(
             stream,
             shared,
-            0..shared.items.len(),
+            0..shared.kept.count(),
             "Islora.zip",
             request.method,
         ),
@@ -645,7 +705,7 @@ fn html_answer(stream: &mut impl Write, status: u16, method: Method, page: &str)
 
 fn gone(stream: &mut impl Write, shared: &Shared, method: Method, name: &str) -> io::Result<()> {
     if method != Method::Head {
-        shared.report(SharingEvent::Gone(name.to_owned()));
+        shared.report_gone(name);
     }
     html_answer(
         stream,
@@ -709,8 +769,8 @@ fn send_file(
         return gone(stream, shared, request.method, name);
     };
     let size = metadata.len();
-    let modified = metadata.modified().ok();
-    let etag = http::etag(size, modified.and_then(modified_ticks).unwrap_or(0));
+    let modified = metadata.last_write_time();
+    let etag = http::etag(size, modified);
     let range = http::resumable(request.range.as_deref(), request.if_range.as_deref(), &etag);
     let (status, first, length) = match http::parse_range(range, size) {
         Span::Whole => (200, 0, size),
@@ -750,7 +810,7 @@ fn send_file(
         content: Content::File(modified),
         restart: whole,
         skipped: 0,
-    }])[0];
+    }])?[0];
     stream.write_all(head.as_bytes())?;
 
     let _awake = Awake::new();
@@ -758,7 +818,7 @@ fn send_file(
         .seek(io::SeekFrom::Start(first))
         .inspect_err(|_| download.source_lost(name))?;
     let mut buffer = vec![0_u8; CHUNK];
-    let next = copy_payload(
+    copy_payload(
         stream,
         &download,
         Payload {
@@ -772,9 +832,17 @@ fn send_file(
         None,
     )?;
     stream.flush()?;
-    if next == size {
-        download.finish(ticket, whole);
+    let current = source
+        .metadata()
+        .inspect_err(|_| download.source_lost(name))?;
+    if current.len() != size || current.last_write_time() != modified {
+        download.source_lost(name);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "download source changed",
+        ));
     }
+    download.finish(ticket, whole);
     Ok(())
 }
 
@@ -783,12 +851,68 @@ struct ZipSource<'a> {
     name: &'a str,
     offer: usize,
     first: u64,
+    modified: u64,
 }
 
 struct Archive<'a> {
     plan: zip::Plan,
     sources: Vec<Option<ZipSource<'a>>>,
     offers: Vec<Offer>,
+    roots: Vec<Option<Vec<u16>>>,
+}
+
+fn final_path(file: &File) -> io::Result<Vec<u16>> {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut path = vec![0; 260];
+    loop {
+        // The opened name avoids extra permission checks on SMB ancestors.
+        let len =
+            unsafe { GetFinalPathNameByHandleW(handle, &mut path, FILE_NAME_OPENED) } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < path.len() {
+            path.truncate(len);
+            return Ok(path);
+        }
+        if len > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "final path too long",
+            ));
+        }
+        path.resize(len + 1, 0);
+    }
+}
+
+fn folder_path(root: &Path) -> io::Result<Vec<u16>> {
+    let folder = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(root)?;
+    let metadata = folder.metadata()?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut path = final_path(&folder)?;
+    if path.last() == Some(&u16::from(b'\\')) {
+        path.pop();
+    }
+    Ok(path)
+}
+
+fn check_folder_file(file: &File, root: &[u16]) -> io::Result<()> {
+    let path = final_path(file)?;
+    if path.get(root.len()) == Some(&u16::from(b'\\'))
+        && unsafe { CompareStringOrdinal(root, &path[..root.len()], true) } == CSTR_EQUAL
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ZIP source left the dropped folder",
+        ))
+    }
 }
 
 fn zip_entry(name: &str, size: u64, modified: Option<SystemTime>, is_folder: bool) -> zip::Entry {
@@ -808,29 +932,35 @@ impl<'a> Archive<'a> {
         let mut offers = Vec::new();
         let mut entries = Vec::new();
         let mut sources = Vec::new();
+        let mut roots = Vec::new();
         for index in indices {
             shared.check_running()?;
             let offer = offers.len();
-            let (size, content, skipped) = match &shared.items[index] {
+            let (size, content, skipped, root) = match &shared.kept.offered[index] {
                 Item::File { path, name, .. } => {
                     let Ok((_, info)) = open_file(path) else {
                         return Ok(Err(name));
                     };
-                    let modified = info.modified().ok();
-                    entries.push(zip_entry(name, info.len(), modified, false));
+                    let modified = info.last_write_time();
+                    entries.push(zip_entry(name, info.len(), info.modified().ok(), false));
                     sources.push(Some(ZipSource {
                         path,
                         name,
                         offer,
                         first: 0,
+                        modified,
                     }));
-                    (info.len(), Content::File(modified), 0)
+                    (info.len(), Content::File(modified), 0, None)
                 }
                 Item::Folder {
-                    entries: listed, ..
+                    root,
+                    entries: listed,
+                    skipped,
+                    ..
                 } => {
+                    let root = folder_path(root).ok();
                     let mut size = 0_u64;
-                    let mut skipped = 0;
+                    let mut skipped = *skipped;
                     let mut files = Vec::new();
                     for (position, entry) in listed.iter().enumerate() {
                         shared.check_running()?;
@@ -839,24 +969,35 @@ impl<'a> Archive<'a> {
                             sources.push(None);
                             continue;
                         }
-                        let Ok((_, info)) = open_file(&entry.path) else {
+                        let Some(info) = root.as_deref().and_then(|root| {
+                            let (file, info) = open_file(&entry.path).ok()?;
+                            check_folder_file(&file, root).ok()?;
+                            Some(info)
+                        }) else {
                             skipped += 1;
                             continue;
                         };
-                        let modified = info.modified().ok();
+                        let modified = info.last_write_time();
                         sources.push(Some(ZipSource {
                             path: &entry.path,
                             name: &entry.name,
                             offer,
                             first: size,
+                            modified,
                         }));
                         size = size.checked_add(info.len()).ok_or_else(zip_too_large)?;
                         files.push((position, info.len(), modified));
-                        entries.push(zip_entry(&entry.name, info.len(), modified, false));
+                        entries.push(zip_entry(
+                            &entry.name,
+                            info.len(),
+                            info.modified().ok(),
+                            false,
+                        ));
                     }
-                    (size, Content::Folder(files), skipped)
+                    (size, Content::Folder(files), skipped, root)
                 }
             };
+            roots.push(root);
             offers.push(Offer {
                 index,
                 size,
@@ -883,6 +1024,7 @@ impl<'a> Archive<'a> {
             plan: zip::Plan::new(entries),
             sources,
             offers,
+            roots,
         }))
     }
 }
@@ -917,7 +1059,7 @@ fn send_zip(
     let Some(download) = download else {
         return stream.write_all(head.as_bytes());
     };
-    let tickets = download.start(archive.offers);
+    let tickets = download.start(archive.offers)?;
     stream.write_all(head.as_bytes())?;
 
     let _awake = Awake::new();
@@ -936,7 +1078,11 @@ fn send_zip(
         if let Some(source) = source {
             let (mut file, info) =
                 open_file(source.path).inspect_err(|_| download.source_lost(source.name))?;
-            if info.len() != entry.size {
+            let root = archive.roots[source.offer].as_deref();
+            if info.len() != entry.size
+                || info.last_write_time() != source.modified
+                || root.is_some_and(|root| check_folder_file(&file, root).is_err())
+            {
                 return Err(download.zip_changed(source.name));
             }
             copy_payload(
@@ -952,7 +1098,14 @@ fn send_zip(
                 &mut buffer,
                 Some(&mut crc),
             )?;
-            if read_payload(&download, &mut file, source.name, &mut buffer[..1])? != 0 {
+            let extra = read_payload(&download, &mut file, source.name, &mut buffer[..1])?;
+            let current = file
+                .metadata()
+                .inspect_err(|_| download.source_lost(source.name))?;
+            if extra != 0
+                || current.len() != entry.size
+                || current.last_write_time() != source.modified
+            {
                 return Err(download.zip_changed(source.name));
             }
         }
@@ -1013,7 +1166,7 @@ fn copy_payload(
     mut left: u64,
     buffer: &mut [u8],
     mut crc: Option<&mut Crc32>,
-) -> io::Result<u64> {
+) -> io::Result<()> {
     while left > 0 {
         let wanted = left.min(buffer.len() as u64) as usize;
         let read = read_payload(
@@ -1044,7 +1197,7 @@ fn copy_payload(
             bytes = &bytes[written..];
         }
     }
-    Ok(offset)
+    Ok(())
 }
 
 struct Offer {
@@ -1067,17 +1220,26 @@ impl<'a> Download<'a> {
     fn begin(shared: &'a Shared) -> io::Result<Self> {
         let mut progress = shared.progress();
         shared.check_running()?;
+        let states = shared.kept.states();
+        if states.done_reported {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         progress.downloads += 1;
         progress.deadline = None;
+        shared.report_progress(&mut progress, &states, true);
         shared.wake.notify_all();
         Ok(Self(shared))
     }
 
-    fn start(&self, offers: impl IntoIterator<Item = Offer>) -> Vec<Ticket> {
+    fn start(&self, offers: impl IntoIterator<Item = Offer>) -> io::Result<Vec<Ticket>> {
         let mut progress = self.0.progress();
+        self.0.check_running()?;
+        let mut states = self.0.kept.states();
+        let (previous_total, previous_covered) = (states.total, states.covered);
         let mut tickets = Vec::new();
+        let mut skipped = 0;
         for offer in offers {
-            let item = &mut progress.items[offer.index];
+            let item = &mut states.items[offer.index];
             let previous_size = item.size;
             let previous_covered = item.coverage.covered();
             if item.size != offer.size
@@ -1097,57 +1259,66 @@ impl<'a> Download<'a> {
                 item.coverage.restart();
             }
             item.content = Some(offer.content);
-            if offer.skipped > 0 && !item.reported_skipped {
-                item.reported_skipped = true;
-                self.0.report(SharingEvent::Skipped(offer.skipped));
-            }
+            skipped += offer.skipped;
             tickets.push(Ticket {
                 index: offer.index,
                 revision: item.revision,
             });
             let covered = item.coverage.covered();
-            progress.covered =
-                progress.covered - u128::from(previous_covered) + u128::from(covered);
-            progress.total = progress.total - u128::from(previous_size) + u128::from(offer.size);
+            states.covered = states.covered - u128::from(previous_covered) + u128::from(covered);
+            states.total = states.total - u128::from(previous_size) + u128::from(offer.size);
         }
-        progress.download_reported = true;
-        self.0.report_progress(&mut progress, true);
-        tickets
+        if skipped > 0 && !states.reported_skipped {
+            states.reported_skipped = true;
+            self.0.report(SharingEvent::Skipped(skipped));
+        }
+        if (states.total, states.covered) != (previous_total, previous_covered) {
+            self.0.report_progress(&mut progress, &states, true);
+        }
+        Ok(tickets)
     }
 
     fn sent(&self, ticket: Ticket, offset: u64, bytes: u64) {
         let mut progress = self.0.progress();
-        let item = &mut progress.items[ticket.index];
+        if self.0.stopped() {
+            return;
+        }
+        let mut states = self.0.kept.states();
+        let item = &mut states.items[ticket.index];
         if item.revision == ticket.revision {
             let before = item.coverage.covered();
             item.coverage.add(offset, bytes);
-            progress.covered += u128::from(item.coverage.covered() - before);
-            self.0.report_progress(&mut progress, false);
+            states.covered += u128::from(item.coverage.covered() - before);
+            self.0.report_progress(&mut progress, &states, false);
         }
     }
 
     fn finish(&self, ticket: Ticket, whole: bool) {
         let mut progress = self.0.progress();
-        let item = &mut progress.items[ticket.index];
-        if whole || item.revision == ticket.revision {
+        if self.0.stopped() {
+            return;
+        }
+        let mut states = self.0.kept.states();
+        let item = &mut states.items[ticket.index];
+        if item.revision == ticket.revision {
             let before = item.coverage.covered();
             if whole {
                 // A full response completed its item even if another request has since restarted it.
                 item.coverage.add(0, item.size);
             }
             item.finished |= item.coverage.is_complete();
-            progress.covered += u128::from(item.coverage.covered() - before);
-            self.0.report_progress(&mut progress, false);
+            states.covered += u128::from(item.coverage.covered() - before);
+            self.0.report_progress(&mut progress, &states, false);
         }
     }
 
     fn source_lost(&self, name: &str) {
-        self.0.report(SharingEvent::Gone(name.to_owned()));
+        self.0.report_gone(name);
     }
 
     fn zip_changed(&self, name: &str) -> io::Error {
         self.source_lost(name);
-        io::Error::new(io::ErrorKind::InvalidData, "ZIP source length changed")
+        io::Error::new(io::ErrorKind::InvalidData, "ZIP source changed")
     }
 }
 
@@ -1160,14 +1331,15 @@ impl Drop for Download<'_> {
         }
         progress.deadline = Some(Instant::now() + Duration::from_millis(WAIT_MS));
         self.0.wake.notify_all();
-        if !std::mem::take(&mut progress.download_reported) || self.0.stopped() {
+        if self.0.stopped() {
             return;
         }
-        let finished = progress.items.iter().filter(|item| item.finished).count();
-        if finished < progress.items.len() {
+        let mut states = self.0.kept.states();
+        let finished = states.finished_count();
+        if finished < states.items.len() {
             self.0.report(SharingEvent::Paused { finished });
-        } else if !progress.done_reported {
-            progress.done_reported = true;
+        } else if !states.done_reported {
+            states.done_reported = true;
             self.0.report(SharingEvent::Done);
         }
     }
@@ -1225,6 +1397,7 @@ mod tests {
             })
             .collect();
         Item::Folder {
+            root,
             name: "Docs".into(),
             entries,
             skipped: 0,
@@ -1237,8 +1410,7 @@ mod tests {
             Shared::new(
                 HWND::default(),
                 "test".into(),
-                Arc::new(items),
-                Vec::new(),
+                Kept::new(Arc::new(items)),
                 sender,
             ),
             receiver,
@@ -1300,25 +1472,144 @@ mod tests {
             let second = request(&shared, "/0", "GET", &range);
             let (head, body) = response_parts(&second);
             assert_eq!(header(head, "ETag"), etag);
-            let starting = if validator == Some(false) {
+            let mut expected = vec![SharingEvent::Progress(3)];
+            if validator == Some(false) {
                 assert!(head.starts_with("HTTP/1.1 200 "));
                 assert_eq!(body, b"abcdef");
-                0
+                expected.push(SharingEvent::Progress(0));
             } else {
                 assert!(head.starts_with("HTTP/1.1 206 "));
                 assert_eq!(header(head, "Content-Range"), "bytes 3-5/6");
                 assert_eq!(body, b"def");
-                3
+            }
+            expected.extend([SharingEvent::Progress(6), SharingEvent::Done]);
+            assert_eq!(events.try_iter().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn ranges_finish_in_reverse_order() {
+        let dir = TempDir::new();
+        let (shared, events) = share(vec![file(&dir, "ranges", b"abcdef")]);
+        assert_eq!(
+            response_parts(&request(&shared, "/0", "GET", "Range: bytes=3-5\r\n")).1,
+            b"def"
+        );
+        assert!(
+            events
+                .try_iter()
+                .any(|event| event == SharingEvent::Paused { finished: 0 })
+        );
+        assert_eq!(
+            response_parts(&request(&shared, "/0", "GET", "Range: bytes=0-2\r\n")).1,
+            b"abc"
+        );
+        assert_eq!(events.try_iter().last(), Some(SharingEvent::Done));
+    }
+
+    #[test]
+    fn download_begin_refuses_after_done() {
+        let dir = TempDir::new();
+        let (shared, events) = share(vec![file(&dir, "done", b"x")]);
+        request(&shared, "/0", "GET", "");
+        assert_eq!(events.try_iter().last(), Some(SharingEvent::Done));
+        assert!(Download::begin(&shared).is_err());
+    }
+
+    #[test]
+    fn begin_reports_preparing_and_bodyless_requests_pause() {
+        let dir = TempDir::new();
+        let (shared, events) = share(vec![file(&dir, "gone", b"gone"), file(&dir, "range", b"x")]);
+        fs::remove_file(dir.0.join("gone")).unwrap();
+        let active = Download::begin(&shared).unwrap();
+        assert_eq!(events.try_recv().ok(), Some(SharingEvent::Progress(0)));
+        assert!(shared.progress().deadline.is_none());
+        drop(active);
+        assert_eq!(
+            events.try_recv().ok(),
+            Some(SharingEvent::Paused { finished: 0 })
+        );
+        for (target, headers, status) in [("/all", "", "410"), ("/1", "Range: bytes=9-\r\n", "416")]
+        {
+            assert!(
+                response_parts(&request(&shared, target, "HEAD", headers))
+                    .0
+                    .contains(status)
+            );
+            assert!(events.try_recv().is_err());
+            let mut writer = OnWrite {
+                bytes: Vec::new(),
+                writes: 0,
+                at: 1,
+                hook: Some(|| {
+                    assert_eq!(events.try_recv().ok(), Some(SharingEvent::Progress(0)));
+                    assert!(shared.progress().deadline.is_none());
+                }),
             };
+            respond(
+                &mut writer,
+                &shared,
+                &format!("GET /test{target} HTTP/1.1\r\n{headers}\r\n"),
+            )
+            .unwrap();
+            assert!(response_parts(&writer.bytes).0.contains(status));
             assert_eq!(
-                events.try_iter().collect::<Vec<_>>(),
-                [
-                    SharingEvent::Progress(starting),
-                    SharingEvent::Progress(6),
-                    SharingEvent::Done,
-                ]
+                events.try_iter().last(),
+                Some(SharingEvent::Paused { finished: 0 })
             );
         }
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn pre_epoch_filetimes_have_distinct_etags() {
+        let dir = TempDir::new();
+        let (shared, _) = share(vec![file(&dir, "old", b"x")]);
+        let path = dir.0.join("old");
+        let times = [
+            Duration::from_secs(31_536_000),
+            Duration::from_secs(63_072_000),
+        ];
+        let tags = times.map(|age| {
+            set_modified(&path, UNIX_EPOCH - age);
+            let response = request(&shared, "/0", "HEAD", "");
+            header(response_parts(&response).0, "ETag").to_owned()
+        });
+        assert_ne!(tags[0], tags[1]);
+    }
+
+    #[test]
+    fn stale_whole_response_cannot_finish_new_content() {
+        let dir = TempDir::new();
+        let (shared, events) = share(vec![file(&dir, "old", b"x")]);
+        let old = Download::begin(&shared).unwrap();
+        let offer = |size| {
+            [Offer {
+                index: 0,
+                size,
+                content: Content::File(0),
+                restart: true,
+                skipped: 0,
+            }]
+        };
+        let old_ticket = old.start(offer(1)).unwrap()[0];
+        let new = Download::begin(&shared).unwrap();
+        let new_ticket = new.start(offer(2)).unwrap()[0];
+        old.finish(old_ticket, true);
+        assert!(!shared.kept.states().items[0].finished);
+        assert_eq!(shared.kept.states().covered, 0);
+        new.finish(new_ticket, true);
+        drop(old);
+        drop(new);
+        assert_eq!(events.try_iter().last(), Some(SharingEvent::Done));
     }
 
     struct BreakBody {
@@ -1366,6 +1657,7 @@ mod tests {
         assert_eq!(
             events.try_iter().collect::<Vec<_>>(),
             [
+                SharingEvent::Progress(4),
                 SharingEvent::Progress(0),
                 SharingEvent::Progress(8),
                 SharingEvent::Done,
@@ -1404,7 +1696,7 @@ mod tests {
             hook: Some(|| {
                 let fast = request(&shared, "/0", "GET", "");
                 assert_eq!(response_parts(&fast).1, b"abc");
-                assert!(shared.progress().items[0].finished);
+                assert!(shared.kept.states().items[0].finished);
                 assert_eq!(shared.progress().downloads, 1);
                 assert!(shared.progress().deadline.is_none());
                 assert_eq!(
@@ -1420,11 +1712,10 @@ mod tests {
         respond(&mut slow, &shared, "GET /test/0 HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(response_parts(&slow.bytes).1, b"abc");
         assert_eq!(events.try_iter().collect::<Vec<_>>(), [SharingEvent::Done]);
-        let _ = request(&shared, "/0", "GET", "");
-        assert_eq!(
-            events.try_iter().collect::<Vec<_>>(),
-            [SharingEvent::Progress(3)]
-        );
+        let mut blocked = Vec::new();
+        assert!(respond(&mut blocked, &shared, "GET /test/0 HTTP/1.1\r\n\r\n").is_err());
+        assert!(blocked.is_empty());
+        assert!(events.try_recv().is_err());
     }
 
     #[test]
@@ -1541,23 +1832,25 @@ mod tests {
             file(&dir, "b", b"b"),
         ]);
         fs::remove_file(dir.0.join("removed.txt")).unwrap();
-        for target in ["/0", "/all"] {
+        for (attempt, target) in ["/0", "/all"].into_iter().enumerate() {
             let response = request(&shared, target, "GET", "");
             let (head, body) = response_parts(&response);
             assert!(head.starts_with("HTTP/1.1 410 "));
             assert_eq!(header(head, "Referrer-Policy"), "no-referrer");
             assert!(std::str::from_utf8(body).unwrap().contains("removed.txt"));
-            assert_eq!(
-                events.try_iter().collect::<Vec<_>>(),
-                [SharingEvent::Gone("removed.txt".into())]
-            );
+            let mut expected = vec![SharingEvent::Progress(0)];
+            if attempt == 0 {
+                expected.push(SharingEvent::Gone("removed.txt".into()));
+            }
+            expected.push(SharingEvent::Paused { finished: 0 });
+            assert_eq!(events.try_iter().collect::<Vec<_>>(), expected);
         }
     }
 
     #[test]
     fn a_missing_folder_file_is_skipped_once_and_progress_uses_the_zip_payload() {
         let dir = TempDir::new();
-        let (shared, events) = share(vec![folder(&dir)]);
+        let (shared, events) = share(vec![folder(&dir), file(&dir, "other", b"x")]);
         fs::remove_file(dir.0.join("Docs/note.txt")).unwrap();
         for attempt in 0..2 {
             let zip = request(&shared, "/0", "GET", "");
@@ -1571,16 +1864,20 @@ mod tests {
                     ("Docs/empty/", &b""[..], 0)
                 ]
             );
-            assert_eq!(shared.progress().total, 0);
-            assert!(shared.progress().items[0].finished);
+            assert_eq!(shared.kept.states().total, 1);
+            assert!(shared.kept.states().items[0].finished);
             let expected = if attempt == 0 {
                 vec![
+                    SharingEvent::Progress(0),
                     SharingEvent::Skipped(1),
                     SharingEvent::Progress(0),
-                    SharingEvent::Done,
+                    SharingEvent::Paused { finished: 1 },
                 ]
             } else {
-                vec![SharingEvent::Progress(0)]
+                vec![
+                    SharingEvent::Progress(0),
+                    SharingEvent::Paused { finished: 1 },
+                ]
             };
             assert_eq!(events.try_iter().collect::<Vec<_>>(), expected);
         }
@@ -1615,7 +1912,111 @@ mod tests {
             let events: Vec<_> = events.try_iter().collect();
             assert!(events.contains(&SharingEvent::Gone(name.into())));
             assert_eq!(events.last(), Some(&SharingEvent::Paused { finished: 0 }));
-            assert!(shared.progress().items.iter().all(|item| !item.finished));
+            assert!(shared.kept.states().items.iter().all(|item| !item.finished));
+        }
+    }
+
+    #[test]
+    fn zip_detects_same_length_changes_at_open_and_after_payload() {
+        let dir = TempDir::new();
+        let name = "zip-changes";
+        let path = dir.0.join(name);
+        for write in [2, 3] {
+            let (shared, events) = share(vec![file(&dir, name, b"old"), file(&dir, "other", b"x")]);
+            set_modified(&path, UNIX_EPOCH + Duration::from_secs(10));
+            let mut writer = OnWrite {
+                bytes: Vec::new(),
+                writes: 0,
+                at: write,
+                hook: Some(|| set_modified(&path, UNIX_EPOCH + Duration::from_secs(20))),
+            };
+            assert!(respond(&mut writer, &shared, "GET /test/all HTTP/1.1\r\n\r\n").is_err());
+            let (head, body) = response_parts(&writer.bytes);
+            assert!(body.len() < header(head, "Content-Length").parse().unwrap());
+            let events: Vec<_> = events.try_iter().collect();
+            assert!(events.contains(&SharingEvent::Gone(name.into())));
+            assert_eq!(events.last(), Some(&SharingEvent::Paused { finished: 0 }));
+        }
+    }
+
+    #[test]
+    fn file_changed_after_payload_is_not_finished() {
+        let dir = TempDir::new();
+        let name = "file-changes";
+        let (shared, events) = share(vec![file(&dir, name, b"old")]);
+        let mut writer = OnWrite {
+            bytes: Vec::new(),
+            writes: 0,
+            at: 2,
+            hook: Some(|| set_modified(&dir.0.join(name), UNIX_EPOCH)),
+        };
+        assert!(respond(&mut writer, &shared, "GET /test/0 HTTP/1.1\r\n\r\n").is_err());
+        assert!(!shared.kept.states().items[0].finished);
+        assert_eq!(
+            events.try_iter().last(),
+            Some(SharingEvent::Paused { finished: 0 })
+        );
+    }
+
+    #[test]
+    fn zip_rejects_an_escaped_folder_file_at_planning_and_open() {
+        use crate::sources::listing::tests::junction;
+
+        for during_stream in [false, true] {
+            let dir = TempDir::new();
+            let mut item = folder(&dir);
+            let nested = dir.0.join("Docs/empty");
+            let outside = dir.0.join("Docs-outside");
+            fs::create_dir(&outside).unwrap();
+            let secret = outside.join("secret");
+            fs::write(&secret, b"hidden").unwrap();
+            let stamp = UNIX_EPOCH + Duration::from_secs(20);
+            set_modified(&secret, stamp);
+            let path = nested.join("secret");
+            fs::write(&path, b"public").unwrap();
+            set_modified(&path, stamp);
+            if let Item::Folder { entries, .. } = &mut item {
+                entries.push(Listed {
+                    path,
+                    name: "Docs/empty/secret".into(),
+                    size: 6,
+                    modified: Some(stamp),
+                    is_folder: false,
+                });
+            }
+            let (shared, events) = share(vec![item]);
+            let swap = || {
+                fs::remove_file(nested.join("secret")).unwrap();
+                fs::remove_dir(&nested).unwrap();
+                junction(&nested, &outside);
+            };
+            if during_stream {
+                let mut writer = OnWrite {
+                    bytes: Vec::new(),
+                    writes: 0,
+                    at: 1,
+                    hook: Some(swap),
+                };
+                assert!(respond(&mut writer, &shared, "GET /test/0 HTTP/1.1\r\n\r\n").is_err());
+                assert!(!writer.bytes.windows(6).any(|bytes| bytes == b"hidden"));
+                let events: Vec<_> = events.try_iter().collect();
+                assert!(events.contains(&SharingEvent::Gone("Docs/empty/secret".into())));
+                assert_eq!(events.last(), Some(&SharingEvent::Paused { finished: 0 }));
+            } else {
+                swap();
+                let response = request(&shared, "/0", "GET", "");
+                assert!(response_parts(&response).0.starts_with("HTTP/1.1 200 "));
+                assert!(
+                    zip_entries(response_parts(&response).1)
+                        .iter()
+                        .all(|(name, _, _)| *name != "Docs/empty/secret")
+                );
+                assert!(
+                    events
+                        .try_iter()
+                        .any(|event| event == SharingEvent::Skipped(1))
+                );
+            }
         }
     }
 
@@ -1629,6 +2030,7 @@ mod tests {
         fs::create_dir(dir.0.join("replaced.txt")).unwrap();
         fs::remove_file(dir.0.join("Docs/note.txt")).unwrap();
         let active = Download::begin(&shared).unwrap();
+        assert_eq!(events.try_recv().ok(), Some(SharingEvent::Progress(0)));
         for (target, status) in [("/0", 200), ("/1", 410), ("/2", 200), ("/all", 410)] {
             let head = request(&shared, target, "HEAD", "");
             let (head, body) = response_parts(&head);
@@ -1638,18 +2040,15 @@ mod tests {
         assert!(events.try_recv().is_err());
         {
             let progress = shared.progress();
+            let states = shared.kept.states();
             assert_eq!(progress.downloads, 1);
-            assert_eq!(progress.total, 8);
+            assert_eq!(states.total, 8);
             assert!(progress.deadline.is_none());
-            assert!(
-                progress
-                    .items
-                    .iter()
-                    .all(|item| !item.finished && !item.reported_skipped)
-            );
+            assert!(!states.reported_skipped);
+            assert!(states.items.iter().all(|item| !item.finished));
         }
         let _ = request(&shared, "/0", "GET", "");
-        assert!(shared.progress().items[0].finished);
+        assert!(shared.kept.states().items[0].finished);
         assert_eq!(
             events.try_iter().collect::<Vec<_>>(),
             [SharingEvent::Progress(0)]
@@ -1662,6 +2061,7 @@ mod tests {
 
         let page = request(&shared, "", "HEAD", "");
         assert!(response_parts(&page).1.is_empty());
+        assert!(events.try_recv().is_err());
         let get = request(&shared, "", "GET", "");
         assert_eq!(response_parts(&page).0, response_parts(&get).0);
         assert_eq!(
@@ -1671,12 +2071,18 @@ mod tests {
     }
 
     fn get(sharing: &Sharing, path: &str) -> Vec<u8> {
+        network_get(sharing, path, "")
+    }
+
+    fn network_get(sharing: &Sharing, path: &str, headers: &str) -> Vec<u8> {
         let mut stream = TcpStream::connect(sharing.endpoint()).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         stream
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n").as_bytes(),
+            )
             .unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
@@ -1687,8 +2093,7 @@ mod tests {
     fn real_requests_serve_page_and_zip_only_under_the_token() {
         let dir = TempDir::new();
         let items = Arc::new(vec![file(&dir, "a", b"abc"), file(&dir, "b", b"")]);
-        let sharing =
-            Sharing::start(HWND::default(), items, Ipv4Addr::LOCALHOST, Vec::new()).unwrap();
+        let sharing = Sharing::start(HWND::default(), items, Ipv4Addr::LOCALHOST, None).unwrap();
         let token = file_name(&sharing.url);
         let page = get(&sharing, &format!("/{token}"));
         let (head, body) = response_parts(&page);
@@ -1708,7 +2113,7 @@ mod tests {
             zip_entries(response_parts(&zip).1),
             [("a", &b"abc"[..], 0x3524_41c2), ("b", &b""[..], 0)]
         );
-        assert_eq!(sharing.finished(), [true, true]);
+        assert_eq!(sharing.keep().finished_count(), 2);
     }
 
     #[test]
@@ -1716,21 +2121,24 @@ mod tests {
         let dir = TempDir::new();
         let items = Arc::new(vec![file(&dir, "a", b"abc"), file(&dir, "b", b"b")]);
         let sharing =
-            Sharing::start(HWND::default(), items.clone(), Ipv4Addr::LOCALHOST, vec![]).unwrap();
+            Sharing::start(HWND::default(), items.clone(), Ipv4Addr::LOCALHOST, None).unwrap();
         let a = get(&sharing, &format!("/{}/0", file_name(&sharing.url)));
         assert_eq!(response_parts(&a).1, b"abc");
-        let finished = sharing.finished();
-        assert_eq!(finished, [true, false]);
+        let kept = sharing.keep();
+        assert_eq!(kept.finished_count(), 1);
+        assert_eq!(kept.count(), 2);
+        assert!(!kept.states().items[1].finished);
         drop(sharing);
 
         let sharing = Sharing::start(
             HWND::default(),
             items.clone(),
             Ipv4Addr::LOCALHOST,
-            finished,
+            Some(kept),
         )
         .unwrap();
-        assert_eq!(sharing.finished(), [true, false]);
+        assert_eq!(sharing.keep().finished_count(), 1);
+        assert!(sharing.keep().states().items[0].finished);
         fs::write(dir.0.join("b"), b"hello").unwrap();
         let b = get(&sharing, &format!("/{}/1", file_name(&sharing.url)));
         assert_eq!(response_parts(&b).1, b"hello");
@@ -1739,16 +2147,156 @@ mod tests {
             sharing.events(),
             [
                 SharingEvent::Progress(3),
+                SharingEvent::Progress(3),
                 SharingEvent::Progress(8),
                 SharingEvent::Done,
             ]
         );
-        let finished = sharing.finished();
-        assert_eq!(finished, [true, true]);
+        let kept = sharing.keep();
+        assert_eq!(kept.finished_count(), 2);
         drop(sharing);
         let sharing =
-            Sharing::start(HWND::default(), items, Ipv4Addr::LOCALHOST, finished).unwrap();
+            Sharing::start(HWND::default(), items, Ipv4Addr::LOCALHOST, Some(kept)).unwrap();
         assert!(sharing.events().is_empty());
+    }
+
+    #[test]
+    fn partial_file_and_its_version_survive_a_new_address() {
+        let dir = TempDir::new();
+        let items = Arc::new(vec![file(&dir, "a", b"a")]);
+        let first =
+            Sharing::start(HWND::default(), items.clone(), Ipv4Addr::LOCALHOST, None).unwrap();
+        fs::write(dir.0.join("a"), b"abcdef").unwrap();
+        let path = format!("/{}/0", file_name(&first.url));
+        let response = network_get(&first, &path, "Range: bytes=0-2\r\n");
+        let (head, body) = response_parts(&response);
+        assert_eq!(body, b"abc");
+        assert_eq!(
+            first.events().last(),
+            Some(&SharingEvent::Paused { finished: 0 })
+        );
+        assert!(first.retire());
+        let second = Sharing::start(
+            HWND::default(),
+            items,
+            Ipv4Addr::new(127, 0, 0, 2),
+            Some(first.keep()),
+        )
+        .unwrap();
+        assert_ne!(second.endpoint().ip(), first.endpoint().ip());
+        assert_eq!(second.total(), 6);
+        {
+            let kept = second.keep();
+            let states = kept.states();
+            assert_eq!(states.items[0].revision, 1);
+            assert!(matches!(states.items[0].content, Some(Content::File(_))));
+        }
+        let path = format!("/{}/0", file_name(&second.url));
+        let response = network_get(
+            &second,
+            &path,
+            &format!("Range: bytes=3-\r\nIf-Range: {}\r\n", header(head, "ETag")),
+        );
+        assert_eq!(response_parts(&response).1, b"def");
+        assert_eq!(
+            second.events(),
+            [
+                SharingEvent::Progress(3),
+                SharingEvent::Progress(6),
+                SharingEvent::Done
+            ]
+        );
+    }
+
+    #[test]
+    fn retirement_waits_for_a_download_and_blocks_later_begins() {
+        let dir = TempDir::new();
+        let items = Arc::new(vec![file(&dir, "a", b"abc")]);
+        let server = Sharing::start(HWND::default(), items, Ipv4Addr::LOCALHOST, None).unwrap();
+        let mut writer = OnWrite {
+            bytes: Vec::new(),
+            writes: 0,
+            at: 1,
+            hook: Some(|| {
+                assert!(!server.retire());
+                assert_eq!(server.active_progress(), Some(0));
+            }),
+        };
+        let token = file_name(&server.url);
+        respond(
+            &mut writer,
+            &server.shared,
+            &format!("GET /{token}/0 HTTP/1.1\r\nRange: bytes=0-0\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(response_parts(&writer.bytes).1, b"a");
+        assert_eq!(
+            server.events().last(),
+            Some(&SharingEvent::Paused { finished: 0 })
+        );
+        assert!(server.retire());
+        assert!(Download::begin(&server.shared).is_err());
+    }
+
+    #[test]
+    fn skip_totals_and_gone_names_are_reported_once_across_servers() {
+        let dir = TempDir::new();
+        let other = TempDir::new();
+        let gone = file(&dir, "gone", b"x");
+        let later = file(&dir, "later", b"y");
+        let mut first_folder = folder(&dir);
+        if let Item::Folder { skipped, .. } = &mut first_folder {
+            *skipped = 1;
+        }
+        let items = Arc::new(vec![first_folder, folder(&other), gone, later]);
+        let first =
+            Sharing::start(HWND::default(), items.clone(), Ipv4Addr::LOCALHOST, None).unwrap();
+        fs::remove_file(dir.0.join("gone")).unwrap();
+        fs::remove_file(dir.0.join("Docs/note.txt")).unwrap();
+        fs::remove_file(other.0.join("Docs/blank.txt")).unwrap();
+        let token = file_name(&first.url);
+        let _ = get(&first, &format!("/{token}/2"));
+        // Restore this file so the full ZIP can report skips from both folders.
+        fs::write(dir.0.join("gone"), b"x").unwrap();
+        let mut broken = BreakBody {
+            head_sent: false,
+            remaining: 0,
+        };
+        let error = respond(
+            &mut broken,
+            &first.shared,
+            &format!("GET /{token}/all HTTP/1.1\r\n\r\n"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let notices = |events: Vec<SharingEvent>| {
+            events
+                .into_iter()
+                .filter(|event| matches!(event, SharingEvent::Gone(_) | SharingEvent::Skipped(_)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            notices(first.events()),
+            [SharingEvent::Gone("gone".into()), SharingEvent::Skipped(3)]
+        );
+        assert!(first.retire());
+        let second = Sharing::start(
+            HWND::default(),
+            items,
+            Ipv4Addr::LOCALHOST,
+            Some(first.keep()),
+        )
+        .unwrap();
+        let token = file_name(&second.url);
+        fs::remove_file(dir.0.join("gone")).unwrap();
+        fs::remove_file(dir.0.join("later")).unwrap();
+        let _ = get(&second, &format!("/{token}/2"));
+        let _ = get(&second, &format!("/{token}/3"));
+        let _ = get(&second, &format!("/{token}/0"));
+        assert_eq!(
+            notices(second.events()),
+            [SharingEvent::Gone("later".into())]
+        );
     }
 
     #[test]

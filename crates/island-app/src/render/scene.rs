@@ -1334,7 +1334,10 @@ impl Scene {
                     canvas.text(warning, note, 12.0, false, 1.0, Align::Leading),
                     WARNING_COLOR,
                 ));
-            } else if let Some(finished) = &transfer.finished {
+            } else if let Some(finished) = &transfer.finished
+                // Joining the own network comes first, and only the hint says so.
+                && !matches!(transfer.direct, Some(Direct::Ready { .. }))
+            {
                 painting
                     .texts
                     .push(canvas.text(finished, note, 12.0, false, 0.6, Align::Leading));
@@ -3483,6 +3486,14 @@ mod tests {
             .find(|run| run.bounds.y == 89.0)
             .unwrap();
         assert_eq!(note.text, "1/3 sent");
+
+        let transfer = scene.transfer.as_mut().unwrap();
+        transfer.direct = Some(Direct::Ready {
+            network: "Own network".into(),
+            code: transfer.code.clone(),
+        });
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        assert!(!painted.texts.iter().any(|run| run.text == "1/3 sent"));
 
         scene.transfer.as_mut().unwrap().warning = Some("Firewall warning".into());
         let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
