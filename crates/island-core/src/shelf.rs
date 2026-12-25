@@ -27,8 +27,6 @@ pub struct ShelfView {
     pub items: Vec<ShelfItem>,
     pub first: usize,
     pub total: usize,
-    /// Such as `Raf · 3 dosya`.
-    pub title: String,
     /// Which files are in view, such as `6–7 / 7`, when not all fit.
     pub page: String,
 }
@@ -118,7 +116,6 @@ impl Shelf {
             items: self.items[self.first..end].to_vec(),
             first: self.first,
             total,
-            title: format!("Raf · {total} dosya"),
             page: if total > SHELF_TILES {
                 format!("{}–{end} / {total}", self.first + 1)
             } else {
@@ -155,10 +152,7 @@ mod tests {
         let view = shelf.view();
         assert_eq!((view.first, view.total, view.items.len()), (2, 7, 5));
         assert_eq!(view.items[4].name, "7");
-        assert_eq!(
-            (view.title.as_str(), view.page.as_str()),
-            ("Raf · 7 dosya", "3–7 / 7")
-        );
+        assert_eq!(view.page, "3–7 / 7");
     }
 
     #[test]

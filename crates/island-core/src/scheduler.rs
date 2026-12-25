@@ -3527,6 +3527,7 @@ mod tests {
 
     fn transfer() -> Transfer {
         Transfer {
+            lang: crate::settings::Language::Turkish,
             name: "a.jpg".into(),
             summary: "a.jpg · 1 KB".into(),
             total: 1000,

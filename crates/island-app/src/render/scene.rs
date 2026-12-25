@@ -1606,9 +1606,9 @@ impl Scene {
         let opacity = 1.0;
         let header_icon = self.icon.unwrap_or(Icon::Timer);
         let header = if header_icon == Icon::Focus {
-            "Focus"
+            t("Focus", "Odak")
         } else {
-            "Timer"
+            t("Timer", "Zamanlay\u{131}c\u{131}")
         };
         {
             painting.texts.push(canvas.icon(
@@ -1692,7 +1692,7 @@ impl Scene {
             18.0,
         );
         let state = if header_icon == Icon::Timer && timer.has_controls {
-            if timer.running { "Running" } else { "Paused" }
+            timer_state_label(timer.running, i18n::current())
         } else {
             &self.detail
         };
@@ -1766,11 +1766,7 @@ impl Scene {
                     false,
                 )
             };
-            let label = match button {
-                TimerButton::Toggle if timer.running => "Pause",
-                TimerButton::Toggle => "Resume",
-                TimerButton::Cancel => "Stop",
-            };
+            let label = timer_button_label(button, timer.running, i18n::current());
             painting.colored.push((
                 canvas.text(
                     label,
@@ -2006,7 +2002,11 @@ impl Scene {
         }
         if self.preferences.media_layout == MediaLayout::Informative {
             painting.texts.push(canvas.text(
-                if media.playing { "Playing" } else { "Paused" },
+                if media.playing {
+                    t("Playing", "\u{c7}al\u{131}yor")
+                } else {
+                    t("Paused", "Duraklat\u{131}ld\u{131}")
+                },
                 canvas.bounds(text_x, 76.0, text_width, 16.0),
                 10.0,
                 false,
@@ -2396,6 +2396,22 @@ fn indicator_fallback(icon: Option<Icon>, lang: Language) -> &'static str {
             "Bellek kullan\u{131}m\u{131} y\u{fc}ksek",
         ),
         _ => "",
+    }
+}
+
+fn timer_state_label(running: bool, lang: Language) -> &'static str {
+    if running {
+        tf(lang, "Running", "\u{c7}al\u{131}\u{15f}\u{131}yor")
+    } else {
+        tf(lang, "Paused", "Duraklat\u{131}ld\u{131}")
+    }
+}
+
+fn timer_button_label(button: TimerButton, running: bool, lang: Language) -> &'static str {
+    match button {
+        TimerButton::Toggle if running => tf(lang, "Pause", "Duraklat"),
+        TimerButton::Toggle => tf(lang, "Resume", "S\u{fc}rd\u{fc}r"),
+        TimerButton::Cancel => tf(lang, "Stop", "Durdur"),
     }
 }
 
@@ -2986,13 +3002,26 @@ fn drop_panel<'a>(view: &'a DropView, canvas: &Canvas) -> Painting<'a> {
     painting
 }
 
+fn shelf_title(total: usize, lang: Language) -> String {
+    match lang {
+        Language::English if total == 1 => "Shelf · 1 file".to_owned(),
+        Language::English => format!("Shelf · {total} files"),
+        Language::Turkish => format!("Raf · {total} dosya"),
+    }
+}
+
 /// The files kept on the shelf, a few at a time.
 fn shelf_panel<'a>(view: &'a ShelfView, canvas: &Canvas) -> Painting<'a> {
     let mut painting = Painting::default();
     let title = canvas.bounds(24.0, SHELF_CLEAR.y, 220.0, SHELF_CLEAR.height);
-    painting
-        .texts
-        .push(canvas.text(&view.title, title, 14.0, true, 1.0, Align::Leading));
+    painting.owned_texts.push((
+        shelf_title(view.total, i18n::current()),
+        title,
+        14.0 * canvas.scale,
+        true,
+        1.0,
+        Align::Leading,
+    ));
     let clear = canvas.rect(SHELF_CLEAR);
     painting.bars.push(BarRun {
         bounds: clear,
@@ -5086,8 +5115,52 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    fn the_shelf_counts_in_the_language_of_the_app() {
+        assert_eq!(shelf_title(1, Language::English), "Shelf · 1 file");
+        assert_eq!(shelf_title(7, Language::English), "Shelf · 7 files");
+        assert_eq!(shelf_title(7, Language::Turkish), "Raf · 7 dosya");
+    }
+
+    #[test]
+    fn the_timer_speaks_the_language_of_the_app() {
+        for (lang, running, words) in [
+            (Language::English, true, ["Running", "Pause", "Stop"]),
+            (Language::English, false, ["Paused", "Resume", "Stop"]),
+            (
+                Language::Turkish,
+                true,
+                ["\u{c7}al\u{131}\u{15f}\u{131}yor", "Duraklat", "Durdur"],
+            ),
+            (
+                Language::Turkish,
+                false,
+                ["Duraklat\u{131}ld\u{131}", "S\u{fc}rd\u{fc}r", "Durdur"],
+            ),
+        ] {
+            assert_eq!(timer_state_label(running, lang), words[0]);
+            assert_eq!(
+                timer_button_label(TimerButton::Toggle, running, lang),
+                words[1]
+            );
+            assert_eq!(
+                timer_button_label(TimerButton::Cancel, running, lang),
+                words[2]
+            );
+        }
+    }
+
+    /// Run it alone, as it changes the language of the whole process.
+    #[test]
+    #[ignore = "writes pictures"]
     fn render_all_readme_island_screenshots() {
+        for (lang, folder) in [(Language::English, ""), (Language::Turkish, "/tr")] {
+            i18n::set(lang);
+            render_readme_island_screenshots(lang, folder);
+        }
+        i18n::set(Language::English);
+    }
+
+    fn render_readme_island_screenshots(lang: Language, folder: &str) {
         use std::sync::Arc;
 
         use super::super::text::Painter;
@@ -5102,7 +5175,11 @@ mod tests {
         };
         use island_core::transfer::{Shown as TransferShown, TransferView};
 
-        let out_dir = format!("{}/../../assets/screenshots", env!("CARGO_MANIFEST_DIR"));
+        let out_dir = format!(
+            "{}/../../assets/screenshots{folder}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
         let scale = 2.0_f32;
         let desktop_bg = [0.095, 0.105, 0.135, 1.0];
         let clock = ClockText {
@@ -5253,6 +5330,11 @@ mod tests {
                 (0.0, 0.0)
             };
 
+            // These have no words of the app in them.
+            let wordless = ["island.png", "notch.png", "glass.png", "music.png"];
+            if !folder.is_empty() && wordless.contains(&filename) {
+                return;
+            }
             let path = format!("{out_dir}/{filename}");
             if bubble.is_some() {
                 Painter::render_layers_to_png(
@@ -5428,7 +5510,7 @@ mod tests {
             companion: None,
             home: None,
             panel: Some(PanelView::Drop(DropView {
-                header: "2 files".into(),
+                header: tf(lang, "2 files", "2 dosya").into(),
                 hovered: Some(Zone::Phone),
                 phone_refusal: None,
                 convert_refusal: None,
@@ -5450,13 +5532,13 @@ mod tests {
         // 7. phone.png (phone transfer QR code + music bubble)
         let qr = Arc::new(QrMatrix::encode("http://192.168.1.42:54321/islora-demo-token").unwrap());
         let transfer_activity = Activity {
-            title: "Send to phone".into(),
-            detail: "Wi-Fi · Home".into(),
+            title: tf(lang, "Send to phone", "Telefona g\u{f6}nder").into(),
+            detail: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
             icon: Some(Icon::Phone),
             transfer: Some(TransferView {
                 code: qr,
-                summary: "2 files · 4.8 MB".into(),
-                network: "Wi-Fi · Home".into(),
+                summary: tf(lang, "2 files \u{b7} 4.8 MB", "2 dosya \u{b7} 4,8 MB").into(),
+                network: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
                 warning: None,
                 shown: TransferShown::Waiting {
                     left: "4:05".into(),

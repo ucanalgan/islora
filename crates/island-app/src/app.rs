@@ -4681,7 +4681,7 @@ impl App {
         }
         self.cancel_timer(TIMER_DRAG_LEAVE);
         if self.drop_view.is_none() || self.dragged != files {
-            self.drop_view = Some(DropView::for_files(&files));
+            self.drop_view = Some(DropView::for_files(&files, self.language));
             self.dragged = files;
             if let Some(view) = &self.drop_view {
                 self.island.drag_over(view.clone());
@@ -4745,7 +4745,8 @@ impl App {
                 let pictures: Vec<DroppedFile> =
                     files.into_iter().filter(DroppedFile::is_image).collect();
                 self.to_convert = pictures.iter().map(|file| file.path.clone()).collect();
-                self.island.open_convert(summary(&pictures), now);
+                self.island
+                    .open_convert(summary(&pictures, self.language), now);
             }
             None => {}
         }
@@ -4858,8 +4859,9 @@ impl App {
             several => format!("{} {}", several.len(), tf(self.language, "files", "dosya")),
         };
         self.island.start_transfer(Transfer {
+            lang: self.language,
             name,
-            summary: summary(files),
+            summary: summary(files, self.language),
             total: files.iter().map(|file| file.size).sum(),
             code: Arc::new(code),
             network,
@@ -6020,7 +6022,7 @@ impl App {
         match step {
             0..=2 => {
                 let files = if step == 2 { vec![report] } else { vec![photo] };
-                let mut view = DropView::for_files(&files);
+                let mut view = DropView::for_files(&files, self.language);
                 view.hovered = match step {
                     1 => Some(Zone::Phone),
                     2 => Some(Zone::Shelf),
@@ -6040,15 +6042,16 @@ impl App {
             }
             5 => self
                 .island
-                .open_convert(summary(std::slice::from_ref(&photo)), now),
+                .open_convert(summary(std::slice::from_ref(&photo), self.language), now),
             // 16 is the code without a warning, as most networks show it. 26 waits
             // for Wi-Fi, 27 suggests the own network, 28 serves on the hotspot.
             6..=11 | 16 | 26..=28 => {
                 let code = QrMatrix::encode("http://192.168.1.20:52731/q7m2k4vx9pd3hz6tbw5n");
                 let Some(code) = code else { return };
                 self.island.start_transfer(Transfer {
+                    lang: self.language,
                     name: photo.name().to_owned(),
-                    summary: summary(std::slice::from_ref(&photo)),
+                    summary: summary(std::slice::from_ref(&photo), self.language),
                     total: photo.size,
                     code: Arc::new(code),
                     network: tf(self.language, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
