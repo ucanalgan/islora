@@ -16,6 +16,7 @@ const MAX_OCCURRENCES: u16 = 500;
 pub struct Event {
     pub start: i64,
     pub end: i64,
+    /// Empty when the event has no name.
     pub title: String,
     pub location: Option<String>,
 }
@@ -203,11 +204,10 @@ fn unescape(text: &str) -> String {
     result
 }
 
-/// An event may have no name, and an empty pill would explain nothing.
 fn title_of(summary: &str) -> String {
     let title = unescape(summary);
     if title.trim().is_empty() {
-        t("Event", "Etkinlik").to_owned()
+        String::new()
     } else {
         title
     }
@@ -485,12 +485,12 @@ mod tests {
     }
 
     #[test]
-    fn an_event_without_a_name_still_reads_as_something() {
+    fn an_event_without_a_name_has_an_empty_title() {
         let ics = calendar(
             "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261105T090000Z\r\nDTEND:20261105T100000Z\r\nEND:VEVENT\r\n",
         );
         let events = parse(&ics, utc("2026-11-01 00:00"), utc("2026-11-10 00:00"));
-        assert_eq!(events[0].title, "Etkinlik");
+        assert_eq!(events[0].title, "");
     }
 
     #[test]

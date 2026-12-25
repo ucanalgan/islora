@@ -366,7 +366,7 @@ fn media_scene(media: &MediaSnapshot, timing: Option<Timing>) -> MediaScene {
 impl HomeScene {
     fn new(home: &HomeView, clock: &ClockText) -> Self {
         let events = home.coming.iter().map(|event| HomeEvent {
-            title: event.title.clone(),
+            title: event.name().to_owned(),
             when: event.when.clone(),
             detail: match &event.location {
                 Some(location) => format!("{} · {location}", event.when),
@@ -2561,7 +2561,7 @@ fn quick_controls_panel<'a>(
             for (index, event) in view.calendar.coming.iter().enumerate() {
                 let y = 60.0 + index as f32 * 42.0;
                 painting.texts.push(canvas.text(
-                    &event.title,
+                    event.name(),
                     canvas.bounds(32.0, y, 220.0, 24.0),
                     14.0,
                     true,

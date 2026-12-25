@@ -2643,7 +2643,8 @@ impl App {
         self.liquid_look = stored_liquid_look();
         self.apply_material();
         self.set_style(stored_style());
-        self.refresh();
+        // Redraws too; the dates of the events follow the language.
+        self.load_schedule();
     }
 
     /// Puts the chosen material on, unless Windows has a reason against it now.
@@ -3182,7 +3183,8 @@ impl App {
                 if let Some(window) = &self.settings {
                     window.sync_language();
                 }
-                self.refresh();
+                // The dates of the events are already written out.
+                self.load_schedule();
             }
             Action::SuppressNativeToast => {
                 let previous = self.suppress_native_toast;

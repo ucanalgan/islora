@@ -180,7 +180,7 @@ impl StartupNotice {
                 tf(language, "Settings are read-only", "Ayarlar salt okunur"),
                 tf(
                     language,
-                    "The file belongs to a newer Islora",
+                    "The file belongs to a newer version of Islora",
                     "Dosya daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait",
                 ),
             ),
@@ -198,7 +198,7 @@ impl ConfigStatus {
                 ),
                 tf(
                     language,
-                    "The old settings are used. If the file changes, the next start tries again.",
+                    "Your old settings are in use. If the file changes, the next launch tries again.",
                     "Eski ayarlarla \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor. Dosya de\u{11f}i\u{15f}irse sonraki a\u{e7}\u{131}l\u{131}\u{15f}ta yeniden denenir.",
                 ),
             ),
@@ -229,7 +229,7 @@ impl ConfigStatus {
             Self::ReadOnly => (
                 tf(
                     language,
-                    "The settings file belongs to a newer Islora; it is read-only.",
+                    "The settings file belongs to a newer version of Islora; it is read-only.",
                     "Ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait; salt okunur.",
                 ),
                 tf(
