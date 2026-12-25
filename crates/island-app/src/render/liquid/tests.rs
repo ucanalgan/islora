@@ -956,12 +956,15 @@ fn gallery() {
     let size = (920, 440);
     let scale = 2.0;
     let bench = Bench::new(size);
+    let cover: Arc<[u8]> = include_bytes!("../../../../../assets/sample-cover.png")
+        .as_slice()
+        .into();
     let media = MediaSnapshot {
         new_position: true,
-        title: "Midnight City".into(),
-        artist: "M83".into(),
+        title: "Late Train Home".into(),
+        artist: "Paper Lanterns".into(),
         playing: true,
-        artwork: None,
+        artwork: Some(cover.clone()),
         position_ms: 102_000,
         duration_ms: 243_000,
         rate: 1.0,
@@ -974,9 +977,9 @@ fn gallery() {
         can_seek: true,
     };
     let activity = Activity {
-        leading: "Midnight City".into(),
-        title: "Midnight City".into(),
-        detail: "M83".into(),
+        leading: "Late Train Home".into(),
+        title: "Late Train Home".into(),
+        detail: "Paper Lanterns".into(),
         icon: Some(Icon::Music),
         media: Some(media),
         ..Activity::new(Kind::Media)
@@ -997,6 +1000,7 @@ fn gallery() {
             wake_at: None,
         };
         let mut scene = Scene::new(&frame, &clock, 1_000, None, false);
+        scene.set_artwork_accent(&cover, [255, 159, 10]);
         scene.fit = scene.fit(|text, size, _| text.len() as f32 * size * 0.54);
         scene
     };

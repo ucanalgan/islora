@@ -102,11 +102,11 @@ pub struct DropView {
 
 impl DropView {
     /// The panel for these files, with the zones that cannot take them marked.
-    pub fn for_files(files: &[DroppedFile]) -> Self {
+    pub fn for_files(files: &[DroppedFile], lang: Language) -> Self {
         let only_folders = !files.is_empty() && files.iter().all(|file| file.is_folder);
         let any_image = files.iter().any(DroppedFile::is_image);
         DropView {
-            header: summary(files),
+            header: summary(files, lang),
             hovered: None,
             phone_refusal: only_folders.then_some(DropRefusal::FoldersCannotBeSent),
             convert_refusal: (!any_image).then_some(DropRefusal::ImagesOnly),
@@ -308,7 +308,7 @@ mod tests {
             size: 0,
             is_folder: true,
         };
-        let view = DropView::for_files(&[folder]);
+        let view = DropView::for_files(&[folder], Language::Turkish);
         for (lang, labels, phone, convert) in [
             (
                 Language::English,
@@ -388,14 +388,17 @@ mod tests {
             size: 10,
             is_folder,
         };
-        let pictures = DropView::for_files(&[file("a.jpg", false), file("b.pdf", false)]);
+        let pictures = DropView::for_files(
+            &[file("a.jpg", false), file("b.pdf", false)],
+            Language::Turkish,
+        );
         assert_eq!(
             (pictures.phone_refusal, pictures.convert_refusal),
             (None, None)
         );
-        let papers = DropView::for_files(&[file("b.pdf", false)]);
+        let papers = DropView::for_files(&[file("b.pdf", false)], Language::Turkish);
         assert_eq!(papers.convert_refusal, Some(DropRefusal::ImagesOnly));
-        let folders = DropView::for_files(&[file(r"C:\a\Klasör", true)]);
+        let folders = DropView::for_files(&[file(r"C:\a\Klasör", true)], Language::Turkish);
         assert_eq!(
             folders.phone_refusal,
             Some(DropRefusal::FoldersCannotBeSent)

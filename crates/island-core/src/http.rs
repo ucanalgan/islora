@@ -204,11 +204,7 @@ pub fn page(token: &str, files: &[(String, u64)], lang: Language) -> String {
     };
     let mut rows = String::new();
     for (index, (name, size)) in files.iter().enumerate() {
-        let size = match lang {
-            Language::English if *size < 1024 => format!("{size} B"),
-            Language::English => format_size(*size).replace(',', "."),
-            Language::Turkish => format_size(*size),
-        };
+        let size = format_size(*size, lang);
         let _ = write!(
             rows,
             "<li><div><b>{}</b><span>{size}</span></div><a href=\"/{token}/{index}/{}\" download>{download}</a></li>",

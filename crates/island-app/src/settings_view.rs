@@ -1054,12 +1054,12 @@ fn appearance(view: &mut View, state: &SettingsState, m: Metrics) {
             (
                 Action::Style(IslandStyle::Island),
                 state.style == IslandStyle::Island,
-                "Island",
+                tf(lang, "Island", "Ada"),
             ),
             (
                 Action::Style(IslandStyle::Notch),
                 state.style == IslandStyle::Notch,
-                "Notch",
+                tf(lang, "Notch", "Çentik"),
             ),
         ],
     );

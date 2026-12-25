@@ -2799,14 +2799,20 @@ mod screenshot_tests {
         assert_eq!((placed.width, placed.height), (1696, 984));
     }
 
+    /// Run it alone, as it changes the language of the whole process.
     #[test]
-    #[ignore]
+    #[ignore = "writes pictures"]
     fn render_readme_settings_screenshot() {
-        render_page_png(Page::Appearance, "settings.png");
-        render_page_png(Page::MusicPlayer, "settings_music.png");
+        use island_core::settings::Language;
+        for (language, folder) in [(Language::English, ""), (Language::Turkish, "tr/")] {
+            crate::i18n::set(language);
+            render_page_png(Page::Appearance, language, &format!("{folder}settings.png"));
+        }
+        crate::i18n::set(Language::English);
+        render_page_png(Page::MusicPlayer, Language::English, "settings_music.png");
     }
 
-    fn render_page_png(page: Page, filename: &str) {
+    fn render_page_png(page: Page, language: island_core::settings::Language, filename: &str) {
         let state = SettingsState {
             page,
             settings_theme: SettingsTheme::Dark,
@@ -2836,9 +2842,9 @@ mod screenshot_tests {
             visible_idle: false,
             quick_timeout: 8,
             autostart: true,
-            language: island_core::settings::Language::English,
+            language,
             battery_saver: false,
-            monitor_label: "Primary Display".into(),
+            monitor_label: crate::i18n::tf(language, "Primary Display", "Ana ekran").into(),
             suppress_native_osd: false,
             native_osd_status: None,
             demo_running: false,

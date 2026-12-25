@@ -1,6 +1,8 @@
 //! Files dropped on the island: what they are called, how big they are, and
 //! whether they are pictures.
 
+use crate::settings::Language;
+
 /// Picture formats Windows can read, some of them only with a Store extension.
 const IMAGE_EXTENSIONS: [&str; 15] = [
     "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "heif",
@@ -44,11 +46,14 @@ pub fn is_image(path: &str) -> bool {
     IMAGE_EXTENSIONS.contains(&extension(path).as_str())
 }
 
-/// A size as Windows shows it, in steps of 1024 with a Turkish decimal comma.
-pub fn format_size(bytes: u64) -> String {
+/// A size as Windows shows it, in steps of 1024.
+pub fn format_size(bytes: u64, lang: Language) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
-        return format!("{bytes} bayt");
+        return match lang {
+            Language::English => format!("{bytes} B"),
+            Language::Turkish => format!("{bytes} bayt"),
+        };
     }
     let mut value = bytes as f64 / 1024.0;
     let mut unit = 0;
@@ -61,7 +66,11 @@ pub fn format_size(bytes: u64) -> String {
         if tenths >= 10.0 {
             "10".to_owned()
         } else {
-            format!("{tenths:.1}").replace('.', ",")
+            let text = format!("{tenths:.1}");
+            match lang {
+                Language::English => text,
+                Language::Turkish => text.replace('.', ","),
+            }
         }
     } else {
         format!("{}", value.round() as u64)
@@ -71,13 +80,21 @@ pub fn format_size(bytes: u64) -> String {
 
 /// One line about what is being carried: the name and size of a single file,
 /// or how many there are and their size together.
-pub fn summary(files: &[DroppedFile]) -> String {
+pub fn summary(files: &[DroppedFile], lang: Language) -> String {
     let total: u64 = files.iter().map(|file| file.size).sum();
     match files {
         [] => String::new(),
         [only] if only.is_folder => only.name().to_owned(),
-        [only] => format!("{} · {}", only.name(), format_size(only.size)),
-        several => format!("{} dosya · {}", several.len(), format_size(total)),
+        [only] => format!("{} · {}", only.name(), format_size(only.size, lang)),
+        several => format!(
+            "{} {} · {}",
+            several.len(),
+            match lang {
+                Language::English => "files",
+                Language::Turkish => "dosya",
+            },
+            format_size(total, lang)
+        ),
     }
 }
 
@@ -114,19 +131,24 @@ mod tests {
 
     #[test]
     fn sizes_read_like_explorer() {
-        assert_eq!(format_size(0), "0 bayt");
-        assert_eq!(format_size(1023), "1023 bayt");
-        assert_eq!(format_size(1024), "1,0 KB");
-        assert_eq!(format_size(2_516_582), "2,4 MB");
-        assert_eq!(format_size(340 * 1024), "340 KB");
-        assert_eq!(format_size(10_485_000), "10 MB");
-        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3,0 GB");
+        assert_eq!(format_size(0, Language::Turkish), "0 bayt");
+        assert_eq!(format_size(1023, Language::Turkish), "1023 bayt");
+        assert_eq!(format_size(1024, Language::Turkish), "1,0 KB");
+        assert_eq!(format_size(2_516_582, Language::Turkish), "2,4 MB");
+        assert_eq!(format_size(340 * 1024, Language::Turkish), "340 KB");
+        assert_eq!(format_size(10_485_000, Language::Turkish), "10 MB");
+        assert_eq!(
+            format_size(3 * 1024 * 1024 * 1024, Language::Turkish),
+            "3,0 GB"
+        );
+        assert_eq!(format_size(1023, Language::English), "1023 B");
+        assert_eq!(format_size(2_516_582, Language::English), "2.4 MB");
     }
 
     #[test]
     fn a_summary_names_one_file_and_counts_several() {
         assert_eq!(
-            summary(&[file(r"C:\a\tatil.jpg", 2_516_582)]),
+            summary(&[file(r"C:\a\tatil.jpg", 2_516_582)], Language::Turkish),
             "tatil.jpg · 2,4 MB"
         );
         let three = [
@@ -134,13 +156,14 @@ mod tests {
             file("b.jpg", 1024 * 1024),
             file("c.pdf", 1024 * 1024),
         ];
-        assert_eq!(summary(&three), "3 dosya · 3,0 MB");
+        assert_eq!(summary(&three, Language::Turkish), "3 dosya · 3,0 MB");
+        assert_eq!(summary(&three, Language::English), "3 files · 3.0 MB");
         let folder = DroppedFile {
             path: r"C:\a\Belgeler".into(),
             size: 0,
             is_folder: true,
         };
-        assert_eq!(summary(&[folder]), "Belgeler");
-        assert_eq!(summary(&[]), "");
+        assert_eq!(summary(&[folder], Language::Turkish), "Belgeler");
+        assert_eq!(summary(&[], Language::Turkish), "");
     }
 }

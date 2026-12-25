@@ -7,6 +7,7 @@ use crate::activity::{Activity, Bubble, Icon, Kind, Millis};
 use crate::files::format_size;
 use crate::layout::ProgressStyle;
 use crate::qr::QrMatrix;
+use crate::settings::Language;
 
 /// How long the code waits to be scanned, and waits again after a download
 /// that broke off.
@@ -43,6 +44,7 @@ pub enum Direct {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transfer {
+    pub lang: Language,
     /// The file's name, or how many there are, for the compact pill.
     pub name: String,
     /// Name and size, for the open view.
@@ -117,8 +119,8 @@ impl Transfer {
                 permille: self.permille(),
                 amount: format!(
                     "{} / {}",
-                    format_size(sent.min(self.total)),
-                    format_size(self.total)
+                    format_size(sent.min(self.total), self.lang),
+                    format_size(self.total, self.lang)
                 ),
             },
             Stage::Done { .. } => Shown::Done,
@@ -207,6 +209,7 @@ mod tests {
 
     pub fn transfer(stage: Stage) -> Transfer {
         Transfer {
+            lang: Language::Turkish,
             name: "tatil.jpg".into(),
             summary: "tatil.jpg · 2,0 MB".into(),
             total: 2 * 1024 * 1024,
@@ -233,16 +236,19 @@ mod tests {
         assert!(view(&waiting, NUDGE_MS).nudge);
         // Not once the island's own network is on its way, nor while offline.
         let direct = Transfer {
+            lang: Language::Turkish,
             direct: Some(Direct::Preparing),
             ..waiting.clone()
         };
         assert!(!view(&direct, NUDGE_MS).nudge);
         let offline = Transfer {
+            lang: Language::Turkish,
             offline: true,
             ..waiting.clone()
         };
         assert!(!view(&offline, NUDGE_MS).nudge);
         let visited = Transfer {
+            lang: Language::Turkish,
             nudge_at: None,
             ..waiting
         };
