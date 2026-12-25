@@ -13,6 +13,15 @@ use crate::settings::Language;
 /// The longest request head accepted. Phones send well under 2 KB.
 pub const MAX_HEAD: usize = 8 * 1024;
 
+pub const PAGE_HEADERS: [(&str, &str); 3] = [
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'",
+    ),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Content-Type-Options", "nosniff"),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -26,6 +35,7 @@ pub struct Request {
     pub path: String,
     /// The raw value of a `Range` header, if there was one.
     pub range: Option<String>,
+    pub if_range: Option<String>,
 }
 
 /// Reads the head of a request, up to the blank line.
@@ -41,16 +51,24 @@ pub fn parse_request(head: &str) -> Option<Request> {
     if !first.next()?.starts_with("HTTP/1.") {
         return None;
     }
-    let range = lines.find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("range")
-            .then(|| value.trim().to_owned())
-    });
+    let mut range = None;
+    let mut if_range = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("range") && range.is_none() {
+            range = Some(value.trim().to_owned());
+        } else if name.eq_ignore_ascii_case("if-range") && if_range.is_none() {
+            if_range = Some(value.trim().to_owned());
+        }
+    }
     Some(Request {
         method,
         path,
         range,
+        if_range,
     })
 }
 
@@ -61,6 +79,7 @@ pub enum Route {
     Page,
     /// One of the files, by its place in the list.
     File(usize),
+    All,
     NotFound,
 }
 
@@ -74,10 +93,26 @@ pub fn route(path: &str, token: &str, files: usize) -> Route {
     }
     match parts.next() {
         None | Some("") => Route::Page,
+        Some("all") if files > 1 => Route::All,
         Some(index) => match index.parse::<usize>() {
             Ok(index) if index < files => Route::File(index),
             _ => Route::NotFound,
         },
+    }
+}
+
+pub fn etag(size: u64, modified: u64) -> String {
+    format!("\"{size:x}-{modified:x}\"")
+}
+
+pub fn resumable<'a>(
+    range: Option<&'a str>,
+    if_range: Option<&str>,
+    etag: &str,
+) -> Option<&'a str> {
+    match if_range {
+        Some(value) if value != etag => None,
+        _ => range,
     }
 }
 
@@ -190,34 +225,77 @@ fn escape_html(text: &str) -> String {
     escaped
 }
 
+pub struct Offered {
+    pub name: String,
+    pub size: u64,
+    pub is_folder: bool,
+}
+
 /// The page the phone opens: each file with a button that downloads it.
-pub fn page(token: &str, files: &[(String, u64)], lang: Language) -> String {
-    let (download, detail) = match lang {
+pub fn page(token: &str, files: &[Offered], lang: Language) -> String {
+    let (download, download_all, detail) = match lang {
         Language::English => (
             "Download",
+            "Download all (ZIP)",
             "Islora is sending from this computer. The link is only available on this network for a short time.",
         ),
         Language::Turkish => (
             "\u{130}ndir",
+            "T\u{fc}m\u{fc}n\u{fc} indir (ZIP)",
             "Islora bu bilgisayardan g\u{f6}nderiyor. Ba\u{11f}lant\u{131} yaln\u{131}zca bu a\u{11f}da ve k\u{131}sa bir s\u{fc}re a\u{e7}\u{131}k.",
         ),
     };
-    let mut rows = String::new();
-    for (index, (name, size)) in files.iter().enumerate() {
-        let size = format_size(*size, lang);
+    let mut body = format!("<p>{detail}</p>");
+    if files.len() > 1 {
+        let total = files
+            .iter()
+            .map(|file| file.size)
+            .fold(0, u64::saturating_add);
+        let total = format_size(total, lang);
         let _ = write!(
-            rows,
-            "<li><div><b>{}</b><span>{size}</span></div><a href=\"/{token}/{index}/{}\" download>{download}</a></li>",
-            escape_html(name),
-            percent_encode(name),
+            body,
+            "<a class=\"all\" href=\"/{token}/all/Islora.zip\" download>{download_all}<span>{total}</span></a>"
         );
     }
-    let title = match (lang, files.len() == 1) {
-        (Language::English, true) => "File ready",
-        (Language::English, false) => "Files ready",
-        (Language::Turkish, true) => "Dosya haz\u{131}r",
-        (Language::Turkish, false) => "Dosyalar haz\u{131}r",
+    body.push_str("<ul>");
+    for (index, file) in files.iter().enumerate() {
+        let size = format_size(file.size, lang);
+        let name = percent_encode(&file.name);
+        let suffix = if file.is_folder { ".zip" } else { "" };
+        let _ = write!(
+            body,
+            "<li><div><b>{}</b><span>{size}</span></div><a href=\"/{token}/{index}/{name}{suffix}\" download>{download}</a></li>",
+            escape_html(&file.name),
+        );
+    }
+    body.push_str("</ul>");
+    let title = match (lang, files) {
+        (Language::English, [only]) if only.is_folder => "Folder ready",
+        (Language::English, [_]) => "File ready",
+        (Language::English, _) => "Files ready",
+        (Language::Turkish, [only]) if only.is_folder => "Klas\u{f6}r haz\u{131}r",
+        (Language::Turkish, [_]) => "Dosya haz\u{131}r",
+        (Language::Turkish, _) => "Dosyalar haz\u{131}r",
     };
+    html_page(title, &body, lang)
+}
+
+pub fn gone_page(name: &str, lang: Language) -> String {
+    let (title, detail) = match lang {
+        Language::English => (
+            "File unavailable",
+            "is no longer available or cannot be read. Send it again.",
+        ),
+        Language::Turkish => (
+            "Dosyaya ula\u{15f}\u{131}lam\u{131}yor",
+            "art\u{131}k yerinde de\u{11f}il veya okunam\u{131}yor. Yeniden g\u{f6}nderin.",
+        ),
+    };
+    let body = format!("<p>{} {detail}</p>", escape_html(name));
+    html_page(title, &body, lang)
+}
+
+fn html_page(title: &str, body: &str, lang: Language) -> String {
     let language = lang.setting();
     format!(
         "<!doctype html><html lang=\"{language}\"><head><meta charset=\"utf-8\">\
@@ -231,9 +309,9 @@ li{{display:flex;align-items:center;gap:12px;padding:14px 0;border-top:1px solid
 li div{{flex:1;min-width:0}}b{{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}\
 span{{color:#9a9aa2;font-size:14px}}\
 a{{background:#2fbf71;color:#04170c;font-weight:600;text-decoration:none;padding:10px 18px;border-radius:999px}}\
-</style></head><body><main><h1>{title}</h1>\
-<p>{detail}</p>\
-<ul>{rows}</ul></main></body></html>"
+.all{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px 12px;margin-bottom:14px}}\
+.all span{{color:inherit}}\
+</style></head><body><main><h1>{title}</h1>{body}</main></body></html>"
     )
 }
 
@@ -242,13 +320,16 @@ pub fn response_head(status: u16, headers: &[(&str, String)]) -> String {
     let reason = match status {
         200 => "OK",
         206 => "Partial Content",
+        400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        410 => "Gone",
         416 => "Range Not Satisfiable",
         _ => "Error",
     };
     let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
     for (name, value) in headers {
+        let value = value.replace(['\r', '\n'], "");
         let _ = write!(head, "{name}: {value}\r\n");
     }
     head.push_str("Connection: close\r\nCache-Control: no-store\r\n\r\n");
@@ -279,7 +360,18 @@ mod tests {
 
     #[test]
     fn messages_follow_language() {
-        let files = [("a.txt".to_owned(), 1), ("b.txt".to_owned(), 2048)];
+        let files = [
+            Offered {
+                name: "a.txt".into(),
+                size: 1,
+                is_folder: false,
+            },
+            Offered {
+                name: "b.txt".into(),
+                size: 2048,
+                is_folder: false,
+            },
+        ];
         for (lang, single, multiple, button, detail, small_size, large_size) in [
             (
                 Language::English,
@@ -315,6 +407,158 @@ mod tests {
             assert!(multiple_page.contains(&format!("<span>{small_size}</span>")));
             assert!(multiple_page.contains(&format!("<span>{large_size}</span>")));
         }
+    }
+
+    #[test]
+    fn multiple_offers_add_a_zip_button_above_the_list() {
+        let files = [
+            Offered {
+                name: "A & B".into(),
+                size: 1024,
+                is_folder: true,
+            },
+            Offered {
+                name: "notes.txt".into(),
+                size: 1024,
+                is_folder: false,
+            },
+        ];
+        for (lang, title, download, all, total) in [
+            (
+                Language::English,
+                "Folder ready",
+                "Download",
+                "Download all (ZIP)",
+                "2.0 KB",
+            ),
+            (
+                Language::Turkish,
+                "Klas\u{f6}r haz\u{131}r",
+                "\u{130}ndir",
+                "T\u{fc}m\u{fc}n\u{fc} indir (ZIP)",
+                "2,0 KB",
+            ),
+        ] {
+            let folder = page("tok", &files[..1], lang);
+            assert!(folder.contains(&format!("<h1>{title}</h1>")));
+            assert!(folder.contains("A &amp; B"));
+            assert!(folder.contains(&format!(
+                "href=\"/tok/0/A%20%26%20B.zip\" download>{download}</a>"
+            )));
+            assert!(!folder.contains("/tok/all/"));
+            assert!(!page("tok", &files[1..], lang).contains("/tok/all/"));
+
+            let multiple = page("tok", &files, lang);
+            let (before, list) = multiple.split_once("<ul>").expect("item list");
+            assert!(before.contains("href=\"/tok/all/Islora.zip\""));
+            assert!(before.contains(all));
+            assert!(before.contains(total));
+            assert!(list.contains("/tok/0/A%20%26%20B.zip"));
+            assert!(list.contains("/tok/1/notes.txt"));
+        }
+    }
+
+    #[test]
+    fn the_zip_route_requires_multiple_offers_and_the_token() {
+        for path in ["/tok/all", "/tok/all/anything"] {
+            assert_eq!(route(path, "tok", 2), Route::All);
+            assert_eq!(route(path, "tok", 1), Route::NotFound);
+            assert_eq!(route(path, "other", 2), Route::NotFound);
+        }
+    }
+
+    #[test]
+    fn request_reads_both_range_headers_in_either_order() {
+        for headers in [
+            "RaNgE: bytes=5-\r\nIF-rAnGe:  \"a-b\" \r\n",
+            "iF-RaNgE: \"a-b\"\r\nrAnGe: bytes=5-\r\n",
+        ] {
+            let head = format!("GET /tok/0/file HTTP/1.1\r\n{headers}\r\n");
+            let request = parse_request(&head).expect("valid request");
+            assert_eq!(request.range.as_deref(), Some("bytes=5-"));
+            assert_eq!(request.if_range.as_deref(), Some("\"a-b\""));
+        }
+        let request = parse_request("GET /tok HTTP/1.1\r\n\r\n").expect("valid request");
+        assert_eq!(request.if_range, None);
+    }
+
+    #[test]
+    fn resuming_requires_an_exact_validator_when_one_is_sent() {
+        let tag = etag(10, 11);
+        let weak = format!("W/{tag}");
+        for validator in [
+            Some("\"a-c\""),
+            Some(weak.as_str()),
+            Some("Sat, 26 Dec 2026 00:00:00 GMT"),
+            Some(""),
+        ] {
+            assert_eq!(resumable(Some("bytes=5-"), validator, &tag), None);
+            assert_eq!(resumable(None, validator, &tag), None);
+        }
+        for validator in [None, Some(tag.as_str())] {
+            assert_eq!(
+                resumable(Some("bytes=5-"), validator, &tag),
+                Some("bytes=5-")
+            );
+            assert_eq!(resumable(None, validator, &tag), None);
+        }
+    }
+
+    #[test]
+    fn etags_include_size_and_modification_time() {
+        let tag = etag(10, 27);
+        assert!(tag.starts_with('"') && tag.ends_with('"'));
+        assert!(tag.contains('a') && tag.contains("1b"));
+        assert_eq!(tag, etag(10, 27));
+        assert_ne!(tag, etag(11, 27));
+        assert_ne!(tag, etag(10, 28));
+    }
+
+    #[test]
+    fn gone_page_escapes_the_name_and_asks_to_send_it_again() {
+        for (lang, title, detail) in [
+            (
+                Language::English,
+                "File unavailable",
+                "is no longer available or cannot be read. Send it again.",
+            ),
+            (
+                Language::Turkish,
+                "Dosyaya ula\u{15f}\u{131}lam\u{131}yor",
+                "art\u{131}k yerinde de\u{11f}il veya okunam\u{131}yor. Yeniden g\u{f6}nderin.",
+            ),
+        ] {
+            let html = gone_page("<a>&.txt", lang);
+            assert!(html.contains(&format!("<html lang=\"{}\">", lang.setting())));
+            assert!(html.contains(&format!("<h1>{title}</h1>")));
+            assert!(html.contains("&lt;a&gt;&amp;.txt"));
+            assert!(html.contains(detail));
+            assert!(!html.contains("<a>&.txt"));
+        }
+    }
+
+    #[test]
+    fn response_headers_cannot_create_new_lines_from_values() {
+        let head = response_head(
+            400,
+            &[("Example", "first\rsecond\nthird\r\nInjected: value".into())],
+        );
+        assert_eq!(
+            head,
+            "HTTP/1.1 400 Bad Request\r\nExample: firstsecondthirdInjected: value\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+        );
+        assert!(response_head(410, &[]).starts_with("HTTP/1.1 410 Gone\r\n"));
+        assert_eq!(
+            PAGE_HEADERS,
+            [
+                (
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'"
+                ),
+                ("Referrer-Policy", "no-referrer"),
+                ("X-Content-Type-Options", "nosniff"),
+            ]
+        );
     }
 
     #[test]
@@ -405,7 +649,12 @@ mod tests {
 
     #[test]
     fn the_page_escapes_names_and_links_each_file() {
-        let page = page("tok", &[("<b>.txt".to_owned(), 2048)], Language::Turkish);
+        let files = [Offered {
+            name: "<b>.txt".into(),
+            size: 2048,
+            is_folder: false,
+        }];
+        let page = page("tok", &files, Language::Turkish);
         assert!(page.contains("&lt;b&gt;.txt"));
         assert!(!page.contains("<b>.txt"));
         assert!(page.contains("href=\"/tok/0/%3Cb%3E.txt\""));

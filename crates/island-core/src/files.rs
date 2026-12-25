@@ -78,23 +78,35 @@ pub fn format_size(bytes: u64, lang: Language) -> String {
     format!("{text} {}", UNITS[unit])
 }
 
+pub fn count_label(files: &[DroppedFile], lang: Language) -> String {
+    let has_folder = files.iter().any(|file| file.is_folder);
+    let noun = match (lang, has_folder) {
+        (Language::English, false) => "files",
+        (Language::English, true) => "items",
+        (Language::Turkish, false) => "dosya",
+        (Language::Turkish, true) => "\u{f6}\u{11f}e",
+    };
+    format!("{} {noun}", files.len())
+}
+
 /// One line about what is being carried: the name and size of a single file,
 /// or how many there are and their size together.
 pub fn summary(files: &[DroppedFile], lang: Language) -> String {
-    let total: u64 = files.iter().map(|file| file.size).sum();
     match files {
         [] => String::new(),
-        [only] if only.is_folder => only.name().to_owned(),
+        [only] if only.is_folder && only.size == 0 => only.name().to_owned(),
         [only] => format!("{} · {}", only.name(), format_size(only.size, lang)),
-        several => format!(
-            "{} {} · {}",
-            several.len(),
-            match lang {
-                Language::English => "files",
-                Language::Turkish => "dosya",
-            },
-            format_size(total, lang)
-        ),
+        several => {
+            let label = count_label(several, lang);
+            if several.iter().any(|file| file.is_folder && file.size == 0) {
+                return label;
+            }
+            let total = several
+                .iter()
+                .map(|file| file.size)
+                .fold(0, u64::saturating_add);
+            format!("{label} \u{b7} {}", format_size(total, lang))
+        }
     }
 }
 
@@ -143,6 +155,44 @@ mod tests {
         );
         assert_eq!(format_size(1023, Language::English), "1023 B");
         assert_eq!(format_size(2_516_582, Language::English), "2.4 MB");
+    }
+
+    #[test]
+    fn a_summary_counts_folders_as_items_and_uses_only_known_totals() {
+        let mut folder = file("Docs", 1024);
+        folder.is_folder = true;
+        let papers = [file("a.txt", 512), file("b.txt", 512)];
+        for (lang, files_label, items_label, one_size, total_size) in [
+            (Language::English, "3 files", "3 items", "1.0 KB", "2.0 KB"),
+            (
+                Language::Turkish,
+                "3 dosya",
+                "3 \u{f6}\u{11f}e",
+                "1,0 KB",
+                "2,0 KB",
+            ),
+        ] {
+            assert_eq!(
+                count_label(
+                    &[papers[0].clone(), papers[1].clone(), file("c.txt", 0)],
+                    lang
+                ),
+                files_label
+            );
+            assert_eq!(
+                summary(std::slice::from_ref(&folder), lang),
+                format!("Docs \u{b7} {one_size}")
+            );
+            let mut mixed = [papers[0].clone(), folder.clone(), papers[1].clone()];
+            assert_eq!(count_label(&mixed, lang), items_label);
+            assert_eq!(
+                summary(&mixed, lang),
+                format!("{items_label} \u{b7} {total_size}")
+            );
+            mixed[1].size = 0;
+            assert_eq!(summary(&mixed, lang), items_label);
+            assert_eq!(summary(&mixed[1..2], lang), "Docs");
+        }
     }
 
     #[test]

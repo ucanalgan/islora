@@ -74,15 +74,12 @@ impl Zone {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropRefusal {
-    FoldersCannotBeSent,
     ImagesOnly,
 }
 
 impl DropRefusal {
     pub fn text(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (Self::FoldersCannotBeSent, Language::English) => "Folders cannot be sent",
-            (Self::FoldersCannotBeSent, Language::Turkish) => "Klas\u{f6}rler g\u{f6}nderilemez",
             (Self::ImagesOnly, Language::English) => "Images only",
             (Self::ImagesOnly, Language::Turkish) => "Yaln\u{131}zca g\u{f6}rseller",
         }
@@ -95,7 +92,7 @@ pub struct DropView {
     pub header: String,
     /// The zone under the pointer, which lights up.
     pub hovered: Option<Zone>,
-    /// Why a zone cannot take these files, if it cannot.
+    /// Kept for callers that construct the view directly.
     pub phone_refusal: Option<DropRefusal>,
     pub convert_refusal: Option<DropRefusal>,
 }
@@ -103,20 +100,18 @@ pub struct DropView {
 impl DropView {
     /// The panel for these files, with the zones that cannot take them marked.
     pub fn for_files(files: &[DroppedFile], lang: Language) -> Self {
-        let only_folders = !files.is_empty() && files.iter().all(|file| file.is_folder);
         let any_image = files.iter().any(DroppedFile::is_image);
         DropView {
             header: summary(files, lang),
             hovered: None,
-            phone_refusal: only_folders.then_some(DropRefusal::FoldersCannotBeSent),
+            phone_refusal: None,
             convert_refusal: (!any_image).then_some(DropRefusal::ImagesOnly),
         }
     }
 
     pub fn refusal(&self, zone: Zone) -> Option<DropRefusal> {
         match zone {
-            Zone::Shelf => None,
-            Zone::Phone => self.phone_refusal,
+            Zone::Shelf | Zone::Phone => None,
             Zone::Convert => self.convert_refusal,
         }
     }
@@ -309,11 +304,10 @@ mod tests {
             is_folder: true,
         };
         let view = DropView::for_files(&[folder], Language::Turkish);
-        for (lang, labels, phone, convert) in [
+        for (lang, labels, convert) in [
             (
                 Language::English,
                 ["Shelf", "Send to phone", "Convert"],
-                "Folders cannot be sent",
                 "Images only",
             ),
             (
@@ -323,15 +317,11 @@ mod tests {
                     "Telefona g\u{f6}nder",
                     "D\u{f6}n\u{fc}\u{15f}t\u{fc}r",
                 ],
-                "Klas\u{f6}rler g\u{f6}nderilemez",
                 "Yaln\u{131}zca g\u{f6}rseller",
             ),
         ] {
             assert_eq!(Zone::ALL.map(|zone| zone.label(lang)), labels);
-            assert_eq!(
-                view.refusal(Zone::Phone).map(|reason| reason.text(lang)),
-                Some(phone)
-            );
+            assert_eq!(view.refusal(Zone::Phone), None);
             assert_eq!(
                 view.refusal(Zone::Convert).map(|reason| reason.text(lang)),
                 Some(convert)
@@ -382,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn zones_refuse_what_they_cannot_use() {
+    fn phone_and_shelf_take_folders_and_convert_requires_an_image() {
         let file = |path: &str, is_folder| DroppedFile {
             path: path.into(),
             size: 10,
@@ -398,12 +388,17 @@ mod tests {
         );
         let papers = DropView::for_files(&[file("b.pdf", false)], Language::Turkish);
         assert_eq!(papers.convert_refusal, Some(DropRefusal::ImagesOnly));
-        let folders = DropView::for_files(&[file(r"C:\a\Klasör", true)], Language::Turkish);
-        assert_eq!(
-            folders.phone_refusal,
-            Some(DropRefusal::FoldersCannotBeSent)
-        );
-        assert_eq!(folders.refusal(Zone::Shelf), None);
+        let folder = file("C:\\a\\Klas\u{f6}r", true);
+        let mixed = [folder.clone(), file("b.pdf", false)];
+        for files in [std::slice::from_ref(&folder), &mixed[..]] {
+            let view = DropView::for_files(files, Language::Turkish);
+            for zone in [Zone::Phone, Zone::Shelf] {
+                let bounds = zone.bounds();
+                assert_eq!(view.refusal(zone), None);
+                assert_eq!(view.accepting(bounds.x + 10.0, bounds.y + 10.0), Some(zone));
+            }
+            assert_eq!(view.refusal(Zone::Convert), Some(DropRefusal::ImagesOnly));
+        }
     }
 
     #[test]
