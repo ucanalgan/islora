@@ -4497,7 +4497,7 @@ impl App {
         self.sync_artwork_accent();
         match update {
             Some(snapshot) => self.island.upsert_media(snapshot, self.now()),
-            None => self.island.remove(Kind::Media),
+            None => self.island.remove_media(self.now()),
         }
         self.refresh();
     }

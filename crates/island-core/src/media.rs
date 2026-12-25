@@ -9,6 +9,8 @@ use crate::layout::MediaButton;
 pub const PAUSED_LINGER_MS: Millis = 30_000;
 /// How long a new track is announced for.
 pub const TRACK_NOTICE_MS: Millis = 3_000;
+/// How long a player may take between two tracks, or to say all about the new one.
+pub const TRACK_SETTLE_MS: Millis = 5_000;
 /// How far the buttons beside play jump in a player without tracks to skip.
 pub const JUMP_BACK_MS: u64 = 10_000;
 pub const JUMP_FORWARD_MS: u64 = 30_000;

@@ -1,7 +1,7 @@
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
 use crate::drop::DropView;
 use crate::layout::{ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout};
-use crate::media::{MediaSnapshot, PAUSED_LINGER_MS, TRACK_NOTICE_MS};
+use crate::media::{MediaSnapshot, PAUSED_LINGER_MS, TRACK_NOTICE_MS, TRACK_SETTLE_MS};
 use crate::qr::QrMatrix;
 use crate::quick_controls::QuickControls;
 use crate::schedule::{EVENT_LEAD_MS, Upcoming};
@@ -207,6 +207,9 @@ pub struct Island {
     presets: [u64; TIMER_PRESETS.len()],
     /// Whether a new track is announced, which the user can turn off.
     announces_tracks: bool,
+    last_track: Option<LastTrack>,
+    /// When the player had nothing to show any more.
+    media_left_at: Option<Millis>,
     /// Whether the compact clock pill stays visible when nothing else is active.
     visible_idle: bool,
     /// Files being dragged over the island right now.
@@ -220,6 +223,16 @@ pub struct Island {
     /// pill, which a click there opens.
     bubble_kind: Option<Kind>,
     companion_kind: Option<Kind>,
+}
+
+/// The track the player reported last. It outlives the media activity, as some
+/// players report nothing at all for a moment between two tracks.
+#[derive(Clone, Debug)]
+struct LastTrack {
+    title: String,
+    artist: String,
+    /// When it took over from another one, until that has been dealt with.
+    new_since: Option<Millis>,
 }
 
 /// Volume or brightness as a ring in the bubble, while a view stays open.
@@ -691,7 +704,19 @@ impl Island {
         self.activities.iter().any(|activity| activity.kind == kind)
     }
 
+    /// The player shows nothing. That may only be the gap between two tracks, so
+    /// unlike `remove` this keeps in mind what played.
+    pub fn remove_media(&mut self, now: Millis) {
+        let last_track = self.last_track.take();
+        self.remove(Kind::Media);
+        self.last_track = last_track;
+        self.media_left_at.get_or_insert(now);
+    }
+
     pub fn remove(&mut self, kind: Kind) {
+        if kind == Kind::Media {
+            self.last_track = None;
+        }
         self.activities.retain(|a| a.kind != kind);
         self.held.retain(|(held, _)| *held != kind);
         self.pending_chimes.retain(|pending| *pending != kind);
@@ -721,13 +746,40 @@ impl Island {
 
     /// Announces a new track for a moment. Players often report the text first
     /// and the image a little later, which then joins the notice already up.
+    /// Some also report the new track as paused or without its details at first,
+    /// so it can still become news for a while after it came.
     fn announce_track(&mut self, snapshot: &MediaSnapshot, now: Millis) {
-        let before = self
-            .activities
-            .iter()
-            .find(|a| a.kind == Kind::Media)
-            .and_then(|a| a.media.as_ref());
-        let new_track = before.is_some_and(|before| !before.is_same_track(snapshot));
+        let left_at = self.media_left_at.take();
+        if left_at.is_some_and(|at| now.saturating_sub(at) > TRACK_SETTLE_MS) {
+            self.last_track = None;
+        }
+        let known = self.last_track.as_mut().is_some_and(|last| {
+            // An artist that was still missing makes no other track of it.
+            if last.title == snapshot.title && last.artist.is_empty() {
+                last.artist = snapshot.artist.clone();
+            }
+            last.title == snapshot.title && last.artist == snapshot.artist
+        });
+        if !known {
+            // The first track is what the user just started, and no news. In an
+            // open view the user sees the new one come.
+            let news = self.last_track.is_some() && self.announces_tracks && !self.is_open();
+            let new_since = news.then_some(now);
+            self.last_track = Some(LastTrack {
+                title: snapshot.title.clone(),
+                artist: snapshot.artist.clone(),
+                new_since,
+            });
+        }
+        // Only songs: the next video in a browser is no news.
+        if !snapshot.playing || !snapshot.is_music {
+            return;
+        }
+        let new_track = self
+            .last_track
+            .as_mut()
+            .and_then(|last| last.new_since.take())
+            .is_some_and(|since| now.saturating_sub(since) <= TRACK_SETTLE_MS);
         let up = self
             .activities
             .iter()
@@ -735,9 +787,7 @@ impl Island {
         let expires_at = up
             .and_then(|notice| notice.expires_at)
             .unwrap_or(now + TRACK_NOTICE_MS);
-        // Only songs: the next video in a browser is no news.
-        let news = (new_track || up.is_some()) && snapshot.playing && snapshot.is_music;
-        if news && self.announces_tracks && !self.is_open() {
+        if (new_track || up.is_some()) && self.announces_tracks && !self.is_open() {
             self.upsert(snapshot.track_notice(expires_at));
         }
     }
@@ -3285,6 +3335,85 @@ mod tests {
             island.frame(1_000).activity.map(|a| a.kind),
             Some(Kind::Media)
         );
+    }
+
+    /// Steps after a first song: a report, or `None` while there is no media.
+    fn announced_after(steps: &[(Millis, Option<MediaSnapshot>)]) -> bool {
+        let mut island = Island::new();
+        island.upsert_media(track("Bir", true), 0);
+        island.frame(0);
+        steps.iter().any(|(at, step)| {
+            match step {
+                Some(snapshot) => island.upsert_media(snapshot.clone(), *at),
+                None => island.remove_media(*at),
+            }
+            shown(&island.frame(*at)) == Some(Kind::NowPlaying)
+        })
+    }
+
+    #[test]
+    fn a_track_that_starts_paused_is_announced_once_it_plays() {
+        let steps = |plays_at| {
+            [
+                (1_000, Some(track("İki", false))),
+                (plays_at, Some(track("İki", true))),
+            ]
+        };
+        assert!(announced_after(&steps(1_300)));
+        // Resumed by the user much later, who knows what is playing.
+        assert!(!announced_after(&steps(1_001 + TRACK_SETTLE_MS)));
+    }
+
+    #[test]
+    fn a_track_after_a_moment_without_media_is_announced() {
+        let steps = |title, back_at| {
+            [
+                (1_000, None),
+                (1_100, None),
+                (back_at, Some(track(title, true))),
+            ]
+        };
+        assert!(announced_after(&steps("İki", 1_300)));
+        assert!(!announced_after(&steps("Bir", 1_300)));
+        assert!(!announced_after(&steps("İki", 1_001 + TRACK_SETTLE_MS)));
+    }
+
+    #[test]
+    fn a_track_known_as_a_song_only_later_is_announced() {
+        let unclear = MediaSnapshot {
+            is_music: false,
+            ..track("İki", true)
+        };
+        assert!(announced_after(&[
+            (1_000, Some(unclear)),
+            (1_300, Some(track("İki", true))),
+        ]));
+    }
+
+    #[test]
+    fn a_track_that_came_with_the_view_open_is_not_announced_after_it() {
+        for playing in [true, false] {
+            let mut island = Island::new();
+            island.upsert_media(track("Bir", true), 0);
+            island.click(0);
+            island.upsert_media(track("İki", playing), 500);
+            island.click(600);
+            island.upsert_media(track("İki", true), 700);
+            assert_eq!(shown(&island.frame(700)), Some(Kind::Media));
+        }
+    }
+
+    #[test]
+    fn a_late_artist_does_not_make_the_first_track_news() {
+        let mut island = Island::new();
+        let unnamed = MediaSnapshot {
+            artist: String::new(),
+            is_music: false,
+            ..track("Bir", true)
+        };
+        island.upsert_media(unnamed, 0);
+        island.upsert_media(track("Bir", true), 300);
+        assert_eq!(shown(&island.frame(300)), Some(Kind::Media));
     }
 
     #[test]
