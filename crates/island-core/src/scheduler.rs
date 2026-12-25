@@ -8,7 +8,7 @@ use crate::quick_controls::QuickControls;
 use crate::schedule::{EVENT_LEAD_MS, Upcoming};
 use crate::shelf::{Shelf, ShelfView};
 use crate::timer::Timer;
-use crate::transfer::{DONE_MS, Direct, Stage, Transfer, WAIT_MS};
+use crate::transfer::{DONE_MS, Direct, NUDGE_MS, Stage, Transfer, WAIT_MS};
 
 /// How long the clock stays up after a peek with nothing else to show.
 pub const PEEK_MS: Millis = 3_000;
@@ -218,6 +218,7 @@ pub struct Island {
     panel: Option<Panel>,
     shelf: Shelf,
     transfer: Option<Transfer>,
+    transfer_timed_out: bool,
     progress_style: ProgressStyle,
     task_layout: TaskLayout,
     /// What the last frame put in the bubble and beside the activity in the
@@ -461,15 +462,57 @@ impl Island {
         self.panel = None;
         self.home = false;
         self.transfer = Some(transfer);
+        self.transfer_timed_out = false;
         self.expanded = true;
         self.focused = Some(Kind::Transfer);
         self.collapse_at = None;
     }
 
+    pub fn transfer_listed(
+        &mut self,
+        now: Millis,
+        name: String,
+        summary: String,
+        total: u64,
+        count: usize,
+    ) {
+        if let Some(transfer) = &mut self.transfer {
+            transfer.name = name;
+            transfer.summary = summary;
+            transfer.total = total;
+            transfer.count = count;
+            if transfer.stage == Stage::Preparing {
+                transfer.stage = Stage::Waiting {
+                    until: now + WAIT_MS,
+                };
+                transfer.nudge_at = Some(now + NUDGE_MS);
+            }
+        }
+    }
+
+    pub fn transfer_new_code(&mut self, now: Millis, code: QrMatrix, network: String) {
+        if let Some(transfer) = &mut self.transfer
+            && matches!(transfer.stage, Stage::Waiting { .. })
+        {
+            transfer.code = std::sync::Arc::new(code);
+            transfer.network = network;
+            transfer.direct = None;
+            transfer.offline = false;
+            transfer.warning = None;
+            transfer.stage = Stage::Waiting {
+                until: now + WAIT_MS,
+            };
+            transfer.nudge_at = Some(now + NUDGE_MS);
+        }
+    }
+
     /// How much has gone so far, in bytes.
     pub fn transfer_progress(&mut self, sent: u64) {
         if let Some(transfer) = &mut self.transfer
-            && !matches!(transfer.stage, Stage::Done { .. })
+            && matches!(
+                transfer.stage,
+                Stage::Waiting { .. } | Stage::Sending { .. }
+            )
         {
             transfer.stage = Stage::Sending { sent };
         }
@@ -485,7 +528,13 @@ impl Island {
 
     /// The network is up: a code to join it, and the download code that
     /// works on it once the phone is there.
-    pub fn transfer_direct_ready(&mut self, join: QrMatrix, network: String, download: QrMatrix) {
+    pub fn transfer_direct_ready(
+        &mut self,
+        now: Millis,
+        join: QrMatrix,
+        network: String,
+        download: QrMatrix,
+    ) {
         if let Some(transfer) = &mut self.transfer {
             transfer.direct = Some(Direct::Ready {
                 code: std::sync::Arc::new(join),
@@ -493,6 +542,12 @@ impl Island {
             });
             transfer.code = std::sync::Arc::new(download);
             transfer.network = network;
+            // The first code may be about to expire.
+            if matches!(transfer.stage, Stage::Waiting { .. }) {
+                transfer.stage = Stage::Waiting {
+                    until: now + WAIT_MS,
+                };
+            }
         }
     }
 
@@ -553,11 +608,14 @@ impl Island {
             .is_some_and(|transfer| transfer.direct.is_some())
     }
 
-    /// The phone stopped before it had everything. The code waits again.
-    pub fn transfer_broke_off(&mut self, now: Millis) {
+    pub fn transfer_paused(&mut self, now: Millis, finished: usize) {
         if let Some(transfer) = &mut self.transfer
-            && matches!(transfer.stage, Stage::Sending { .. })
+            && matches!(
+                transfer.stage,
+                Stage::Waiting { .. } | Stage::Sending { .. }
+            )
         {
+            transfer.finished = transfer.finished.max(finished).min(transfer.count);
             transfer.stage = Stage::Waiting {
                 until: now + WAIT_MS,
             };
@@ -565,18 +623,24 @@ impl Island {
     }
 
     pub fn transfer_done(&mut self, now: Millis) {
+        self.transfer_timed_out = false;
         if let Some(transfer) = &mut self.transfer {
             transfer.stage = Stage::Done { at: now };
         }
     }
 
     pub fn cancel_transfer(&mut self) {
+        self.transfer_timed_out = false;
         if self.transfer.take().is_some() {
             self.remove(Kind::Transfer);
             if self.focused == Some(Kind::Transfer) {
                 self.close_expanded();
             }
         }
+    }
+
+    pub fn take_transfer_timeout(&mut self) -> bool {
+        std::mem::take(&mut self.transfer_timed_out)
     }
 
     pub fn transfer_stage(&self) -> Option<Stage> {
@@ -1339,10 +1403,11 @@ impl Island {
             let (over, finished) = match transfer.stage {
                 Stage::Waiting { until } => (until <= now, false),
                 Stage::Done { at } => (at + DONE_MS <= now, true),
-                Stage::Sending { .. } => (false, false),
+                Stage::Preparing | Stage::Sending { .. } => (false, false),
             };
             if over {
                 self.transfer = None;
+                self.transfer_timed_out = !finished;
                 if finished || self.focused == Some(Kind::Transfer) {
                     self.close_expanded();
                 }
@@ -3532,6 +3597,8 @@ mod tests {
             name: "a.jpg".into(),
             summary: "a.jpg · 1 KB".into(),
             total: 1000,
+            count: 1,
+            finished: 0,
             code: std::sync::Arc::new(
                 crate::qr::QrMatrix::encode("http://10.0.0.2:5000/x").expect("fits"),
             ),
@@ -3620,6 +3687,7 @@ mod tests {
         };
         assert_eq!(view(&mut island), Some(Direct::Preparing));
         island.transfer_direct_ready(
+            0,
             code("WIFI:T:WPA;S:Islora-K4FX;P:x;;"),
             "Islora-K4FX".into(),
             code("http://192.168.137.1:5000/t"),
@@ -3788,13 +3856,194 @@ mod tests {
         let mut island = Island::new();
         island.start_transfer(transfer());
         island.transfer_progress(100);
-        island.transfer_broke_off(60_000);
+        island.transfer_paused(60_000, 0);
         assert_eq!(
             island.transfer_stage(),
             Some(Stage::Waiting {
                 until: 60_000 + WAIT_MS
             })
         );
+    }
+
+    #[test]
+    fn preparing_keeps_the_view_open_and_never_expires() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            stage: Stage::Preparing,
+            ..transfer()
+        });
+        island.transfer_progress(100);
+        island.transfer_paused(0, 1);
+        island.set_hovered(true, 0);
+        island.set_hovered(false, 100);
+        let frame = island.frame(WAIT_MS * 2);
+        assert_eq!(frame.presentation, Presentation::Expanded);
+        assert_eq!(shown(&frame), Some(Kind::Transfer));
+        assert_eq!(frame.wake_at, None);
+        assert_eq!(island.transfer_stage(), Some(Stage::Preparing));
+        assert!(!island.take_transfer_timeout());
+
+        island.click(WAIT_MS * 2);
+        let frame = island.frame(WAIT_MS * 2);
+        assert_eq!(frame.presentation, Presentation::Compact);
+        assert_eq!(shown(&frame), Some(Kind::Transfer));
+    }
+
+    #[test]
+    fn listed_files_start_the_wait_and_the_suggestion_clock() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            stage: Stage::Preparing,
+            ..transfer()
+        });
+        let now = WAIT_MS * 2;
+        island.transfer_listed(now, "3 files".into(), "3 files, 2 KB".into(), 2000, 3);
+        let listed = island.transfer.as_ref().expect("transfer");
+        assert_eq!(listed.name, "3 files");
+        assert_eq!(listed.summary, "3 files, 2 KB");
+        assert_eq!(listed.total, 2000);
+        assert_eq!(listed.count, 3);
+        assert_eq!(
+            listed.stage,
+            Stage::Waiting {
+                until: now + WAIT_MS
+            }
+        );
+        assert_eq!(listed.nudge_at, Some(now + NUDGE_MS));
+    }
+
+    #[test]
+    fn pausing_between_files_keeps_the_highest_finished_count() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            count: 3,
+            ..transfer()
+        });
+        island.transfer_progress(100);
+        for (now, reported, expected) in [(10, 2, 2), (20, 1, 2), (30, 8, 3)] {
+            island.transfer_paused(now, reported);
+            let paused = island.transfer.as_ref().expect("transfer");
+            assert_eq!(paused.count, 3);
+            assert_eq!(paused.finished, expected);
+            assert_eq!(
+                paused.stage,
+                Stage::Waiting {
+                    until: now + WAIT_MS
+                }
+            );
+        }
+        island.transfer_done(40);
+        island.transfer_progress(50);
+        island.transfer_paused(50, 0);
+        assert_eq!(island.transfer_stage(), Some(Stage::Done { at: 40 }));
+    }
+
+    #[test]
+    fn a_new_code_keeps_a_closed_view_closed() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            count: 3,
+            finished: 1,
+            direct: Some(Direct::Preparing),
+            offline: true,
+            warning: Some("A warning".into()),
+            ..transfer()
+        });
+        island.click(0);
+        let download = QrMatrix::encode("http://10.0.1.2:5000/x").expect("fits");
+        island.transfer_new_code(100, download.clone(), "New network".into());
+        let frame = island.frame(100);
+        assert_eq!(frame.presentation, Presentation::Compact);
+        let view = frame.activity.and_then(|a| a.transfer).expect("view");
+        assert_eq!(view.code.as_ref(), &download);
+        assert_eq!(view.network, "New network");
+        assert_eq!(view.direct, None);
+        assert_eq!(view.warning, None);
+        assert!(!view.offline);
+        assert_eq!(
+            island.transfer_stage(),
+            Some(Stage::Waiting {
+                until: 100 + WAIT_MS
+            })
+        );
+        let waiting = island.transfer.as_ref().expect("transfer");
+        assert_eq!(waiting.nudge_at, Some(100 + NUDGE_MS));
+        assert_eq!(waiting.finished, 1);
+    }
+
+    #[test]
+    fn a_new_code_only_changes_a_waiting_send() {
+        for stage in [
+            Stage::Preparing,
+            Stage::Sending { sent: 100 },
+            Stage::Done { at: 0 },
+        ] {
+            let mut island = Island::new();
+            let original = Transfer {
+                stage,
+                ..transfer()
+            };
+            island.start_transfer(original.clone());
+            island.transfer_new_code(
+                100,
+                QrMatrix::encode("http://10.0.1.2:5000/x").expect("fits"),
+                "New network".into(),
+            );
+            assert_eq!(island.transfer.as_ref(), Some(&original));
+        }
+    }
+
+    #[test]
+    fn the_own_network_gets_a_full_wait_when_ready() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        island.transfer_direct_preparing();
+        let now = WAIT_MS - 1;
+        island.transfer_direct_ready(
+            now,
+            QrMatrix::encode("WIFI:T:WPA;S:Islora-K4FX;P:x;;").expect("fits"),
+            "Islora-K4FX".into(),
+            QrMatrix::encode("http://192.168.137.1:5000/t").expect("fits"),
+        );
+        assert_eq!(island.frame(WAIT_MS).presentation, Presentation::Expanded);
+        assert_eq!(
+            island.transfer_stage(),
+            Some(Stage::Waiting {
+                until: now + WAIT_MS
+            })
+        );
+    }
+
+    #[test]
+    fn a_waiting_timeout_is_reported_once() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        island.frame(WAIT_MS - 1);
+        assert!(!island.take_transfer_timeout());
+        island.frame(WAIT_MS);
+        assert!(island.take_transfer_timeout());
+        island.frame(WAIT_MS + 1);
+        assert!(!island.take_transfer_timeout());
+    }
+
+    #[test]
+    fn stopping_finishing_or_starting_clears_a_pending_timeout() {
+        let mut island = Island::new();
+        for clear in [
+            Island::cancel_transfer,
+            |island: &mut Island| island.transfer_done(WAIT_MS),
+            |island: &mut Island| island.start_transfer(transfer()),
+        ] {
+            island.start_transfer(transfer());
+            island.frame(WAIT_MS);
+            clear(&mut island);
+            assert!(!island.take_transfer_timeout());
+        }
+
+        island.start_transfer(transfer());
+        island.transfer_done(0);
+        island.frame(DONE_MS);
+        assert!(!island.take_transfer_timeout());
     }
 
     #[test]
