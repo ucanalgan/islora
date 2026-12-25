@@ -796,7 +796,7 @@ fn it_drops_out_of_the_edge_spreads_and_goes_back() {
             .any(|p| p.neck > 1.0 && p.pill.top + p.pill.height > 20.0)
     );
     // Then it is a ball of its own, before it spreads.
-    assert!(poses.iter().any(|p| {
+    assert!(poses[..8].iter().any(|p| {
         let round = p.pill.width / p.pill.height;
         p.pill.top > 0.0 && (round - 1.0).abs() < 0.2 && p.neck < 1.0
     }));
@@ -811,21 +811,57 @@ fn it_drops_out_of_the_edge_spreads_and_goes_back() {
 /// The text must not stand beside the glass while the drop still spreads.
 #[test]
 fn the_glass_is_wide_enough_once_the_text_shows() {
+    let notch = Rounded {
+        top: -44.0,
+        height: 299.0,
+        ..OPEN
+    };
+    let beside = Rounded {
+        left: 510.0,
+        top: 12.0,
+        width: 54.0,
+        height: 54.0,
+        radius: 27.0,
+    };
+    for goal in [OPEN, notch] {
+        let (mut glass, _messages) = worker(SIZE, SCALE);
+        let across = glass_grows();
+        let script = vec![
+            (0, Message::Shown(true, false)),
+            (0, Message::Pill(goal, Some((across, trailing(across))))),
+            (0, Message::Bubble(beside, Some(across), None)),
+        ];
+        let poses = play(&mut glass, script, 500);
+        let at = |time: Duration| &poses[(time.as_millis() as usize * 60).div_ceil(1000)];
+        // A fade is half done after a fifth of its time.
+        let half = at(CONTENT_ON_GLASS_DELAY + CONTENT_ON_GLASS_FADE / 5);
+        let whole = at(CONTENT_ON_GLASS_DELAY + CONTENT_ON_GLASS_FADE);
+        for (pose, part) in [(half, 0.92), (whole, 0.97)] {
+            assert!(pose.pill.width > goal.width * part, "{pose:?}");
+            assert!(pose.pill.height > goal.height * part, "{pose:?}");
+            assert!(pose.bubble.width > beside.width * (part - 0.05), "{pose:?}");
+        }
+    }
+}
+
+/// It comes back from where it is instead of dropping in anew.
+#[test]
+fn a_notch_called_back_before_it_goes_up_turns_round() {
     let (mut glass, _messages) = worker(SIZE, SCALE);
-    let grow = Some((glass_grows(), trailing(glass_grows())));
-    let script = vec![
-        (0, Message::Shown(true, false)),
-        (0, Message::Pill(OPEN, grow)),
-    ];
-    let poses = play(&mut glass, script, 1000);
-    let frame = |time: Duration| (time.as_millis() * 60 / 1000) as usize + 1;
-    // The fade starts slowly, so at its delay there is nothing to see yet.
-    let seen = &poses[frame(CONTENT_ON_GLASS_DELAY + CONTENT_ON_GLASS_FADE / 5)].pill;
-    assert!(seen.width > OPEN.width * 0.9, "{seen:?}");
-    assert!(seen.height > OPEN.height * 0.85, "{seen:?}");
-    let whole = &poses[frame(CONTENT_ON_GLASS_DELAY + CONTENT_ON_GLASS_FADE)].pill;
-    assert!(whole.width > OPEN.width * 0.97, "{whole:?}");
-    assert!(whole.height > OPEN.height * 0.95, "{whole:?}");
+    let notch = Rounded {
+        top: -44.0,
+        height: 299.0,
+        ..OPEN
+    };
+    glass.take(Message::Shown(true, true));
+    glass.take(Message::Pill(notch, None));
+    glass.take(Message::Shown(false, false));
+    glass.step(0.02, Instant::now());
+    let left = glass.pill.now();
+    assert!(left.top < 0.0);
+    glass.take(Message::Shown(true, false));
+    assert_eq!(glass.pill.now(), left);
+    assert_eq!(glass.stage, Stage::Set);
 }
 
 #[test]
@@ -1384,7 +1420,7 @@ fn readme_hero() {
             (TIMER, Message::Pill(place(small, slide), grow())),
             (
                 TIMER,
-                Message::Bubble(beside, Some(LIVELY), Some(inside(place(small, 0.0)))),
+                Message::Bubble(beside, Some(glass_grows()), Some(inside(place(small, 0.0)))),
             ),
             (
                 OPEN,

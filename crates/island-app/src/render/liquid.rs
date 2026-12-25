@@ -1462,7 +1462,11 @@ impl Worker {
     }
 
     fn come(&mut self, plain: bool) {
-        let returns = matches!(self.stage, Stage::Leaving { .. }) && self.pill.now().top > 0.0;
+        // A notch reaches above the edge even while all of it is still there.
+        let returns = match self.stage {
+            Stage::Leaving { up } => !up || self.pill.now().top > 0.0,
+            _ => false,
+        };
         self.waiting_bubble = None;
         if plain || returns {
             // Called back before it was gone: it turns round where it is.
@@ -1490,7 +1494,7 @@ impl Worker {
         self.stage = Stage::Leaving { up: false };
         let (middle, scale) = (self.middle(), self.scale);
         let top = (DROP_TOP - 2.0) * scale;
-        let gather = Some(perceived(0.13, 0.0));
+        let gather = Some(perceived(0.15, 0.0));
         self.pill.go(drop_at(middle, top, scale), gather, gather);
         let bubble = self.bubble.now();
         if bubble.width > 0.5 {

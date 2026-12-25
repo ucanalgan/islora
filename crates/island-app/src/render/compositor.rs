@@ -64,9 +64,9 @@ const LEAVE_DELAY: Duration = Duration::from_millis(30);
 const LEAVE_SCALE: f32 = 0.92;
 /// On liquid glass the content comes once the drop has spread, and is gone before
 /// it draws together.
-pub(super) const CONTENT_ON_GLASS_DELAY: Duration = Duration::from_millis(220);
-pub(super) const CONTENT_ON_GLASS_FADE: Duration = Duration::from_millis(90);
-pub(super) const CONTENT_OFF_GLASS_FADE: Duration = Duration::from_millis(70);
+pub(super) const CONTENT_ON_GLASS_DELAY: Duration = Duration::from_millis(240);
+pub(super) const CONTENT_ON_GLASS_FADE: Duration = Duration::from_millis(80);
+pub(super) const CONTENT_OFF_GLASS_FADE: Duration = Duration::from_millis(40);
 /// The dip the island gives under a click, as a pressed thing would.
 const PRESS_SCALE: f32 = 0.97;
 const PRESS_TIME: Duration = Duration::from_millis(280);
