@@ -26,7 +26,8 @@ use island_core::indicator::{SCREENSHOT_MS, cpu_percent, memory_percent};
 use island_core::layout::LiquidLook;
 use island_core::layout::{
     QUICK_SHORTCUT, TIMER_PRESETS, WavePattern, WaveShape, WaveStyle, on_event_hide,
-    on_home_shortcut, on_progress_bar, on_settings_shortcut, preset_at, progress_fraction,
+    on_home_shortcut, on_media_info, on_progress_bar, on_settings_shortcut, preset_at,
+    progress_fraction,
 };
 use island_core::media::{RepeatMode, Sides};
 use island_core::notifications::{Notice, NotificationQueue};
@@ -1608,6 +1609,13 @@ impl App {
                     });
                     if let Some(button) = button {
                         self.press_media(button, now);
+                        return;
+                    }
+                    // The demo's track is made up, and has no player.
+                    if on_media_info(pill_x, pill_y) && self.demo_step.is_none() {
+                        self.media.show_player();
+                        self.island.click(now);
+                        self.refresh();
                         return;
                     }
                 }

@@ -29,6 +29,8 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::Result;
 
+use crate::platform::player;
+
 pub const MSG_MEDIA: u32 = WM_APP + 4;
 
 const TICKS_PER_MS: i64 = 10_000;
@@ -66,6 +68,7 @@ enum Signal {
     Pause(u64),
     Play(u64),
     Seek(u64),
+    ShowPlayer,
 }
 
 /// What the media thread tells the app, in order.
@@ -148,6 +151,11 @@ impl MediaSource {
 
     pub fn seek(&self, position_ms: u64) {
         let _ = self.signals.send(Signal::Seek(position_ms));
+    }
+
+    /// Brings the app that plays to the front.
+    pub fn show_player(&self) {
+        let _ = self.signals.send(Signal::ShowPlayer);
     }
 
     /// Everything that arrived since the last call, oldest first. Nothing is
@@ -377,6 +385,14 @@ impl Worker {
                     Signal::Pause(session) => commands.push(Command::Pause(session)),
                     Signal::Play(session) => commands.push(Command::Play(session)),
                     Signal::Seek(position_ms) => seek = Some(position_ms),
+                    Signal::ShowPlayer => {
+                        if let Some(id) = tracked
+                            .as_ref()
+                            .and_then(|tracked| tracked.session.SourceAppUserModelId().ok())
+                        {
+                            player::show(id.to_string(), metadata.title.clone());
+                        }
+                    }
                 }
             }
 
