@@ -2464,7 +2464,7 @@ mod tests {
             ConfigStatus::ReadOnly,
             ConfigStatus::RestartNeeded,
         ]
-        .map(|status| status.lines());
+        .map(|status| status.lines(Language::Turkish));
         for lines in longest {
             for update in EVERY_UPDATE_STATUS {
                 for (preview, note) in [(true, false), (false, true), (false, false)] {
@@ -2557,7 +2557,7 @@ mod tests {
             ConfigStatus::RestartNeeded,
         ] {
             let mut current = state(Page::Updates);
-            let (what, todo) = status.lines();
+            let (what, todo) = status.lines(Language::Turkish);
             current.config_status = Some((what, todo));
             let view = view(&current);
             for text in [what, todo] {

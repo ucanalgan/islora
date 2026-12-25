@@ -1,6 +1,7 @@
 //! Sending files to a phone: the code waits to be scanned, the files go, and
 //! the island says so. The server itself lives in the app.
 
+use crate::i18n::{percent as percent_text, t};
 use std::sync::Arc;
 
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis};
@@ -151,7 +152,7 @@ impl Transfer {
             ),
             Shown::Sending { .. } => (
                 self.name.clone(),
-                format!("%{percent}"),
+                percent_text(percent),
                 Icon::Phone,
                 Bubble::Count {
                     value: percent.to_string(),
@@ -166,7 +167,7 @@ impl Transfer {
                     _ => now,
                 };
                 (
-                    "Gönderildi".to_owned(),
+                    t("Sent", "Gönderildi").to_owned(),
                     String::new(),
                     Icon::Check,
                     Bubble::Symbol(Icon::Check),
@@ -177,7 +178,7 @@ impl Transfer {
         Activity {
             leading,
             trailing,
-            title: "Telefona gönder".into(),
+            title: t("Send to phone", "Telefona gönder").into(),
             detail: self.summary.clone(),
             icon: Some(icon),
             badge: Some(badge),
@@ -278,6 +279,10 @@ mod tests {
         let activity =
             transfer(Stage::Sending { sent: 1024 * 1024 }).activity(0, ProgressStyle::Edge);
         assert_eq!(activity.trailing, "%50");
+        crate::i18n::set(crate::settings::Language::English);
+        let english =
+            transfer(Stage::Sending { sent: 1024 * 1024 }).activity(0, ProgressStyle::Edge);
+        assert_eq!(english.trailing, "50%");
         assert_eq!(
             activity.badge,
             Some(Bubble::Count {

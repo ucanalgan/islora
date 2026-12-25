@@ -11,7 +11,7 @@ pub(crate) const STARTUP_NOTICE_MS: Millis = 6_000;
 const UPDATE_NOTICE_MS: Millis = 6_000;
 
 pub(crate) fn startup_activity(notice: StartupNotice, now: Millis) -> Activity {
-    let (title, detail) = notice.text();
+    let (title, detail) = notice.text(crate::i18n::current());
     Activity {
         title: title.to_owned(),
         detail: detail.to_owned(),
@@ -150,45 +150,105 @@ pub(crate) fn health(status: Option<ConfigStatus>, writes_allowed: bool) -> Heal
 }
 
 impl StartupNotice {
-    pub(crate) fn text(self) -> (&'static str, &'static str) {
+    pub(crate) fn text(self, language: Language) -> (&'static str, &'static str) {
         match self {
             Self::MigrationFailed => (
-                "Ayarlar ta\u{15f}\u{131}namad\u{131}",
-                "Eski ayarlarla devam ediliyor",
+                tf(
+                    language,
+                    "Settings couldn't be moved",
+                    "Ayarlar ta\u{15f}\u{131}namad\u{131}",
+                ),
+                tf(
+                    language,
+                    "The old settings are used",
+                    "Eski ayarlarla devam ediliyor",
+                ),
             ),
             Self::Recovery => (
-                "Ayar dosyas\u{131} onar\u{131}m bekliyor",
-                "De\u{11f}i\u{15f}iklikler kaydedilmiyor",
+                tf(
+                    language,
+                    "The settings file needs repair",
+                    "Ayar dosyas\u{131} onar\u{131}m bekliyor",
+                ),
+                tf(
+                    language,
+                    "Changes are not saved",
+                    "De\u{11f}i\u{15f}iklikler kaydedilmiyor",
+                ),
             ),
             Self::ReadOnly => (
-                "Ayarlar salt okunur",
-                "Dosya daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait",
+                tf(language, "Settings are read-only", "Ayarlar salt okunur"),
+                tf(
+                    language,
+                    "The file belongs to a newer version of Islora",
+                    "Dosya daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait",
+                ),
             ),
         }
     }
 }
 impl ConfigStatus {
-    pub(crate) fn lines(self) -> (&'static str, &'static str) {
+    pub(crate) fn lines(self, language: Language) -> (&'static str, &'static str) {
         match self {
             Self::MigrationFailed => (
-                "Ayarlar yeni bi\u{e7}ime ta\u{15f}\u{131}namad\u{131}; dosyan\u{131}z de\u{11f}i\u{15f}medi.",
-                "Eski ayarlarla \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor. Dosya de\u{11f}i\u{15f}irse sonraki a\u{e7}\u{131}l\u{131}\u{15f}ta yeniden denenir.",
+                tf(
+                    language,
+                    "Settings couldn't be moved to the new format; your file is unchanged.",
+                    "Ayarlar yeni bi\u{e7}ime ta\u{15f}\u{131}namad\u{131}; dosyan\u{131}z de\u{11f}i\u{15f}medi.",
+                ),
+                tf(
+                    language,
+                    "Your old settings are in use. If the file changes, the next launch tries again.",
+                    "Eski ayarlarla \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor. Dosya de\u{11f}i\u{15f}irse sonraki a\u{e7}\u{131}l\u{131}\u{15f}ta yeniden denenir.",
+                ),
             ),
             Self::Legacy => (
-                "Ayar dosyas\u{131} eski ya da hatal\u{131}; uyumluluk modunda \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor.",
-                "Dosyay\u{131} a\u{15f}a\u{11f}\u{131}daki \"Ayar dosyas\u{131}\" sat\u{131}r\u{131}ndan a\u{e7}\u{131}p denetleyebilirsiniz.",
+                tf(
+                    language,
+                    "The settings file is old or faulty; it is used in compatibility mode.",
+                    "Ayar dosyas\u{131} eski ya da hatal\u{131}; uyumluluk modunda \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor.",
+                ),
+                tf(
+                    language,
+                    "You can check it with the \"Settings file\" row below.",
+                    "Dosyay\u{131} a\u{15f}a\u{11f}\u{131}daki \"Ayar dosyas\u{131}\" sat\u{131}r\u{131}ndan a\u{e7}\u{131}p denetleyebilirsiniz.",
+                ),
             ),
             Self::Recovery => (
-                "Ayar dosyas\u{131} onar\u{131}m bekliyor; de\u{11f}i\u{15f}iklikler kaydedilmiyor.",
-                "Dosyay\u{131} d\u{fc}zeltip 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
+                tf(
+                    language,
+                    "The settings file needs repair; changes are not saved.",
+                    "Ayar dosyas\u{131} onar\u{131}m bekliyor; de\u{11f}i\u{15f}iklikler kaydedilmiyor.",
+                ),
+                tf(
+                    language,
+                    "Correct the file, then try again with 'Reload calendar & settings'.",
+                    "Dosyay\u{131} d\u{fc}zeltip 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
+                ),
             ),
             Self::ReadOnly => (
-                "Ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait; salt okunur.",
-                "De\u{11f}i\u{15f}iklik yapmak i\u{e7}in Islora'y\u{131} g\u{fc}ncelleyin.",
+                tf(
+                    language,
+                    "The settings file belongs to a newer version of Islora; it is read-only.",
+                    "Ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait; salt okunur.",
+                ),
+                tf(
+                    language,
+                    "Update Islora to make changes.",
+                    "De\u{11f}i\u{15f}iklik yapmak i\u{e7}in Islora'y\u{131} g\u{fc}ncelleyin.",
+                ),
             ),
             Self::RestartNeeded => (
-                "Ayarlar \u{15f}u anda kaydedilemiyor.",
-                "'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
+                tf(
+                    language,
+                    "Settings can't be saved right now.",
+                    "Ayarlar \u{15f}u anda kaydedilemiyor.",
+                ),
+                tf(
+                    language,
+                    "Try again with 'Reload calendar & settings'.",
+                    "'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin.",
+                ),
             ),
         }
     }
@@ -208,7 +268,7 @@ mod tests {
             StartupNotice::Recovery,
             StartupNotice::ReadOnly,
         ] {
-            let (title, detail) = notice.text();
+            let (title, detail) = notice.text(crate::i18n::current());
             let activity = startup_activity(notice, 1_000);
             assert_eq!(activity.kind, island_core::Kind::Notification);
             assert_eq!(activity.icon, Some(island_core::Icon::Warning));
@@ -599,11 +659,13 @@ mod tests {
             ConfigStatus::ReadOnly,
             ConfigStatus::RestartNeeded,
         ];
-        for (a, b) in notices
+        let texts = [Language::English, Language::Turkish]
             .into_iter()
-            .map(StartupNotice::text)
-            .chain(statuses.into_iter().map(ConfigStatus::lines))
-        {
+            .flat_map(|language| {
+                let notices = notices.iter().map(move |notice| notice.text(language));
+                notices.chain(statuses.iter().map(move |status| status.lines(language)))
+            });
+        for (a, b) in texts {
             for line in [a, b] {
                 assert!(!line.is_empty());
                 assert!(
@@ -625,7 +687,9 @@ mod tests {
     #[test]
     fn reload_texts_name_the_reload_action() {
         for status in [ConfigStatus::Recovery, ConfigStatus::RestartNeeded] {
-            let line = status.lines().1;
+            let english = status.lines(Language::English).1;
+            assert!(english.contains("'Reload calendar & settings'"));
+            let line = status.lines(Language::Turkish).1;
             assert!(line.contains("'Takvimi ve ayarlar\u{131} yenile'"));
             assert!(!line.contains("yeniden ba\u{15f}lat"));
         }
@@ -634,56 +698,56 @@ mod tests {
     #[test]
     fn texts_decode_exactly() {
         assert_eq!(
-            StartupNotice::MigrationFailed.text(),
+            StartupNotice::MigrationFailed.text(Language::Turkish),
             (
                 "Ayarlar ta\u{15f}\u{131}namad\u{131}",
                 "Eski ayarlarla devam ediliyor"
             )
         );
         assert_eq!(
-            StartupNotice::Recovery.text(),
+            StartupNotice::Recovery.text(Language::Turkish),
             (
                 "Ayar dosyas\u{131} onar\u{131}m bekliyor",
                 "De\u{11f}i\u{15f}iklikler kaydedilmiyor"
             )
         );
         assert_eq!(
-            StartupNotice::ReadOnly.text(),
+            StartupNotice::ReadOnly.text(Language::Turkish),
             (
                 "Ayarlar salt okunur",
                 "Dosya daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait"
             )
         );
         assert_eq!(
-            ConfigStatus::MigrationFailed.lines(),
+            ConfigStatus::MigrationFailed.lines(Language::Turkish),
             (
                 "Ayarlar yeni bi\u{e7}ime ta\u{15f}\u{131}namad\u{131}; dosyan\u{131}z de\u{11f}i\u{15f}medi.",
                 "Eski ayarlarla \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor. Dosya de\u{11f}i\u{15f}irse sonraki a\u{e7}\u{131}l\u{131}\u{15f}ta yeniden denenir."
             )
         );
         assert_eq!(
-            ConfigStatus::Legacy.lines(),
+            ConfigStatus::Legacy.lines(Language::Turkish),
             (
                 "Ayar dosyas\u{131} eski ya da hatal\u{131}; uyumluluk modunda \u{e7}al\u{131}\u{15f}\u{131}l\u{131}yor.",
                 "Dosyay\u{131} a\u{15f}a\u{11f}\u{131}daki \"Ayar dosyas\u{131}\" sat\u{131}r\u{131}ndan a\u{e7}\u{131}p denetleyebilirsiniz."
             )
         );
         assert_eq!(
-            ConfigStatus::Recovery.lines(),
+            ConfigStatus::Recovery.lines(Language::Turkish),
             (
                 "Ayar dosyas\u{131} onar\u{131}m bekliyor; de\u{11f}i\u{15f}iklikler kaydedilmiyor.",
                 "Dosyay\u{131} d\u{fc}zeltip 'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin."
             )
         );
         assert_eq!(
-            ConfigStatus::ReadOnly.lines(),
+            ConfigStatus::ReadOnly.lines(Language::Turkish),
             (
                 "Ayar dosyas\u{131} daha yeni bir Islora s\u{fc}r\u{fc}m\u{fc}ne ait; salt okunur.",
                 "De\u{11f}i\u{15f}iklik yapmak i\u{e7}in Islora'y\u{131} g\u{fc}ncelleyin."
             )
         );
         assert_eq!(
-            ConfigStatus::RestartNeeded.lines(),
+            ConfigStatus::RestartNeeded.lines(Language::Turkish),
             (
                 "Ayarlar \u{15f}u anda kaydedilemiyor.",
                 "'Takvimi ve ayarlar\u{131} yenile' ile yeniden deneyin."

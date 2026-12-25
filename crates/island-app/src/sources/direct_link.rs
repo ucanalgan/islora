@@ -3,6 +3,7 @@
 //! act as a small access point that any phone joins like a normal network,
 //! while the computer stays on its own Wi-Fi. It lives only during a send.
 
+use crate::i18n::t;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -115,7 +116,10 @@ fn run(network: &str, passphrase: &str, stopped: &Receiver<()>, report: &dyn Fn(
     let Some((index, address)) = found else {
         let _ = publisher.Stop();
         if stopped.try_recv().is_err() {
-            report(DirectEvent::Failed("Ağın adresi alınamadı"));
+            report(DirectEvent::Failed(t(
+                "Couldn't get the network's address",
+                "Ağın adresi alınamadı",
+            )));
         }
         return;
     };
@@ -136,7 +140,12 @@ fn start(
     network: &str,
     passphrase: &str,
 ) -> Result<WiFiDirectAdvertisementPublisher, &'static str> {
-    let failed = |_| "Windows doğrudan bağlantıyı başlatamadı";
+    let failed = |_| {
+        t(
+            "Windows couldn't start the direct connection",
+            "Windows doğrudan bağlantıyı başlatamadı",
+        )
+    };
     let publisher = WiFiDirectAdvertisementPublisher::new().map_err(failed)?;
     let advertisement = publisher.Advertisement().map_err(failed)?;
     advertisement
@@ -176,7 +185,10 @@ fn start(
             Ok(_) => {}
             Err(_) => {
                 let _ = publisher.Stop();
-                return Err("Windows ağı zamanında başlatamadı");
+                return Err(t(
+                    "Windows didn't start the network in time",
+                    "Windows ağı zamanında başlatamadı",
+                ));
             }
         }
     }
@@ -186,8 +198,14 @@ fn reason(error: WiFiDirectError) -> &'static str {
     match error {
         WiFiDirectError::RadioNotAvailable => RADIO_OFF,
         // The Mobile Hotspot, or another Wi-Fi Direct link, has the card.
-        WiFiDirectError::ResourceInUse => "Wi-Fi kartı meşgul, Mobil erişim noktası açık olabilir",
-        _ => "Bu Wi-Fi kartı kendi ağını kuramıyor",
+        WiFiDirectError::ResourceInUse => t(
+            "The Wi-Fi adapter is busy, Mobile hotspot may be on",
+            "Wi-Fi kartı meşgul, Mobil erişim noktası açık olabilir",
+        ),
+        _ => t(
+            "This Wi-Fi adapter can't set up its own network",
+            "Bu Wi-Fi kartı kendi ağını kuramıyor",
+        ),
     }
 }
 

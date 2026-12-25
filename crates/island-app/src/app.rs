@@ -2643,7 +2643,8 @@ impl App {
         self.liquid_look = stored_liquid_look();
         self.apply_material();
         self.set_style(stored_style());
-        self.refresh();
+        // Redraws too; the dates of the events follow the language.
+        self.load_schedule();
     }
 
     /// Puts the chosen material on, unless Windows has a reason against it now.
@@ -2762,7 +2763,7 @@ impl App {
                         s.writes_allowed(),
                     )
                 })
-                .map(config_notice::ConfigStatus::lines),
+                .map(|status| status.lines(self.language)),
             update_check: stored_update_check(),
             update: self.update.status,
         }
@@ -3182,7 +3183,8 @@ impl App {
                 if let Some(window) = &self.settings {
                     window.sync_language();
                 }
-                self.refresh();
+                // The dates of the events are already written out.
+                self.load_schedule();
             }
             Action::SuppressNativeToast => {
                 let previous = self.suppress_native_toast;
@@ -5312,13 +5314,13 @@ impl App {
                         tf(self.language, "Volume", "Ses d\u{fc}zeyi").to_owned(),
                         A11yRole::Button,
                         None,
-                        view.volume.map(|(pct, _)| format!("%{pct}")),
+                        view.volume.map(|(pct, _)| crate::i18n::percent(pct)),
                     ),
                     QuickTarget::Control(QuickControl::Brightness) => (
                         tf(self.language, "Brightness", "Parlakl\u{131}k").to_owned(),
                         A11yRole::Button,
                         None,
-                        view.brightness.map(|pct| format!("%{pct}")),
+                        view.brightness.map(crate::i18n::percent),
                     ),
                     QuickTarget::Control(QuickControl::Timer) => (
                         tf(self.language, "Timer", "Zamanlay\u{131}c\u{131}").to_owned(),
@@ -5361,7 +5363,7 @@ impl App {
                                 .to_owned(),
                                 A11yRole::Slider,
                                 None,
-                                Some(format!("%{pct}")),
+                                Some(crate::i18n::percent(pct)),
                             ),
                             None => (
                                 tf(
@@ -5385,7 +5387,7 @@ impl App {
                                 .to_owned(),
                                 A11yRole::Slider,
                                 None,
-                                Some(format!("%{pct}")),
+                                Some(crate::i18n::percent(pct)),
                             ),
                             None => (
                                 tf(

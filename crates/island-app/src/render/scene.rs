@@ -366,7 +366,7 @@ fn media_scene(media: &MediaSnapshot, timing: Option<Timing>) -> MediaScene {
 impl HomeScene {
     fn new(home: &HomeView, clock: &ClockText) -> Self {
         let events = home.coming.iter().map(|event| HomeEvent {
-            title: event.title.clone(),
+            title: event.name().to_owned(),
             when: event.when.clone(),
             detail: match &event.location {
                 Some(location) => format!("{} · {location}", event.when),
@@ -483,7 +483,7 @@ impl Scene {
             },
             detail: activity.indicator_percent.map_or_else(
                 || activity.detail.clone(),
-                |value| format!("%{}", value.min(100)),
+                |value| i18n::percent(value.min(100)),
             ),
             media,
             icon: activity.icon,
@@ -1214,7 +1214,7 @@ impl Scene {
                             track_color: None,
                         });
                         painting.owned_labels.push((
-                            format!("%{}", permille / 10),
+                            i18n::percent(permille / 10),
                             canvas.bounds(
                                 TRANSFER_CODE.x,
                                 middle_y - 36.0,
@@ -1246,7 +1246,7 @@ impl Scene {
                         });
                         painting
                             .owned_labels
-                            .push((format!("%{}", permille / 10), percent));
+                            .push((i18n::percent(permille / 10), percent));
                     }
                     ProgressStyle::Fill => {
                         let reach = canvas.width * fraction;
@@ -1267,7 +1267,7 @@ impl Scene {
                         });
                         painting
                             .owned_labels
-                            .push((format!("%{}", permille / 10), percent));
+                            .push((i18n::percent(permille / 10), percent));
                     }
                 }
                 t("Sending", "G\u{f6}nderiliyor")
@@ -2561,7 +2561,7 @@ fn quick_controls_panel<'a>(
             for (index, event) in view.calendar.coming.iter().enumerate() {
                 let y = 60.0 + index as f32 * 42.0;
                 painting.texts.push(canvas.text(
-                    &event.title,
+                    event.name(),
                     canvas.bounds(32.0, y, 220.0, 24.0),
                     14.0,
                     true,

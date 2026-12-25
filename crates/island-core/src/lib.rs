@@ -20,6 +20,7 @@ pub mod focus;
 pub mod fullscreen;
 pub mod geometry;
 pub mod http;
+pub mod i18n;
 pub mod ics;
 pub mod indicator;
 pub mod layout;
