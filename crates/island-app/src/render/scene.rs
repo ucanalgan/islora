@@ -646,6 +646,7 @@ impl Scene {
                 home.mode = StartMode::default();
             }
             let without_progress = |shown: &Shown| match shown {
+                Shown::Preparing => Shown::Preparing,
                 Shown::Waiting { .. } => Shown::Waiting {
                     left: String::new(),
                 },
@@ -1116,6 +1117,24 @@ impl Scene {
         let middle_x = TRANSFER_CODE.x + TRANSFER_CODE.width / 2.0;
         let middle_y = TRANSFER_CODE.y + TRANSFER_CODE.height / 2.0;
         let title = match &transfer.shown {
+            Shown::Preparing => {
+                let icon =
+                    canvas.bounds(TRANSFER_CODE.x, middle_y - 30.0, TRANSFER_CODE.width, 40.0);
+                painting
+                    .texts
+                    .push(canvas.icon(glyph(Icon::Phone), icon, 30.0));
+                let note =
+                    canvas.bounds(TRANSFER_CODE.x, middle_y + 14.0, TRANSFER_CODE.width, 20.0);
+                painting.texts.push(canvas.text(
+                    preparing_transfer_note(i18n::current()),
+                    note,
+                    12.0,
+                    false,
+                    0.7,
+                    Align::Center,
+                ));
+                t("Send to phone", "Telefona g\u{f6}nder")
+            }
             Shown::Waiting { left } => {
                 // The time left shares the row under the name with the network.
                 let time = canvas.bounds(
@@ -1309,7 +1328,27 @@ impl Scene {
         // Room on the right of the row for the time left.
         let line_beside_time = canvas.bounds(left, 70.0, width - 44.0, 18.0);
         let note = canvas.bounds(left, 89.0, width, 18.0);
+        let waiting_note = |painting: &mut Painting<'a>, hint, opacity, color| {
+            if let Some(warning) = &transfer.warning {
+                painting.colored.push((
+                    canvas.text(warning, note, 12.0, false, 1.0, Align::Leading),
+                    WARNING_COLOR,
+                ));
+            } else if let Some(finished) = &transfer.finished {
+                painting
+                    .texts
+                    .push(canvas.text(finished, note, 12.0, false, 0.6, Align::Leading));
+            } else {
+                let run = canvas.text(hint, note, 12.0, false, opacity, Align::Leading);
+                if let Some(color) = color {
+                    painting.colored.push((run, color));
+                } else {
+                    painting.texts.push(run);
+                }
+            }
+        };
         match &transfer.shown {
+            Shown::Preparing => {}
             Shown::Waiting { .. } => match &transfer.direct {
                 None if transfer.offline => {
                     painting.colored.push((
@@ -1344,36 +1383,25 @@ impl Scene {
                         0.6,
                         Align::Leading,
                     ));
-                    match &transfer.warning {
-                        Some(warning) => painting.colored.push((
-                            canvas.text(warning, note, 12.0, false, 1.0, Align::Leading),
-                            WARNING_COLOR,
-                        )),
-                        // Some networks keep phones away from computers, which
-                        // looks like nobody coming at all.
-                        None if transfer.nudge => painting.texts.push(canvas.text(
+                    // Some networks keep phones away from computers.
+                    let (hint, opacity) = if transfer.nudge {
+                        (
                             t(
                                 "If it doesn't open, try Connect directly",
                                 "A\u{e7}\u{131}lmazsa Do\u{11f}rudan ba\u{11f}lan'\u{131} dene",
                             ),
-                            note,
-                            12.0,
-                            false,
                             0.9,
-                            Align::Leading,
-                        )),
-                        None => painting.texts.push(canvas.text(
+                        )
+                    } else {
+                        (
                             t(
                                 "Scan with your phone's camera",
                                 "Telefonun kameras\u{131}yla okut",
                             ),
-                            note,
-                            12.0,
-                            false,
                             0.6,
-                            Align::Leading,
-                        )),
-                    }
+                        )
+                    };
+                    waiting_note(&mut painting, hint, opacity, None);
                     let other = canvas.rect(TRANSFER_DIRECT);
                     painting.bars.push(BarRun {
                         bounds: other,
@@ -1398,17 +1426,15 @@ impl Scene {
                         0.9,
                         Align::Leading,
                     ));
-                    painting.texts.push(canvas.text(
+                    waiting_note(
+                        &mut painting,
                         t(
                             "Scan if your phone is on the hotspot",
                             "Telefon etkin noktadaysa okut",
                         ),
-                        note,
-                        12.0,
-                        false,
                         0.6,
-                        Align::Leading,
-                    ));
+                        None,
+                    );
                 }
                 Some(Direct::Preparing) => {
                     painting.texts.push(canvas.text(
@@ -1443,17 +1469,15 @@ impl Scene {
                         0.9,
                         Align::Leading,
                     ));
-                    painting.texts.push(canvas.text(
+                    waiting_note(
+                        &mut painting,
                         t(
                             "Scan with your camera to join this network",
                             "Kamerayla okut, bu a\u{11f}a kat\u{131}l",
                         ),
-                        note,
-                        12.0,
-                        false,
                         0.6,
-                        Align::Leading,
-                    ));
+                        None,
+                    );
                 }
                 Some(Direct::Joined { network }) => {
                     painting.texts.push(canvas.text(
@@ -1464,20 +1488,15 @@ impl Scene {
                         0.6,
                         Align::Leading,
                     ));
-                    painting.colored.push((
-                        canvas.text(
-                            t(
-                                "Connected. Now scan this code",
-                                "Ba\u{11f}land\u{131}, \u{15f}imdi bu kodu okut",
-                            ),
-                            note,
-                            12.0,
-                            false,
-                            1.0,
-                            Align::Leading,
+                    waiting_note(
+                        &mut painting,
+                        t(
+                            "Connected. Now scan this code",
+                            "Ba\u{11f}land\u{131}, \u{15f}imdi bu kodu okut",
                         ),
-                        PHONE_COLOR,
-                    ));
+                        1.0,
+                        Some(PHONE_COLOR),
+                    );
                 }
             },
             Shown::Sending { amount, .. } => {
@@ -2216,6 +2235,14 @@ fn press_drop(painting: &mut Painting<'_>, button: DropButton, scale: f32) {
     }
 }
 
+fn preparing_transfer_note(lang: Language) -> &'static str {
+    tf(
+        lang,
+        "Preparing\u{2026}",
+        "Haz\u{131}rlan\u{131}yor\u{2026}",
+    )
+}
+
 /// A task's state in a small space: the phone while the code waits, a ring
 /// as the files go, and a green tick once they are there.
 fn task_mark(
@@ -2228,9 +2255,11 @@ fn task_mark(
     const SIZE: f32 = 24.0;
     let bounds = canvas.bounds(center_x - SIZE / 2.0, center_y - SIZE / 2.0, SIZE, SIZE);
     match shown {
-        Shown::Waiting { .. } => painting
-            .texts
-            .push(canvas.icon(glyph(Icon::Phone), bounds, 14.0)),
+        Shown::Preparing | Shown::Waiting { .. } => {
+            painting
+                .texts
+                .push(canvas.icon(glyph(Icon::Phone), bounds, 14.0))
+        }
         Shown::Sending { permille, .. } => painting.rings.push(RingRun {
             center_x: center_x * canvas.scale,
             center_y: center_y * canvas.scale,
@@ -3360,6 +3389,108 @@ impl Canvas {
 
 #[cfg(test)]
 mod tests {
+    fn phone_scene(shown: Shown) -> Scene {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.transfer = Some(TransferView {
+            code: Arc::new(island_core::qr::QrMatrix::encode("Islora").unwrap()),
+            summary: "Folder".into(),
+            network: "Wi-Fi".into(),
+            warning: None,
+            shown,
+            finished: None,
+            style: ProgressStyle::Edge,
+            direct: None,
+            offline: false,
+            nudge: false,
+        });
+        scene
+    }
+
+    #[test]
+    fn preparing_a_folder_shows_a_phone_and_stop_instead_of_a_code() {
+        assert_eq!(
+            preparing_transfer_note(Language::English),
+            "Preparing\u{2026}"
+        );
+        assert_eq!(
+            preparing_transfer_note(Language::Turkish),
+            "Haz\u{131}rlan\u{131}yor\u{2026}"
+        );
+        let scene = phone_scene(Shown::Preparing);
+        let pill = Pill::EXPANDED;
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        assert!(painted.codes.is_empty());
+        assert!(
+            painted
+                .texts
+                .iter()
+                .any(|run| run.text == glyph(Icon::Phone))
+        );
+        assert!(painted.texts.iter().any(|run| {
+            run.text == "Preparing\u{2026}" || run.text == "Haz\u{131}rlan\u{131}yor\u{2026}"
+        }));
+        assert!(painted.texts.iter().any(|run| {
+            matches!(run.text, "Stop" | "Durdur") && run.bounds.y == TRANSFER_STOP.y
+        }));
+    }
+
+    #[test]
+    fn a_firewall_warning_replaces_the_hint_on_direct_networks() {
+        let mut scene = phone_scene(Shown::Waiting {
+            left: "5:00".into(),
+        });
+        let code = scene.transfer.as_ref().unwrap().code.clone();
+        for direct in [
+            Direct::Hotspot {
+                network: "Hotspot".into(),
+            },
+            Direct::Ready {
+                network: "Own network".into(),
+                code,
+            },
+            Direct::Joined {
+                network: "Own network".into(),
+            },
+        ] {
+            let transfer = scene.transfer.as_mut().unwrap();
+            transfer.warning = Some("Firewall warning".into());
+            transfer.finished = Some("1/3 sent".into());
+            transfer.direct = Some(direct);
+            let pill = Pill::EXPANDED;
+            let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+            assert_eq!(painted.codes.len(), 1);
+            assert!(painted.colored.iter().any(|(run, color)| {
+                run.text == "Firewall warning" && run.bounds.y == 89.0 && *color == WARNING_COLOR
+            }));
+            assert!(!painted.texts.iter().any(|run| run.bounds.y == 89.0));
+        }
+    }
+
+    #[test]
+    fn waiting_shows_finished_items_before_the_nudge_and_after_the_warning() {
+        let mut scene = phone_scene(Shown::Waiting {
+            left: "5:00".into(),
+        });
+        let transfer = scene.transfer.as_mut().unwrap();
+        transfer.nudge = true;
+        transfer.finished = Some("1/3 sent".into());
+        let pill = Pill::EXPANDED;
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        let note = painted
+            .texts
+            .iter()
+            .find(|run| run.bounds.y == 89.0)
+            .unwrap();
+        assert_eq!(note.text, "1/3 sent");
+
+        scene.transfer.as_mut().unwrap().warning = Some("Firewall warning".into());
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        assert!(!painted.texts.iter().any(|run| run.bounds.y == 89.0));
+        assert!(painted.colored.iter().any(|(run, color)| {
+            run.text == "Firewall warning" && run.bounds.y == 89.0 && *color == WARNING_COLOR
+        }));
+    }
 
     #[test]
     fn a_liquid_press_moves_only_the_drop_and_its_icon() {
@@ -5512,7 +5643,6 @@ mod tests {
             panel: Some(PanelView::Drop(DropView {
                 header: tf(lang, "2 files", "2 dosya").into(),
                 hovered: Some(Zone::Phone),
-                phone_refusal: None,
                 convert_refusal: None,
             })),
             chime: false,
@@ -5543,6 +5673,7 @@ mod tests {
                 shown: TransferShown::Waiting {
                     left: "4:05".into(),
                 },
+                finished: None,
                 style: ProgressStyle::Edge,
                 direct: None,
                 offline: false,

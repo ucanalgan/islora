@@ -506,6 +506,12 @@ impl Island {
         }
     }
 
+    pub fn transfer_total(&mut self, total: u64) {
+        if let Some(transfer) = &mut self.transfer {
+            transfer.total = total;
+        }
+    }
+
     /// How much has gone so far, in bytes.
     pub fn transfer_progress(&mut self, sent: u64) {
         if let Some(transfer) = &mut self.transfer
@@ -3586,7 +3592,6 @@ mod tests {
         DropView {
             header: "a.jpg · 1 KB".into(),
             hovered: None,
-            phone_refusal: None,
             convert_refusal: None,
         }
     }
@@ -3841,6 +3846,19 @@ mod tests {
         assert_eq!(after.presentation, Presentation::Compact);
         assert_eq!(after.activity.map(|a| a.kind), Some(Kind::Media));
         assert_eq!(island.transfer_stage(), None);
+    }
+
+    #[test]
+    fn the_transfer_uses_the_total_after_opening_the_files() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        island.transfer_total(2000);
+        island.transfer_progress(500);
+        let view = island.frame(0).activity.unwrap().transfer.unwrap();
+        assert!(matches!(
+            view.shown,
+            crate::transfer::Shown::Sending { permille: 250, .. }
+        ));
     }
 
     #[test]

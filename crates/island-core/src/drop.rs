@@ -92,8 +92,6 @@ pub struct DropView {
     pub header: String,
     /// The zone under the pointer, which lights up.
     pub hovered: Option<Zone>,
-    /// Kept for callers that construct the view directly.
-    pub phone_refusal: Option<DropRefusal>,
     pub convert_refusal: Option<DropRefusal>,
 }
 
@@ -104,7 +102,6 @@ impl DropView {
         DropView {
             header: summary(files, lang),
             hovered: None,
-            phone_refusal: None,
             convert_refusal: (!any_image).then_some(DropRefusal::ImagesOnly),
         }
     }
@@ -359,7 +356,6 @@ mod tests {
         let view = DropView {
             header: "not.pdf · 1 KB".into(),
             hovered: None,
-            phone_refusal: None,
             convert_refusal: Some(DropRefusal::ImagesOnly),
         };
         let convert = Zone::Convert.bounds();
@@ -383,7 +379,7 @@ mod tests {
             Language::Turkish,
         );
         assert_eq!(
-            (pictures.phone_refusal, pictures.convert_refusal),
+            (pictures.refusal(Zone::Phone), pictures.convert_refusal),
             (None, None)
         );
         let papers = DropView::for_files(&[file("b.pdf", false)], Language::Turkish);
