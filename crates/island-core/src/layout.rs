@@ -631,6 +631,18 @@ pub fn on_event_hide(x: f32, y: f32) -> bool {
         && (y - MEDIA_BUTTON_Y).abs() <= EVENT_HIDE_HEIGHT / 2.0
 }
 
+/// The cover in the expanded media view, a square.
+pub const COVER_X: f32 = 24.0;
+pub const COVER_Y: f32 = 20.0;
+pub const COVER_SIZE: f32 = 72.0;
+
+/// Whether a point is on the cover, the title or the artist in the expanded media
+/// view, which lead to the player.
+pub fn on_media_info(x: f32, y: f32) -> bool {
+    let right = Pill::EXPANDED.width - COVER_X - HOME_SHORTCUT_SIZE;
+    (COVER_X..=right).contains(&x) && (COVER_Y..=COVER_Y + COVER_SIZE).contains(&y)
+}
+
 /// The position bar inside the expanded pill.
 pub const PROGRESS_X: f32 = 24.0;
 pub const PROGRESS_Y: f32 = 104.0;
@@ -1102,5 +1114,22 @@ mod tests {
                 radius: 27.0
             }
         );
+    }
+
+    #[test]
+    fn the_song_leads_to_the_player_without_taking_other_clicks() {
+        assert!(on_media_info(COVER_X + 5.0, COVER_Y + 5.0));
+        assert!(on_media_info(200.0, 40.0));
+        assert!(!on_media_info(10.0, 40.0));
+        assert!(!on_media_info(HOME_SHORTCUT_X, HOME_SHORTCUT_Y));
+        for y in 0..Pill::EXPANDED.height as i32 {
+            for x in 0..Pill::EXPANDED.width as i32 {
+                let (x, y) = (x as f32, y as f32);
+                let taken = on_home_shortcut(x, y)
+                    || on_progress_bar(x, y)
+                    || MediaButton::at(x, y).is_some();
+                assert!(!(taken && on_media_info(x, y)), "{x}, {y}");
+            }
+        }
     }
 }

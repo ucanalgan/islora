@@ -15,12 +15,13 @@ use island_core::drop::{
 };
 use island_core::layout::LiquidLook;
 use island_core::layout::{
-    COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, EVENT_HIDE_HEIGHT, EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE,
-    HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y, MODE_TAB_HEIGHT, MODE_TAB_Y, Material,
-    MediaButton, PRESET_HEIGHT, PRESET_WIDTH, PRESET_Y, PROGRESS_HEIGHT, PROGRESS_WIDTH,
-    PROGRESS_X, PROGRESS_Y, QUICK_SHORTCUT, SETTINGS_SHORTCUT_SIZE, SETTINGS_SHORTCUT_X,
-    SETTINGS_SHORTCUT_Y, STRIP_HEIGHT, StartMode, TIMER_BUTTON_SIZE, TIMER_PRESETS,
-    TIMER_RING_RADIUS, TIMER_RING_WIDTH, TIMER_RING_X, TIMER_RING_Y, TimerButton, preset_center_x,
+    COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, COVER_SIZE, COVER_X, COVER_Y, EVENT_HIDE_HEIGHT,
+    EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE, HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y,
+    MODE_TAB_HEIGHT, MODE_TAB_Y, Material, MediaButton, PRESET_HEIGHT, PRESET_WIDTH, PRESET_Y,
+    PROGRESS_HEIGHT, PROGRESS_WIDTH, PROGRESS_X, PROGRESS_Y, QUICK_SHORTCUT,
+    SETTINGS_SHORTCUT_SIZE, SETTINGS_SHORTCUT_X, SETTINGS_SHORTCUT_Y, STRIP_HEIGHT, StartMode,
+    TIMER_BUTTON_SIZE, TIMER_PRESETS, TIMER_RING_RADIUS, TIMER_RING_WIDTH, TIMER_RING_X,
+    TIMER_RING_Y, TimerButton, preset_center_x,
 };
 use island_core::media::{RepeatMode, Sides, format_time};
 use island_core::quick_controls::{
@@ -1978,9 +1979,9 @@ impl Scene {
 
     fn expanded_media<'a>(&'a self, media: &'a MediaScene, canvas: &Canvas) -> Painting<'a> {
         let mut painting = Painting::default();
-        const MARGIN: f32 = 24.0;
-        const ART: f32 = 72.0;
-        canvas.artwork(&mut painting, media, MARGIN, 20.0, ART, 14.0);
+        const MARGIN: f32 = COVER_X;
+        const ART: f32 = COVER_SIZE;
+        canvas.artwork(&mut painting, media, MARGIN, COVER_Y, ART, 14.0);
 
         let text_x = MARGIN + ART + 14.0;
         let text_width = canvas.width - text_x - MARGIN - HOME_SHORTCUT_SIZE;

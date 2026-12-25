@@ -91,12 +91,20 @@ pub fn open_notice(id: u32, app_id: String, title: String) {
                 return;
             }
         }
+        activate(&app_id);
+    });
+}
+
+/// Starts an app by its id, or brings it up if it runs and goes along with that.
+/// Needs COM on the calling thread.
+pub fn activate(app_id: &str) {
+    unsafe {
         let manager: Result<IApplicationActivationManager> =
             CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER);
         let launched = manager
             .and_then(|manager| {
                 manager.ActivateApplication(
-                    &HSTRING::from(app_id.as_str()),
+                    &HSTRING::from(app_id),
                     w!(""),
                     ACTIVATEOPTIONS::default(),
                 )
@@ -106,7 +114,7 @@ pub fn open_notice(id: u32, app_id: String, title: String) {
             let path = HSTRING::from(format!("shell:AppsFolder\\{app_id}"));
             ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL);
         }
-    });
+    }
 }
 
 /// Opens the folder of the first file with all of the files in it selected.

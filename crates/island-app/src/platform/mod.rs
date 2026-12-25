@@ -14,6 +14,7 @@ pub mod http_get;
 pub(crate) mod locale;
 pub mod native_osd;
 pub mod native_toast;
+pub mod player;
 pub mod settings;
 pub mod settings_window;
 pub mod shell;
