@@ -483,7 +483,7 @@ impl Scene {
             },
             detail: activity.indicator_percent.map_or_else(
                 || activity.detail.clone(),
-                |value| format!("%{}", value.min(100)),
+                |value| i18n::percent(value.min(100)),
             ),
             media,
             icon: activity.icon,
@@ -1214,7 +1214,7 @@ impl Scene {
                             track_color: None,
                         });
                         painting.owned_labels.push((
-                            format!("%{}", permille / 10),
+                            i18n::percent(permille / 10),
                             canvas.bounds(
                                 TRANSFER_CODE.x,
                                 middle_y - 36.0,
@@ -1246,7 +1246,7 @@ impl Scene {
                         });
                         painting
                             .owned_labels
-                            .push((format!("%{}", permille / 10), percent));
+                            .push((i18n::percent(permille / 10), percent));
                     }
                     ProgressStyle::Fill => {
                         let reach = canvas.width * fraction;
@@ -1267,7 +1267,7 @@ impl Scene {
                         });
                         painting
                             .owned_labels
-                            .push((format!("%{}", permille / 10), percent));
+                            .push((i18n::percent(permille / 10), percent));
                     }
                 }
                 t("Sending", "G\u{f6}nderiliyor")

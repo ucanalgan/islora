@@ -1,5 +1,6 @@
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
 use crate::drop::DropView;
+use crate::i18n::t;
 use crate::layout::{ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout};
 use crate::media::{MediaSnapshot, PAUSED_LINGER_MS, TRACK_NOTICE_MS, TRACK_SETTLE_MS};
 use crate::qr::QrMatrix;
@@ -1355,8 +1356,8 @@ impl Island {
         if self.timer.is_some_and(|timer| timer.is_finished(now)) {
             self.timer = None;
             self.upsert(Activity {
-                title: "Süre doldu".into(),
-                detail: "Zamanlayıcı bitti".into(),
+                title: t("Time's up", "Süre doldu").into(),
+                detail: t("The timer has ended", "Zamanlayıcı bitti").into(),
                 expires_at: Some(now + TIMER_DONE_MS),
                 icon: Some(Icon::Timer),
                 ..Activity::new(Kind::TimerFinished)
@@ -1380,8 +1381,8 @@ impl Island {
                 .unwrap_or_default();
             // No sound here, as the Clock app rings by itself.
             self.upsert(Activity {
-                title: "Süre doldu".into(),
-                detail: format!("Saat uygulaması · {name}"),
+                title: t("Time's up", "Süre doldu").into(),
+                detail: format!("{} · {name}", t("Clock app", "Saat uygulaması")),
                 expires_at: Some(now + CLOCK_TIMER_DONE_MS),
                 icon: Some(Icon::Timer),
                 ..Activity::new(Kind::ClockTimerFinished)
@@ -1400,9 +1401,9 @@ impl Island {
 
         match self.camera.clone() {
             Some(app) => self.upsert(Activity {
-                leading: "Kamera".into(),
+                leading: t("Camera", "Kamera").into(),
                 trailing: app.clone(),
-                title: "Kamera açık".into(),
+                title: t("Camera on", "Kamera açık").into(),
                 detail: app,
                 icon: Some(Icon::Camera),
                 badge: Some(Bubble::Symbol(Icon::Camera)),
@@ -1414,8 +1415,8 @@ impl Island {
         if self.focus.is_some_and(|focus| focus.is_finished(now)) {
             self.focus = None;
             self.upsert(Activity {
-                title: "Odak bitti".into(),
-                detail: "Odak oturumu tamamlandı".into(),
+                title: t("Focus ended", "Odak bitti").into(),
+                detail: t("Focus session completed", "Odak oturumu tamamlandı").into(),
                 expires_at: Some(now + TIMER_DONE_MS),
                 icon: Some(Icon::Focus),
                 ..Activity::new(Kind::FocusFinished)
@@ -1425,10 +1426,10 @@ impl Island {
         match self.focus {
             Some(focus) => self.upsert(focus.focus_activity(now, self.focus_break)),
             None if self.focus_open => self.upsert(Activity {
-                leading: "Odak".into(),
-                trailing: "Açık".into(),
-                title: "Odak".into(),
-                detail: "Açık".into(),
+                leading: t("Focus", "Odak").into(),
+                trailing: t("On", "Açık").into(),
+                title: t("Focus", "Odak").into(),
+                detail: t("On", "Açık").into(),
                 icon: Some(Icon::Focus),
                 timer: Some(TimerView {
                     running: true,

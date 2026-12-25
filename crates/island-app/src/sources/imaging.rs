@@ -1,6 +1,7 @@
 //! Pictures made away from the island's thread: small previews of files on the
 //! shelf, and pictures saved in another format beside their original.
 
+use crate::i18n::t;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SendError, Sender, channel};
@@ -37,10 +38,6 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{Error, HSTRING, Interface, PWSTR, Result, w};
 
 pub const MSG_IMAGING: u32 = WM_APP + 20;
-
-/// What the codec for a format is called in the Microsoft Store.
-const HEIF_MISSING: &str = "HEIC için Windows'un HEIF uzantısı gerekli";
-const AV1_MISSING: &str = "AVIF için Windows'un AV1 uzantısı gerekli";
 
 const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARTWORK_EDGE: u32 = 8_192;
@@ -444,9 +441,17 @@ fn convert_one(
     let unreadable = |error: Error| {
         eprintln!("image read failed: {}", error.code());
         match extension(path).as_str() {
-            "heic" | "heif" => HEIF_MISSING.to_owned(),
-            "avif" => AV1_MISSING.to_owned(),
-            _ => "Görsel okunamadı".to_owned(),
+            "heic" | "heif" => t(
+                "HEIC needs the HEIF extension of Windows",
+                "HEIC için Windows'un HEIF uzantısı gerekli",
+            )
+            .to_owned(),
+            "avif" => t(
+                "AVIF needs the AV1 extension of Windows",
+                "AVIF için Windows'un AV1 uzantısı gerekli",
+            )
+            .to_owned(),
+            _ => t("Couldn't read the picture", "Görsel okunamadı").to_owned(),
         }
     };
     // SAFETY: `wic` is a valid STA WIC factory on this thread and `HSTRING::from(path)` is NUL-terminated.
@@ -468,7 +473,7 @@ fn convert_one(
     if let Err(error) = write(wic, &source, &output, target) {
         eprintln!("image write failed: {}", error.code());
         let _ = std::fs::remove_file(&output);
-        return Err("Klasöre yazılamadı".to_owned());
+        return Err(t("Couldn't write to the folder", "Klasöre yazılamadı").to_owned());
     }
     Ok((output, source))
 }

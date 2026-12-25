@@ -2,6 +2,7 @@
 //! occurrences in a time window. All-day events are left out: the island reminds
 //! of things that start at a certain moment.
 
+use crate::i18n::t;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
@@ -9,7 +10,6 @@ use rrule::RRuleSet;
 
 /// A safety limit for rules that never end.
 const MAX_OCCURRENCES: u16 = 500;
-const UNTITLED: &str = "Etkinlik";
 
 /// One occurrence of an event, in Unix milliseconds.
 #[derive(Clone, Debug, PartialEq)]
@@ -207,7 +207,7 @@ fn unescape(text: &str) -> String {
 fn title_of(summary: &str) -> String {
     let title = unescape(summary);
     if title.trim().is_empty() {
-        UNTITLED.to_owned()
+        t("Event", "Etkinlik").to_owned()
     } else {
         title
     }
@@ -225,21 +225,43 @@ pub fn describe_start<T: TimeZone>(start: &DateTime<T>, now: &DateTime<T>) -> St
 where
     T::Offset: std::fmt::Display,
 {
-    const DAYS: [&str; 7] = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
-    const MONTHS: [&str; 12] = [
-        "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+    const DAYS: [(&str, &str); 7] = [
+        ("Mon", "Pzt"),
+        ("Tue", "Sal"),
+        ("Wed", "Çar"),
+        ("Thu", "Per"),
+        ("Fri", "Cum"),
+        ("Sat", "Cmt"),
+        ("Sun", "Paz"),
+    ];
+    const MONTHS: [(&str, &str); 12] = [
+        ("Jan", "Oca"),
+        ("Feb", "Şub"),
+        ("Mar", "Mar"),
+        ("Apr", "Nis"),
+        ("May", "May"),
+        ("Jun", "Haz"),
+        ("Jul", "Tem"),
+        ("Aug", "Ağu"),
+        ("Sep", "Eyl"),
+        ("Oct", "Eki"),
+        ("Nov", "Kas"),
+        ("Dec", "Ara"),
     ];
 
     let time = start.format("%H:%M");
     let days_ahead = (start.date_naive() - now.date_naive()).num_days();
     match days_ahead {
-        0 => format!("Bugün {time}"),
-        1 => format!("Yarın {time}"),
-        2..=6 => format!(
-            "{} {time}",
-            DAYS[start.weekday().num_days_from_monday() as usize]
-        ),
-        _ => format!("{} {} {time}", start.day(), MONTHS[start.month0() as usize]),
+        0 => format!("{} {time}", t("Today", "Bugün")),
+        1 => format!("{} {time}", t("Tomorrow", "Yarın")),
+        2..=6 => {
+            let (en, tr) = DAYS[start.weekday().num_days_from_monday() as usize];
+            format!("{} {time}", t(en, tr))
+        }
+        _ => {
+            let (en, tr) = MONTHS[start.month0() as usize];
+            format!("{} {} {time}", start.day(), t(en, tr))
+        }
     }
 }
 
@@ -261,21 +283,33 @@ pub fn local_labels(start: i64, now: i64) -> Option<(String, String)> {
 
 /// A day in words, such as `Cumartesi, 31 Ekim`.
 pub fn describe_day<T: TimeZone>(day: &DateTime<T>) -> String {
-    const DAYS: [&str; 7] = [
-        "Pazartesi",
-        "Salı",
-        "Çarşamba",
-        "Perşembe",
-        "Cuma",
-        "Cumartesi",
-        "Pazar",
+    const DAYS: [(&str, &str); 7] = [
+        ("Monday", "Pazartesi"),
+        ("Tuesday", "Salı"),
+        ("Wednesday", "Çarşamba"),
+        ("Thursday", "Perşembe"),
+        ("Friday", "Cuma"),
+        ("Saturday", "Cumartesi"),
+        ("Sunday", "Pazar"),
     ];
-    const MONTHS: [&str; 12] = [
-        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim",
-        "Kasım", "Aralık",
+    const MONTHS: [(&str, &str); 12] = [
+        ("January", "Ocak"),
+        ("February", "Şubat"),
+        ("March", "Mart"),
+        ("April", "Nisan"),
+        ("May", "Mayıs"),
+        ("June", "Haziran"),
+        ("July", "Temmuz"),
+        ("August", "Ağustos"),
+        ("September", "Eylül"),
+        ("October", "Ekim"),
+        ("November", "Kasım"),
+        ("December", "Aralık"),
     ];
-    let weekday = DAYS[day.weekday().num_days_from_monday() as usize];
-    format!("{weekday}, {} {}", day.day(), MONTHS[day.month0() as usize])
+    let (en, tr) = DAYS[day.weekday().num_days_from_monday() as usize];
+    let weekday = t(en, tr);
+    let (en, tr) = MONTHS[day.month0() as usize];
+    format!("{weekday}, {} {}", day.day(), t(en, tr))
 }
 
 /// Today in the user's time zone, in words.
@@ -456,7 +490,7 @@ mod tests {
             "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261105T090000Z\r\nDTEND:20261105T100000Z\r\nEND:VEVENT\r\n",
         );
         let events = parse(&ics, utc("2026-11-01 00:00"), utc("2026-11-10 00:00"));
-        assert_eq!(events[0].title, UNTITLED);
+        assert_eq!(events[0].title, "Etkinlik");
     }
 
     #[test]
@@ -510,5 +544,25 @@ mod tests {
             describe_start(&at("2026-11-20 08:45"), &now),
             "20 Kas 08:45"
         );
+    }
+
+    #[test]
+    fn days_are_named_in_english_too() {
+        crate::i18n::set(crate::settings::Language::English);
+        let at = |text: &str| {
+            Utc.from_utc_datetime(&NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap())
+        };
+        let now = at("2026-11-02 10:00");
+        assert_eq!(describe_start(&at("2026-11-02 19:30"), &now), "Today 19:30");
+        assert_eq!(
+            describe_start(&at("2026-11-03 09:00"), &now),
+            "Tomorrow 09:00"
+        );
+        assert_eq!(describe_start(&at("2026-11-04 09:00"), &now), "Wed 09:00");
+        assert_eq!(
+            describe_start(&at("2026-11-20 08:45"), &now),
+            "20 Nov 08:45"
+        );
+        assert_eq!(describe_day(&now), "Monday, 2 November");
     }
 }

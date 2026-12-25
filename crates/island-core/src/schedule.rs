@@ -1,4 +1,5 @@
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis};
+use crate::i18n::t;
 
 /// A coming event appears as a quiet bubble this long before it starts, which
 /// matches Google Calendar's default reminder.
@@ -40,7 +41,7 @@ impl Upcoming {
         let minutes = self.start.saturating_sub(now).div_ceil(60_000);
         Activity {
             leading: self.title.clone(),
-            trailing: format!("{minutes} dk"),
+            trailing: format!("{minutes} {}", t("min", "dk")),
             title: self.title.clone(),
             detail: self.place(&self.time),
             urgent_at: Some(self.start.saturating_sub(EVENT_URGENT_MS)),
@@ -62,8 +63,15 @@ impl Upcoming {
     /// before the place, as a long place gets cut off at the end.
     pub fn starting_alert(&self, now: Millis, others: usize) -> Activity {
         let prefix = match others {
-            0 => "Başlıyor".to_owned(),
-            others => format!("Başlıyor · +{others} etkinlik"),
+            0 => t("Starting", "Başlıyor").to_owned(),
+            others => {
+                let more = if others == 1 {
+                    t("event", "etkinlik")
+                } else {
+                    t("events", "etkinlik")
+                };
+                format!("{} · +{others} {more}", t("Starting", "Başlıyor"))
+            }
         };
         Activity {
             title: self.title.clone(),

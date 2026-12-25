@@ -1,6 +1,7 @@
 //! Sending files to a phone: the code waits to be scanned, the files go, and
 //! the island says so. The server itself lives in the app.
 
+use crate::i18n::t;
 use std::sync::Arc;
 
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis};
@@ -166,7 +167,7 @@ impl Transfer {
                     _ => now,
                 };
                 (
-                    "Gönderildi".to_owned(),
+                    t("Sent", "Gönderildi").to_owned(),
                     String::new(),
                     Icon::Check,
                     Bubble::Symbol(Icon::Check),
@@ -177,7 +178,7 @@ impl Transfer {
         Activity {
             leading,
             trailing,
-            title: "Telefona gönder".into(),
+            title: t("Send to phone", "Telefona gönder").into(),
             detail: self.summary.clone(),
             icon: Some(icon),
             badge: Some(badge),
