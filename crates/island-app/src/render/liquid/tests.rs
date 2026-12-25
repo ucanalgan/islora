@@ -1,6 +1,10 @@
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 
-use super::super::spring::{CALM, LIVELY, trailing};
+use super::super::compositor::{
+    CONTENT_OFF_GLASS_FADE, CONTENT_ON_GLASS_DELAY, CONTENT_ON_GLASS_FADE, FADE_IN, FADE_IN_DELAY,
+    FADE_OUT,
+};
+use super::super::spring::{CALM, LIVELY, glass_grows, glass_shrinks, trailing};
 use std::path::PathBuf;
 
 use super::*;
@@ -707,8 +711,12 @@ fn a_change_missed_while_small_shows_when_it_opens() {
 fn springs_move_as_the_compositor_moves_them() {
     // Positions measured from a composition spring over 1000 px with a period
     // of 80 ms and a damping of 0.8, which passed its goal by 15 px.
+    let measured = Spring {
+        damping: 0.8,
+        period: Duration::from_millis(80),
+    };
     let mut axis = Axis::default();
-    axis.go(1000.0, Some(LIVELY));
+    axis.go(1000.0, Some(measured));
     let mut top: f32 = 0.0;
     let mut steps = 0;
     while axis.step(1.0 / 165.0) {
@@ -788,16 +796,36 @@ fn it_drops_out_of_the_edge_spreads_and_goes_back() {
             .any(|p| p.neck > 1.0 && p.pill.top + p.pill.height > 20.0)
     );
     // Then it is a ball of its own, before it spreads.
-    let ball = &poses[14];
-    let round = ball.pill.width / ball.pill.height;
-    assert!((round - 1.0).abs() < 0.2, "{ball:?}");
-    assert!(ball.neck < 1.0, "{ball:?}");
+    assert!(poses.iter().any(|p| {
+        let round = p.pill.width / p.pill.height;
+        p.pill.top > 0.0 && (round - 1.0).abs() < 0.2 && p.neck < 1.0
+    }));
     // At rest it is where the island wants it.
     assert_eq!(poses[88].pill, goal);
     assert_eq!(poses[88].neck, 0.0);
     // And in the end it is gone.
     let end = poses.last().unwrap();
     assert!(end.pill.top + end.pill.height < 0.0, "{end:?}");
+}
+
+/// The text must not stand beside the glass while the drop still spreads.
+#[test]
+fn the_glass_is_wide_enough_once_the_text_shows() {
+    let (mut glass, _messages) = worker(SIZE, SCALE);
+    let grow = Some((glass_grows(), trailing(glass_grows())));
+    let script = vec![
+        (0, Message::Shown(true, false)),
+        (0, Message::Pill(OPEN, grow)),
+    ];
+    let poses = play(&mut glass, script, 1000);
+    let frame = |time: Duration| (time.as_millis() * 60 / 1000) as usize + 1;
+    // The fade starts slowly, so at its delay there is nothing to see yet.
+    let seen = &poses[frame(CONTENT_ON_GLASS_DELAY + CONTENT_ON_GLASS_FADE / 5)].pill;
+    assert!(seen.width > OPEN.width * 0.9, "{seen:?}");
+    assert!(seen.height > OPEN.height * 0.85, "{seen:?}");
+    let whole = &poses[frame(CONTENT_ON_GLASS_DELAY + CONTENT_ON_GLASS_FADE)].pill;
+    assert!(whole.width > OPEN.width * 0.97, "{whole:?}");
+    assert!(whole.height > OPEN.height * 0.95, "{whole:?}");
 }
 
 #[test]
@@ -911,7 +939,7 @@ fn film() {
         radius: 36.0,
         ..open
     };
-    let grow = || Some((perceived(0.36, 0.24), perceived(0.42, 0.24)));
+    let grow = || Some((glass_grows(), trailing(glass_grows())));
     let (mut glass, _messages) = worker(size, scale);
     let poses = play(
         &mut glass,
@@ -1344,7 +1372,8 @@ fn readme_hero() {
         top: top + pill.height / 2.0,
         ..Rounded::default()
     };
-    let grow = || Some((perceived(0.32, 0.12), perceived(0.36, 0.24)));
+    let grow = || Some((glass_grows(), trailing(glass_grows())));
+    let shrink = || Some((glass_shrinks(), trailing(glass_shrinks())));
 
     let (mut glass, _messages) = worker(size, SCALE);
     let poses = play(
@@ -1362,7 +1391,7 @@ fn readme_hero() {
                 Message::Bubble(inside(place(small, slide)), Some(CALM), None),
             ),
             (OPEN, Message::Pill(place(large, 0.0), grow())),
-            (CLOSE, Message::Pill(place(small, 0.0), grow())),
+            (CLOSE, Message::Pill(place(small, 0.0), shrink())),
             (LEAVE, Message::Shown(false, false)),
         ],
         LENGTH,
@@ -1371,18 +1400,21 @@ fn readme_hero() {
     let bench = Bench::new(size);
     let bytes = std::fs::read(folder.join("page.bgra")).unwrap();
     bench.put(bytes.as_chunks::<4>().0);
-    let ramp = |now: u64, from: u64, for_ms: u64| {
-        (now.saturating_sub(from) as f32 / for_ms as f32).clamp(0.0, 1.0)
+    let ramp = |now: u64, from: u64, delay: Duration, time: Duration| {
+        let since = Duration::from_millis(now.saturating_sub(from)).saturating_sub(delay);
+        since.div_duration_f32(time).min(1.0)
     };
+    let brought = |now, from| ramp(now, from, FADE_IN_DELAY, FADE_IN);
+    let taken = |now, from| ramp(now, from, Duration::ZERO, FADE_OUT);
     let shape = WaveShape::FluidWave.geometry();
     let mut list = String::new();
     for (index, pose) in poses.iter().enumerate().step_by(2) {
         let now = index as u64 * 1000 / 60;
-        let hidden = !(400..LEAVE + 700).contains(&now);
-        // The same times as in compositor.rs.
-        let shown = ramp(now, 740, 260) * (1.0 - ramp(now, LEAVE, 90));
-        let opened = ramp(now, OPEN + 60, 180) * (1.0 - ramp(now, CLOSE, 120));
-        let closed = (1.0 - ramp(now, OPEN, 100)) + ramp(now, CLOSE + 120, 180);
+        let hidden = !(400..LEAVE + REST_AFTER.as_millis() as u64).contains(&now);
+        let shown = ramp(now, 400, CONTENT_ON_GLASS_DELAY, CONTENT_ON_GLASS_FADE)
+            * (1.0 - ramp(now, LEAVE, Duration::ZERO, CONTENT_OFF_GLASS_FADE));
+        let opened = brought(now, OPEN) * (1.0 - taken(now, CLOSE));
+        let closed = (1.0 - taken(now, OPEN)) + brought(now, CLOSE);
         let out: Vec<u8> = if hidden {
             vec![0; (size.0 * size.1 * 4) as usize]
         } else {
@@ -1458,7 +1490,7 @@ fn readme_hero() {
         write(
             "bubble",
             &[(&content, pose.bubble.left, pose.bubble.top)],
-            ramp(now, TIMER + 160, 160) * (1.0 - ramp(now, OPEN, 70)),
+            brought(now, TIMER) * (1.0 - taken(now, OPEN)),
         );
         list.push('\n');
     }

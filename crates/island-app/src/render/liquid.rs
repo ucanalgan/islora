@@ -79,10 +79,10 @@ const GLASS_CLASS: PCWSTR = w!("IsloraGlass");
 /// Size of the ball, in DIPs.
 const DROP: f32 = 50.0;
 const DROP_TOP: f32 = 9.0;
-const SPREAD_AFTER: Duration = Duration::from_millis(270);
-const GATHER_FOR: Duration = Duration::from_millis(110);
+const SPREAD_AFTER: Duration = Duration::from_millis(120);
+const GATHER_FOR: Duration = Duration::from_millis(80);
 /// After this the last of it is above the screen.
-const REST_AFTER: Duration = Duration::from_millis(480);
+const REST_AFTER: Duration = Duration::from_millis(360);
 /// The neck breaks once the drop is this far from the edge, in DIPs.
 const NECK_BREAKS_AT: f32 = 7.0;
 const NECK: f32 = 40.0;
@@ -1475,7 +1475,7 @@ impl Worker {
         self.pill
             .go(drop_at(middle, -(DROP + 8.0) * scale, scale), None, None);
         self.bubble.go(Rounded::default(), None, None);
-        let fall = Some(perceived(0.27, 0.28));
+        let fall = Some(perceived(0.16, 0.28));
         self.pill
             .go(drop_at(middle, DROP_TOP * scale, scale), fall, fall);
         self.neck.go(1.0, None);
@@ -1490,7 +1490,7 @@ impl Worker {
         self.stage = Stage::Leaving { up: false };
         let (middle, scale) = (self.middle(), self.scale);
         let top = (DROP_TOP - 2.0) * scale;
-        let gather = Some(perceived(0.17, 0.0));
+        let gather = Some(perceived(0.13, 0.0));
         self.pill.go(drop_at(middle, top, scale), gather, gather);
         let bubble = self.bubble.now();
         if bubble.width > 0.5 {
@@ -1501,7 +1501,7 @@ impl Worker {
             };
             self.bubble.go(inside, gather, gather);
         }
-        self.neck.go(1.0, Some(perceived(0.12, 0.0)));
+        self.neck.go(1.0, Some(perceived(0.09, 0.0)));
     }
 
     /// Goes on to the next stage when it is time.
@@ -1512,10 +1512,10 @@ impl Worker {
                 self.stage = Stage::Set;
                 self.pill.go(
                     self.goal,
-                    Some(perceived(0.32, 0.24)),
-                    Some(perceived(0.36, 0.20)),
+                    Some(perceived(0.20, 0.20)),
+                    Some(perceived(0.23, 0.18)),
                 );
-                self.neck.go(0.0, Some(perceived(0.2, 0.0)));
+                self.neck.go(0.0, Some(perceived(0.13, 0.0)));
                 if let Some((to, spring, from)) = self.waiting_bubble.take() {
                     self.bubble.go(from.unwrap_or_default(), None, None);
                     self.bubble.go(to, spring, spring);
@@ -1523,7 +1523,7 @@ impl Worker {
             }
             Stage::Leaving { up: false } if age >= GATHER_FOR => {
                 self.stage = Stage::Leaving { up: true };
-                let rise = Some(perceived(0.24, 0.0));
+                let rise = Some(perceived(0.18, 0.0));
                 // Aimed well past the edge, so it does not slow down on its way out.
                 let above = drop_at(self.middle(), -2.4 * DROP * self.scale, self.scale);
                 self.pill.go(above, rise, rise);
