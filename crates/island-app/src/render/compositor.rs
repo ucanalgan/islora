@@ -41,15 +41,15 @@ use super::glass;
 use super::liquid::{Liquid, Rounded};
 use super::scene::{ClockText, CompactFit, Scene, WAVE_RESERVED, bubble_painting};
 use super::spring::{
-    CALM, LIVELY, SOFT, Spring, fade, jump_scalar, perceived, spring_scalar, spring_vector2,
-    spring_vector3, trailing,
+    CALM, LIVELY, SOFT, Spring, fade, glass_grows, glass_shrinks, jump_scalar, spring_scalar,
+    spring_vector2, spring_vector3, trailing,
 };
 use super::text::Painter;
 use crate::app::DropButton;
 
-const FADE_IN: Duration = Duration::from_millis(240);
-const FADE_OUT: Duration = Duration::from_millis(130);
-const FADE_IN_DELAY: Duration = Duration::from_millis(50);
+pub(super) const FADE_IN: Duration = Duration::from_millis(100);
+pub(super) const FADE_OUT: Duration = Duration::from_millis(90);
+pub(super) const FADE_IN_DELAY: Duration = Duration::from_millis(50);
 const ACCENT_FADE: Duration = Duration::from_millis(250);
 /// New content starts this much smaller and grows with the pill, from its top
 /// edge, instead of waiting inside it to be revealed.
@@ -59,14 +59,14 @@ const CONTENT_END_SCALE: f32 = 0.97;
 /// The island comes up out of nothing from a little smaller than it will be.
 const EMERGE_SCALE: f32 = 0.86;
 const EMERGE_FADE: Duration = Duration::from_millis(150);
-const LEAVE_FADE: Duration = Duration::from_millis(240);
-const LEAVE_DELAY: Duration = Duration::from_millis(60);
+const LEAVE_FADE: Duration = Duration::from_millis(170);
+const LEAVE_DELAY: Duration = Duration::from_millis(30);
 const LEAVE_SCALE: f32 = 0.92;
 /// On liquid glass the content comes once the drop has spread, and is gone before
 /// it draws together.
-const CONTENT_ON_GLASS_DELAY: Duration = Duration::from_millis(340);
-const CONTENT_ON_GLASS_FADE: Duration = Duration::from_millis(260);
-const CONTENT_OFF_GLASS_FADE: Duration = Duration::from_millis(90);
+pub(super) const CONTENT_ON_GLASS_DELAY: Duration = Duration::from_millis(240);
+pub(super) const CONTENT_ON_GLASS_FADE: Duration = Duration::from_millis(80);
+pub(super) const CONTENT_OFF_GLASS_FADE: Duration = Duration::from_millis(40);
 /// The dip the island gives under a click, as a pressed thing would.
 const PRESS_SCALE: f32 = 0.97;
 const PRESS_TIME: Duration = Duration::from_millis(280);
@@ -2389,8 +2389,8 @@ impl Renderer {
                 .is_some_and(|shown| pill.width * pill.height < shown.width * shown.height);
             let spring = match (hidden, shrinking) {
                 (true, _) => CALM,
-                (false, true) if self.liquid.is_some() => perceived(0.32, 0.12),
-                (false, false) if self.liquid.is_some() => perceived(0.36, 0.24),
+                (false, true) if self.liquid.is_some() => glass_shrinks(),
+                (false, false) if self.liquid.is_some() => glass_grows(),
                 (false, true) => SOFT,
                 (false, false) => LIVELY,
             };

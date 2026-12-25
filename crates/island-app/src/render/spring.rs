@@ -25,12 +25,12 @@ pub struct Spring {
 /// Slight overshoot, used for everything that appears or grows.
 pub const LIVELY: Spring = Spring {
     damping: 0.8,
-    period: Duration::from_millis(80),
+    period: Duration::from_millis(50),
 };
 /// Barely any overshoot. A pill getting smaller should settle, not bounce.
 pub const SOFT: Spring = Spring {
     damping: 0.92,
-    period: Duration::from_millis(72),
+    period: Duration::from_millis(45),
 };
 /// No overshoot, used on the way out.
 pub const CALM: Spring = Spring {
@@ -47,6 +47,14 @@ pub fn perceived(seconds: f32, bounce: f32) -> Spring {
         damping: 1.0 - bounce,
         period: Duration::from_secs_f32(1.0 / rate),
     }
+}
+
+/// On liquid glass, whose pill the compositor and the glass thread both move.
+pub fn glass_grows() -> Spring {
+    perceived(0.22, 0.20)
+}
+pub fn glass_shrinks() -> Spring {
+    perceived(0.22, 0.10)
 }
 
 /// Height lags width a little, which makes a change of shape read as one soft
