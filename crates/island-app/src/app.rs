@@ -80,7 +80,8 @@ use crate::platform::uia::{self, A11yNode, A11yRole, MSG_UIA_INVOKE, UiaHost};
 use crate::platform::update_install::{self, InstallError};
 use crate::platform::window::{self, Placement};
 use crate::platform::{
-    accessibility, autostart, drop_target, hotkey, native_osd, native_toast, settings, shell,
+    accessibility, autostart, drop_target, hotkey, install_record, native_osd, native_toast,
+    settings, shell,
 };
 use crate::render::{self, ClockText, Renderer, TASK_RESERVED, WaveConfig, WaveMotion};
 use crate::sources::audio::{AudioWatch, DEVICE_MICROPHONE, MSG_AUDIO_DEVICE};
@@ -986,6 +987,9 @@ pub fn run() -> Result<()> {
     // The copy an update replaced is gone by now.
     if let Ok(exe) = std::env::current_exe() {
         update_install::remove_old(&exe);
+        if !is_test_copy() {
+            install_record::refresh(&exe, env!("CARGO_PKG_VERSION"));
+        }
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();

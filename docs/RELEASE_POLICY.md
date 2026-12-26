@@ -8,9 +8,10 @@
 
 ## Distribution & Integrity
 
-- Primary distribution for v1.0 is a standalone, statically CRT-linked 64-bit
-  Windows 11 executable (`islora.exe`) published on GitHub Releases alongside a
-  `SHA256SUMS.txt` manifest. From v1.1.0 a release also carries `update.txt`
+- Every release has a standalone, statically CRT-linked 64-bit Windows 11
+  executable (`islora.exe`) published on GitHub Releases alongside a
+  `SHA256SUMS.txt` manifest. From v1.5.0 it also has `islora-setup.exe`, a
+  per-user installer around that same exe. From v1.1.0 a release also carries `update.txt`
   (version, exe size, exe SHA-256) and `update.sig` (its ECDSA P-256 / SHA-256
   signature), which the in-app updater reads.
 - Release builds are produced with `--locked` using the pinned toolchain in
@@ -18,11 +19,12 @@
   not embedded in the binary.
 - Before any release binary is uploaded, `scripts/release.ps1` verifies that no
   personal strings (`USERPROFILE`, `USERNAME`) appear in UTF-8 or UTF-16LE
-  encodings inside the executable and generates `SHA256SUMS.txt` and
-  `update.txt` in `target\release-stage`.
+  encodings inside the executable and the installer, and generates
+  `SHA256SUMS.txt` and `update.txt` in `target\release-stage`. Compression would
+  hide such a string in the installer, so an uncompressed twin is scanned too.
 - Users can verify a download in PowerShell:
   ```powershell
-  Get-FileHash -Algorithm SHA256 .\islora.exe
+  Get-FileHash -Algorithm SHA256 .\islora-setup.exe, .\islora.exe
   ```
   and compare the output against `SHA256SUMS.txt`.
 
@@ -49,18 +51,19 @@
 The updater reads `releases/latest/download/`, so a release must never be
 "latest" without its signature: it stays a draft until it is signed.
 
-1. With the version set in `Cargo.toml`, run `.\scripts\release.ps1`.
-2. Create a **draft** release `v<version>` with `islora.exe` and
-   `SHA256SUMS.txt` from `target\release-stage`.
+1. With the version set in `Cargo.toml`, run `.\scripts\release.ps1`. It needs
+   Inno Setup 6.7 or later.
+2. Create a **draft** release `v<version>` with `islora.exe`,
+   `islora-setup.exe` and `SHA256SUMS.txt` from `target\release-stage`.
 3. The key owner runs `.\scripts\sign-update.ps1 <version>` and types the key
    password when `openssl` asks. The script checks that the release is a draft,
-   that `update.txt` describes the staged exe and that the uploaded `islora.exe`
-   is that same file, signs, verifies the signature against the key in the
+   that `update.txt` and `SHA256SUMS.txt` describe the staged files and that the
+   three uploaded files are those same files, signs, verifies the signature against the key in the
    source, uploads `update.txt` and `update.sig`, and publishes the draft as
    latest.
 
-Do not rebuild between steps 1 and 3: the script refuses an exe that differs
-from the uploaded one.
+Do not rebuild between steps 1 and 3: the script refuses files that differ from
+the uploaded ones.
 
 ## Signing Key
 
@@ -80,13 +83,23 @@ from the uploaded one.
 
 ## Installer Strategy
 
-- **v1.0:** Portable standalone `islora.exe` (no administrator elevation
-  required; user-scoped `%APPDATA%\Islora\config.toml` and optional HKCU Run
-  startup entry).
-- **Post-v1.0 roadmap:** Optional per-user installer (Inno Setup / MSIX) once
-  code-signing is available, while keeping the portable binary supported.
-- Unsigned binaries may trigger Windows SmartScreen on first run; this is
-  documented honestly in `README.md`.
+- `installer/islora.iss` (Inno Setup) builds a per-user installer that needs no
+  administrator elevation. The standalone `islora.exe` stays supported.
+- The installer never downloads anything. Installed copies update from inside
+  the app like standalone ones; at its next start the app corrects the version
+  that Windows lists under Installed apps. An older setup refuses to replace a
+  newer installed version.
+- `AppId` in `installer/islora.iss` never changes.
+- A running Islora is asked to close as its own Quit does, and is never ended by
+  force.
+- Uninstalling keeps `%APPDATA%\Islora` and `%LOCALAPPDATA%\Islora` unless the
+  user chooses to delete them, and leaves the startup entry of another copy.
+- CI installs, upgrades, migrates and uninstalls the built setup on a throwaway
+  machine with `scripts/test-installer.ps1`, which refuses to run elsewhere.
+- Neither file has a paid Windows code signature, and the installer does not
+  change that: both may trigger Windows SmartScreen, as `README.md` says.
+  `update.sig` covers `islora.exe` only; the installer is covered by
+  `SHA256SUMS.txt`.
 
 ## Real-Device Release Gate Checklist
 

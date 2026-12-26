@@ -81,9 +81,11 @@ if ($PublicKeyHex -match '\A0+\z') {
 if (-not $Stage) { $Stage = "$repo\target\release-stage" }
 $Stage = Resolve-Full $Stage
 $exe = Join-Path $Stage 'islora.exe'
+$setup = Join-Path $Stage 'islora-setup.exe'
+$sums = Join-Path $Stage 'SHA256SUMS.txt'
 $manifest = Join-Path $Stage 'update.txt'
 $signature = Join-Path $Stage 'update.sig'
-foreach ($file in $exe, $manifest, $Key) {
+foreach ($file in $exe, $setup, $sums, $manifest, $Key) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "File not found: $file" }
 }
 # A signature left over from an earlier run must not survive a failure.
@@ -97,6 +99,13 @@ $expected = "version=$Version`nsize=$size`nsha256=$hash`n"
 $actual = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($manifest))
 if ($actual -cne $expected) {
     throw "update.txt does not describe version $Version and the staged islora.exe.`nExpected:`n${expected}Found:`n$actual"
+}
+
+$setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
+$expected = "$hash  islora.exe`n$setupHash  islora-setup.exe`n"
+$actual = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($sums))
+if ($actual -cne $expected) {
+    throw "SHA256SUMS.txt does not describe the staged files.`nExpected:`n${expected}Found:`n$actual"
 }
 
 # An exe built without the key in the source would refuse every later update.
@@ -118,19 +127,19 @@ if (-not $NoUpload) {
     }
     $release = ($json -join "`n") | ConvertFrom-Json
     if (-not $release.isDraft) { throw "Release v$Version is not a draft." }
-    foreach ($name in 'islora.exe', 'SHA256SUMS.txt') {
-        if (@($release.assets | Where-Object { $_.name -ceq $name }).Count -ne 1) {
-            throw "The draft release v$Version has no $name."
+    # What users get has to be what was staged and signed here.
+    foreach ($file in $exe, $setup, $sums) {
+        $name = [IO.Path]::GetFileName($file)
+        $assets = @($release.assets | Where-Object { $_.name -ceq $name })
+        if ($assets.Count -ne 1) { throw "The draft release v$Version has no $name." }
+        # No digest is a failure too: the size alone does not tell two builds apart.
+        if (-not $assets[0].digest) {
+            throw "gh reports no digest for $name in the draft release v$Version, so it cannot be compared with the staged one."
         }
-    }
-    # The signature is for the local exe, so the uploaded one has to be it.
-    $asset = $release.assets | Where-Object { $_.name -ceq 'islora.exe' }
-    # No digest is a failure too: the size alone does not tell two builds apart.
-    if (-not $asset.digest) {
-        throw "gh reports no digest for islora.exe in the draft release v$Version, so it cannot be compared with the staged one."
-    }
-    if ($asset.digest -ne "sha256:$hash") {
-        throw "islora.exe in the draft release v$Version differs from the staged one."
+        $local = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+        if ($assets[0].digest -ne "sha256:$local") {
+            throw "$name in the draft release v$Version differs from the staged one."
+        }
     }
 }
 
