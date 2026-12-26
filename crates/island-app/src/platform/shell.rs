@@ -117,6 +117,21 @@ pub fn activate(app_id: &str) {
     }
 }
 
+/// Opens Windows' own page of the apps its firewall lets through. The user
+/// decides there: Islora never changes the firewall.
+pub fn open_firewall_apps() {
+    std::thread::spawn(|| unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("control.exe"),
+            w!("/name Microsoft.WindowsFirewall /page pageConfigureApps"),
+            None,
+            SW_SHOWNORMAL,
+        );
+    });
+}
+
 /// Opens the folder of the first file with all of the files in it selected.
 /// Explorer can take a moment, so it happens away from the island's thread.
 pub fn reveal(paths: Vec<String>) {

@@ -10,6 +10,7 @@ pub mod config;
 pub mod config_state;
 pub mod convert;
 pub mod copies;
+pub mod coverage;
 pub mod direct;
 pub mod drop;
 pub mod ear;
@@ -39,6 +40,7 @@ pub mod shelf;
 pub mod timer;
 pub mod transfer;
 pub mod update;
+pub mod zip;
 
 pub use activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
 pub use fullscreen::FullscreenWatch;

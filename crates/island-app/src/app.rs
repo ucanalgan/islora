@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -16,10 +17,11 @@ use island_core::convert::Target;
 use island_core::copies::{Copies, CopyKind, CopyNotice};
 use island_core::direct;
 use island_core::drop::{
-    DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, shelf_hit,
+    DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, on_transfer_warning, shelf_hit,
 };
 use island_core::edge::{EDGE_LOOK_MS, EDGE_PARKED_MS, EdgeStep, EdgeStrip};
-use island_core::files::{DroppedFile, file_name, summary};
+use island_core::files::{DroppedFile, count_label, file_name, format_size, summary};
+use island_core::firewall::Reach;
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
 use island_core::indicator::{SCREENSHOT_MS, cpu_percent, memory_percent};
@@ -92,6 +94,7 @@ use crate::sources::focus::{self, FocusWatch, MSG_FOCUS, MSG_FOCUS_REFUSED};
 use crate::sources::fullscreen::{self, MSG_APPBAR, MSG_FRONT_CHANGED, MSG_WINDOW_DRAG, Presence};
 use crate::sources::imaging::{Imaging, MSG_IMAGING, Made};
 use crate::sources::keys::KeyEvent;
+use crate::sources::listing::{Item, ListError, Listing, MOST_FILES, MSG_LISTED};
 use crate::sources::media::{MSG_MEDIA, MediaEvent, MediaSource};
 use crate::sources::notifications::{
     self, Health as NotificationHealth, MSG_NOTIFICATIONS, NotificationSource,
@@ -101,7 +104,7 @@ use crate::sources::power::{self, PowerEvent, PowerWatch};
 use crate::sources::privacy::{CameraWatch, MSG_CAMERA};
 use crate::sources::quick_brightness::{MSG_QUICK_BRIGHTNESS, QuickBrightness};
 use crate::sources::quick_radios::{MSG_QUICK_RADIOS, QuickRadios, RadioTarget, RadioUpdate};
-use crate::sources::sharing::{self, MSG_SHARING, SharedFile, Sharing, SharingEvent};
+use crate::sources::sharing::{self, Kept, LocalNetwork, MSG_SHARING, Sharing, SharingEvent};
 use crate::sources::update;
 use crate::sources::{
     EarEvent, IndicatorSink, MSG_EAR_CHANGED, MSG_INDICATOR, MSG_NETWORK_CHANGED, clipboard, keys,
@@ -132,6 +135,15 @@ const TIMER_UPDATE_CHECK: usize = 17;
 /// Looks again for a result that arrived while the app was busy.
 const TIMER_UPDATE_RESULT: usize = 18;
 const TIMER_DROP_PRESS: usize = 19;
+const TIMER_LISTED_RESULT: usize = 20;
+const TIMER_SHARING_RESULT: usize = 21;
+const TIMER_DIRECT_RESULT: usize = 22;
+const TIMER_NETWORK_RESULT: usize = 23;
+const TIMER_FIREWALL_AGAIN: usize = 24;
+/// How often a firewall in the way is looked at again. Windows has no event for
+/// it, and this runs only while the open code warns of it.
+const FIREWALL_AGAIN_MS: u32 = 3_000;
+const PHONE_RESULT_RETRY_MS: u32 = 50;
 const DROP_PRESS_MIN_MS: Millis = 120;
 const DROP_PRESS_MAX_MS: Millis = 400;
 /// The first look for a new version waits for startup to settle.
@@ -548,15 +560,23 @@ struct App {
     /// Pictures waiting for a choice of format.
     to_convert: Vec<String>,
     sharing: Option<Sharing>,
+    /// The flag defers a command-line request for direct sharing.
+    listing: Option<(Listing, bool)>,
     /// The island's own network, for a phone that is not on the computer's,
     /// with its name and passphrase.
     direct: Option<(DirectLink, String, String)>,
     /// A send waits for Wi-Fi, as nothing else connects the computer.
     waiting_for_wifi: bool,
-    /// Which send the firewall's answer is for, as an older one may be late.
+    /// Which server the firewall's answer is for, as an older one may be late.
     firewall_ticket: usize,
-    /// The files of the send under way, which the own network serves again.
-    shared_files: Vec<DroppedFile>,
+    /// The firewall profile of the network being served, and what stood in the
+    /// phone's way there when last looked.
+    firewall_watch: Option<(u32, Reach)>,
+    shared_items: Option<Arc<Vec<Item>>>,
+    /// Completed items to carry over when the server is down.
+    shared_kept: Option<Kept>,
+    /// The network changed while bytes went, to be looked at once they stop.
+    phone_network_moved: bool,
     imaging: Imaging,
     media_session: Option<u64>,
     media_snapshot: Option<MediaSnapshot>,
@@ -859,10 +879,14 @@ pub fn run() -> Result<()> {
         pressed_file: None,
         to_convert: Vec::new(),
         sharing: None,
+        listing: None,
         direct: None,
         waiting_for_wifi: false,
         firewall_ticket: 0,
-        shared_files: Vec::new(),
+        firewall_watch: None,
+        shared_items: None,
+        shared_kept: None,
+        phone_network_moved: false,
         imaging: Imaging::new(island_window),
         media_session: None,
         media_snapshot: None,
@@ -916,18 +940,24 @@ pub fn run() -> Result<()> {
     if std::env::args().any(|a| a == "--demo") {
         app.toggle_demo();
     }
-    // Tests send a file as if it were dropped, to this computer only.
+    // Tests send a path as if it were dropped.
     if let Some(path) = argument_after("--send-file") {
-        let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        let metadata = std::fs::metadata(&path).ok();
+        let is_folder = metadata.as_ref().is_some_and(|metadata| metadata.is_dir());
+        let size = metadata.map_or(0, |metadata| if is_folder { 0 } else { metadata.len() });
         app.send_to_phone(vec![DroppedFile {
             path,
             size,
-            is_folder: false,
+            is_folder,
         }]);
-        // And over the island's own network, as the button beside Stop does.
         if std::env::args().any(|a| a == "--send-direct") {
-            app.start_direct();
+            if let Some((_, direct)) = &mut app.listing {
+                *direct = true;
+            } else if app.sharing.is_some() && !app.island.transfer_is_direct() {
+                app.start_direct();
+            }
         }
+        app.refresh();
     }
     // Tests convert a picture as if it were dropped and a format chosen.
     if let Some(path) = argument_after("--convert-file") {
@@ -1055,7 +1085,26 @@ impl App {
     /// its next deadline. This is the only path that changes what is shown.
     fn refresh(&mut self) {
         let now = self.now();
+        if let Some(Stage::Waiting { until }) = self.island.transfer_stage()
+            && until <= now
+            && let Some(server) = &self.sharing
+        {
+            // The server owns the deadline while it can accept downloads.
+            if let Some(sent) = server.active_progress() {
+                self.island.transfer_total(server.total());
+                self.island.transfer_progress(sent);
+            } else {
+                self.island
+                    .transfer_paused(now, server.keep().finished_count());
+            }
+        }
         let mut frame = self.island.frame(now);
+        if self.island.take_transfer_timeout() {
+            self.phone_code_timed_out();
+            let chime = frame.chime;
+            frame = self.island.frame(now);
+            frame.chime |= chime;
+        }
         if sync_external_notification(
             &mut self.island,
             &mut self.notification_queue,
@@ -1071,14 +1120,9 @@ impl App {
         {
             window::controls_blur(self.island_window, previous);
         }
-        // The code timed out, or the view with it was closed.
-        if self.island.transfer_stage().is_none()
-            && (self.sharing.is_some() || self.direct.is_some())
-        {
-            self.sharing = None;
-            // The own network stays until the view closes, two seconds after
-            // the last byte left, so that it does not cut that byte off.
-            self.direct = None;
+        // Keep the own network up until the final bytes have left.
+        if self.island.transfer_stage().is_none() {
+            self.clear_phone_send();
         }
         if let Err(error) = self.present(&frame, now) {
             eprintln!("present failed: {error}");
@@ -1340,6 +1384,26 @@ impl App {
             TIMER_UPDATE_RESULT => {
                 self.cancel_timer(TIMER_UPDATE_RESULT);
                 self.on_update();
+            }
+            TIMER_LISTED_RESULT => {
+                self.cancel_timer(TIMER_LISTED_RESULT);
+                self.on_listed();
+            }
+            TIMER_FIREWALL_AGAIN => {
+                self.cancel_timer(TIMER_FIREWALL_AGAIN);
+                self.look_at_firewall_again();
+            }
+            TIMER_DIRECT_RESULT => {
+                self.cancel_timer(TIMER_DIRECT_RESULT);
+                self.on_direct();
+            }
+            TIMER_NETWORK_RESULT => {
+                self.cancel_timer(TIMER_NETWORK_RESULT);
+                self.on_network_changed();
+            }
+            TIMER_SHARING_RESULT => {
+                self.cancel_timer(TIMER_SHARING_RESULT);
+                self.on_sharing();
             }
             _ => {}
         }
@@ -1666,15 +1730,24 @@ impl App {
                 OpenView::Transfer => {
                     let stage = self.island.transfer_stage();
                     let waiting = matches!(stage, Some(Stage::Waiting { .. }));
-                    let sending = waiting || matches!(stage, Some(Stage::Sending { .. }));
-                    if sending && on_transfer_stop(pill_x, pill_y) {
+                    if stage.is_some_and(|stage| !matches!(stage, Stage::Done { .. }))
+                        && on_transfer_stop(pill_x, pill_y)
+                    {
                         self.island.cancel_transfer();
-                        self.sharing = None;
-                        self.direct = None;
+                        self.clear_phone_send();
                         self.refresh();
                         return;
                     }
+                    if self.island.transfer_warns()
+                        && matches!(self.firewall_watch, Some((_, Reach::Blocked)))
+                        && on_transfer_warning(pill_x, pill_y)
+                    {
+                        // The view stays open, so the code is there once allowed.
+                        shell::open_firewall_apps();
+                        return;
+                    }
                     if waiting
+                        && !self.waiting_for_wifi
                         && !self.island.transfer_is_direct()
                         && on_transfer_direct(pill_x, pill_y)
                     {
@@ -4757,96 +4830,275 @@ impl App {
     }
 
     fn send_to_phone(&mut self, files: Vec<DroppedFile>) {
-        let files: Vec<DroppedFile> = files.into_iter().filter(|file| !file.is_folder).collect();
         if files.is_empty() {
             return;
         }
-        // Tests reach the server from this computer, which needs no firewall rule.
-        let loopback = std::env::args().any(|a| a == "--share-loopback");
-        let network = if loopback {
+        let Some(placeholder) = QrMatrix::encode("Islora") else {
+            return;
+        };
+        // One send at a time, including any folder still being read.
+        self.clear_phone_send();
+        let preparing = files.iter().any(|file| file.is_folder);
+        if preparing {
+            self.begin_transfer(&files, placeholder, "Islora".into(), true);
+            self.listing = Some((Listing::start(self.island_window, files), false));
+        } else {
+            match plain_phone_items(&files) {
+                Ok(items) => {
+                    self.begin_transfer(&files, placeholder, "Islora".into(), false);
+                    self.shared_items = Some(Arc::new(items));
+                    self.start_initial_sharing(false);
+                }
+                Err(error) => {
+                    self.island.cancel_transfer();
+                    self.phone_send_failed(listing_error(self.language, &error));
+                }
+            }
+        }
+    }
+
+    fn clear_phone_send(&mut self) {
+        self.listing = None;
+        self.sharing = None;
+        self.direct = None;
+        self.waiting_for_wifi = false;
+        self.shared_items = None;
+        self.shared_kept = None;
+        self.phone_network_moved = false;
+        self.firewall_watch = None;
+    }
+
+    fn on_listed(&mut self) {
+        let Some(result) = self
+            .listing
+            .as_ref()
+            .and_then(|(listing, _)| listing.result())
+        else {
+            return;
+        };
+        let direct = self.listing.take().is_some_and(|(_, direct)| direct);
+        let items = match result {
+            Ok(items) => items,
+            Err(error) => {
+                self.island.cancel_transfer();
+                self.phone_send_failed(listing_error(self.language, &error));
+                self.refresh();
+                return;
+            }
+        };
+        let total = items.iter().map(Item::size).fold(0, u64::saturating_add);
+        let count = items.len();
+        let name = match items.as_slice() {
+            [only] => only.name().to_owned(),
+            _ => format!("{count} {}", tf(self.language, "items", "\u{f6}\u{11f}e")),
+        };
+        let summary = format!("{name} \u{b7} {}", format_size(total, self.language));
+        self.shared_items = Some(Arc::new(items));
+        self.island
+            .transfer_listed(self.now(), name, summary, total, count);
+        self.start_initial_sharing(direct);
+        self.refresh();
+    }
+
+    fn start_initial_sharing(&mut self, direct: bool) {
+        // Tests reach the server from this computer without a firewall rule.
+        let network = if std::env::args().any(|a| a == "--share-loopback") {
             Some(sharing::loopback())
         } else {
             sharing::local_network()
         };
-        // One send at a time: a new one takes over from the last.
-        self.sharing = None;
-        self.direct = None;
-        self.waiting_for_wifi = false;
-        self.shared_files = files.clone();
         let Some(network) = network else {
-            // No network to share with a phone: the island makes its own.
-            let Some(waiting) = QrMatrix::encode("Islora") else {
-                return;
-            };
-            self.begin_transfer(&files, waiting, "Islora".into(), None);
             self.start_direct();
             return;
         };
-        let shared = files
-            .iter()
-            .map(|file| SharedFile {
-                path: file.path.clone(),
-                name: file.name().to_owned(),
-                size: file.size,
-            })
-            .collect();
-        let started = Sharing::start(self.island_window, shared, network.address);
-        if (loopback || prints_address())
-            && let Ok(sharing) = &started
-        {
-            eprintln!("sharing listening on {}", sharing.endpoint());
+        if !self.serve_computer_network(&network) {
+            self.island.cancel_transfer();
+            self.phone_send_failed(connection_failed(self.language));
+        } else if direct {
+            self.start_direct();
         }
-        let Some((sharing, code)) = started.ok().and_then(|sharing| {
-            let code = QrMatrix::encode(&sharing.url)?;
-            Some((sharing, code))
-        }) else {
-            self.notify(
-                tf(
-                    self.language,
-                    "Couldn't send to phone",
-                    "Telefona g\u{f6}nderilemedi",
-                ),
-                tf(
-                    self.language,
-                    "Couldn't open the connection",
-                    "Ba\u{11f}lant\u{131} a\u{e7}\u{131}lamad\u{131}",
-                ),
-                Icon::Warning,
-            );
-            return;
+    }
+
+    fn kept_phone_send(&self) -> Option<Kept> {
+        self.sharing
+            .as_ref()
+            .map(Sharing::keep)
+            .or_else(|| self.shared_kept.clone())
+    }
+
+    fn phone_server(&self, address: Ipv4Addr, label: &str) -> Option<(Sharing, QrMatrix)> {
+        let items = self.shared_items.as_ref()?.clone();
+        let server =
+            Sharing::start(self.island_window, items, address, self.kept_phone_send()).ok()?;
+        let code = QrMatrix::encode(&server.url)?;
+        if address.is_loopback() || prints_address() {
+            eprintln!("{label} listening on {}", server.endpoint());
+        }
+        Some((server, code))
+    }
+
+    fn install_phone_server(&mut self, server: Sharing, profile: Option<u32>) {
+        self.sharing = Some(server);
+        self.shared_kept = None;
+        self.waiting_for_wifi = false;
+        self.island.transfer_warning(None);
+        self.island.transfer_offline(false);
+        self.firewall_ticket = self.firewall_ticket.wrapping_add(1);
+        self.firewall_watch = profile.map(|profile| (profile, Reach::Open));
+        if let Some(profile) = profile {
+            firewall::check(self.island_window, profile, self.firewall_ticket);
+        }
+    }
+
+    fn serve_computer_network(&mut self, network: &LocalNetwork) -> bool {
+        let Some((server, code)) = self.phone_server(network.address, "sharing") else {
+            return false;
         };
-        self.begin_transfer(&files, code, sharing::describe(&network), None);
-        self.sharing = Some(sharing);
-        // Whether the firewall lets a phone in comes a moment later. The network
-        // being public says nothing by itself, as the user may have allowed it.
-        if !loopback {
-            self.firewall_ticket += 1;
-            firewall::check(self.island_window, network.profile, self.firewall_ticket);
+        if !self.pause_replaced_phone_server(&server) {
+            return true;
         }
+        self.island
+            .transfer_new_code(self.now(), code, sharing::describe(network));
+        let profile = (!network.address.is_loopback()).then_some(network.profile);
+        self.install_phone_server(server, profile);
+        true
     }
 
     fn on_firewall(&mut self, wparam: WPARAM, lparam: LPARAM) {
         let (reach, ticket) = firewall::answer(wparam, lparam);
-        if prints_address() {
-            eprintln!("firewall {reach:?}");
+        if ticket != self.firewall_ticket || self.sharing.is_none() {
+            return;
         }
-        if ticket == self.firewall_ticket
-            && self.sharing.is_some()
-            && !self.island.transfer_is_direct()
-        {
-            self.island
-                .transfer_warning(reach.warning(crate::i18n::current()).map(str::to_owned));
+        let Some((_, known)) = &mut self.firewall_watch else {
+            return;
+        };
+        let changed = std::mem::replace(known, reach) != reach;
+        if reach != Reach::Open {
+            self.set_timer(TIMER_FIREWALL_AGAIN, FIREWALL_AGAIN_MS);
+        }
+        if changed {
+            if prints_address() {
+                eprintln!("firewall {reach:?}");
+            }
+            self.warn_of_firewall();
             self.refresh();
         }
     }
 
-    /// A send waiting for Wi-Fi tries again once the network changes.
+    fn warn_of_firewall(&mut self) {
+        let warning = self
+            .firewall_watch
+            .and_then(|(_, reach)| reach.warning(crate::i18n::current()));
+        self.island.transfer_warning(warning.map(str::to_owned));
+    }
+
+    /// The user may have allowed the app since, so the warning can go.
+    fn look_at_firewall_again(&mut self) {
+        if self.sharing.is_some()
+            && let Some((profile, _)) = self.firewall_watch
+        {
+            firewall::check(self.island_window, profile, self.firewall_ticket);
+        }
+    }
+
+    /// A phone that opened the page got through, whatever the rules say.
+    fn phone_got_through(&mut self) {
+        self.island.transfer_visited();
+        self.firewall_watch = None;
+        self.island.transfer_warning(None);
+    }
+
     fn on_network_changed(&mut self) {
-        if self.waiting_for_wifi && self.island.transfer_stage().is_some() {
-            let files = self.shared_files.clone();
-            self.send_to_phone(files);
+        self.phone_network_moved = true;
+        if self.update_phone_network() {
             self.refresh();
         }
+    }
+
+    fn update_phone_network(&mut self) -> bool {
+        if !matches!(self.island.transfer_stage(), Some(Stage::Waiting { .. }))
+            || self.island.transfer_is_direct()
+        {
+            return false;
+        }
+        let current = match self.sharing.as_ref().map(|server| server.endpoint().ip()) {
+            Some(IpAddr::V4(address)) if !address.is_loopback() => Some(address),
+            None if self.waiting_for_wifi => None,
+            _ => return false,
+        };
+        self.phone_network_moved = false;
+        let network = sharing::local_network();
+        let change = network_change(current, network.as_ref().map(|network| network.address));
+        if change == NetworkChange::None {
+            return false;
+        }
+        if let Some(server) = &self.sharing {
+            if !server.retire() {
+                self.phone_network_moved = true;
+                return false;
+            }
+            // A request may have finished while the network was being checked.
+            self.read_sharing_events();
+            if !matches!(self.island.transfer_stage(), Some(Stage::Waiting { .. })) {
+                return true;
+            }
+        }
+        match (change, network) {
+            (NetworkChange::NewCode, Some(network)) => {
+                if !self.serve_computer_network(&network) {
+                    self.phone_send_offline();
+                    self.phone_send_failed(connection_failed(self.language));
+                }
+                true
+            }
+            (NetworkChange::Offline, _) => {
+                self.phone_send_offline();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn phone_send_offline(&mut self) {
+        if let Some(server) = self.sharing.take() {
+            let kept = server.keep();
+            self.island
+                .transfer_paused(self.now(), kept.finished_count());
+            self.shared_kept = Some(kept);
+        }
+        self.island.transfer_offline(true);
+        self.firewall_watch = None;
+        self.waiting_for_wifi = true;
+    }
+
+    fn phone_send_failed(&mut self, reason: &str) {
+        self.raise_notice(
+            tf(
+                self.language,
+                "Couldn't send to phone",
+                "Telefona g\u{f6}nderilemedi",
+            ),
+            reason,
+            Icon::Warning,
+        );
+    }
+
+    fn phone_code_timed_out(&mut self) {
+        let (sent, count) = self
+            .kept_phone_send()
+            .map_or((0, 0), |kept| (kept.finished_count(), kept.count()));
+        let detail = transfer_timeout_detail(self.language, sent, count);
+        self.island.cancel_transfer();
+        self.clear_phone_send();
+        self.raise_notice(
+            tf(
+                self.language,
+                "The code timed out",
+                "Kodun s\u{fc}resi doldu",
+            ),
+            &detail,
+            Icon::Warning,
+        );
     }
 
     fn begin_transfer(
@@ -4854,26 +5106,36 @@ impl App {
         files: &[DroppedFile],
         code: QrMatrix,
         network: String,
-        warning: Option<String>,
+        preparing: bool,
     ) {
         let name = match files {
             [only] => only.name().to_owned(),
-            several => format!("{} {}", several.len(), tf(self.language, "files", "dosya")),
+            _ => count_label(files, self.language),
         };
+        let now = self.now();
         self.island.start_transfer(Transfer {
             lang: self.language,
             name,
             summary: summary(files, self.language),
-            total: files.iter().map(|file| file.size).sum(),
+            total: files
+                .iter()
+                .map(|file| file.size)
+                .fold(0, u64::saturating_add),
+            count: files.len(),
+            finished: 0,
             code: Arc::new(code),
             network,
-            warning,
-            stage: Stage::Waiting {
-                until: self.now() + WAIT_MS,
+            warning: None,
+            stage: if preparing {
+                Stage::Preparing
+            } else {
+                Stage::Waiting {
+                    until: now + WAIT_MS,
+                }
             },
             direct: None,
             offline: false,
-            nudge_at: Some(self.now() + NUDGE_MS),
+            nudge_at: (!preparing).then_some(now + NUDGE_MS),
         });
     }
 
@@ -4889,19 +5151,11 @@ impl App {
             return;
         }
         let Some(random) = sharing::random(direct::RANDOM_BYTES) else {
-            self.notify(
-                tf(
-                    self.language,
-                    "Couldn't connect directly",
-                    "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
-                ),
-                tf(
-                    self.language,
-                    "Couldn't generate a password",
-                    "\u{15e}ifre \u{fc}retilemedi",
-                ),
-                Icon::Warning,
-            );
+            self.direct_failed(tf(
+                self.language,
+                "Couldn't generate a password",
+                "\u{15e}ifre \u{fc}retilemedi",
+            ));
             return;
         };
         let (name, secret) = random.split_at(4);
@@ -4917,6 +5171,10 @@ impl App {
         let Some(events) = self.direct.as_ref().map(|(link, ..)| link.events()) else {
             return;
         };
+        if matches!(self.island.transfer_stage(), Some(Stage::Done { .. })) {
+            // The files arrived another way while the network was starting.
+            return;
+        }
         for event in events {
             match event {
                 DirectEvent::Ready(address) => self.serve_direct(address),
@@ -4928,84 +5186,86 @@ impl App {
         self.refresh();
     }
 
-    /// Serves the files again on the own network, under a new code.
-    fn serve_direct(&mut self, address: std::net::Ipv4Addr) {
+    /// Serves the same items on the island's own network.
+    fn serve_direct(&mut self, address: Ipv4Addr) {
         let Some((_, network, passphrase)) = &self.direct else {
             return;
         };
-        let (network, passphrase) = (network.clone(), passphrase.clone());
-        let shared = self
-            .shared_files
-            .iter()
-            .map(|file| SharedFile {
-                path: file.path.clone(),
-                name: file.name().to_owned(),
-                size: file.size,
-            })
-            .collect();
-        let ready = Sharing::start(self.island_window, shared, address)
-            .ok()
-            .and_then(|sharing| {
-                let download = QrMatrix::encode(&sharing.url)?;
-                let join = QrMatrix::encode(&direct::join_code_text(&network, &passphrase))?;
-                Some((sharing, download, join))
-            });
-        match ready {
-            Some((sharing, download, join)) => {
-                if prints_address() {
-                    eprintln!("direct sharing listening on {}", sharing.endpoint());
-                }
-                self.island.transfer_direct_ready(join, network, download);
-                self.sharing = Some(sharing);
+        let join = QrMatrix::encode(&direct::join_code_text(network, passphrase));
+        let network = network.clone();
+        if let (Some(join), Some((server, download))) =
+            (join, self.phone_server(address, "direct sharing"))
+        {
+            if !self.pause_replaced_phone_server(&server) {
+                return;
             }
-            None => self.direct_failed(tf(
-                self.language,
-                "Couldn't open the connection",
-                "Ba\u{11f}lant\u{131} a\u{e7}\u{131}lamad\u{131}",
-            )),
+            self.island
+                .transfer_direct_ready(self.now(), join, network, download);
+            self.install_phone_server(server, Some(sharing::profile_at(address)));
+        } else {
+            self.direct_failed(connection_failed(self.language));
         }
     }
 
-    /// Serves the files on the hotspot's address, under a new code.
-    fn serve_hotspot(&mut self, address: std::net::Ipv4Addr) {
-        let shared = self
-            .shared_files
-            .iter()
-            .map(|file| SharedFile {
-                path: file.path.clone(),
-                name: file.name().to_owned(),
-                size: file.size,
-            })
-            .collect();
-        let ready = Sharing::start(self.island_window, shared, address)
-            .ok()
-            .and_then(|sharing| Some((QrMatrix::encode(&sharing.url)?, sharing)));
-        match ready {
-            Some((download, sharing)) => {
-                if prints_address() {
-                    eprintln!("hotspot sharing listening on {}", sharing.endpoint());
-                }
-                self.island.transfer_hotspot(
-                    download,
-                    tf(self.language, "Mobile hotspot", "Mobil etkin nokta").into(),
-                );
-                self.sharing = Some(sharing);
+    fn serve_hotspot(&mut self, address: Ipv4Addr) {
+        if let Some((server, download)) = self.phone_server(address, "hotspot sharing") {
+            if !self.pause_replaced_phone_server(&server) {
                 self.refresh();
+                return;
             }
-            None => self.notify(
+            self.island.transfer_hotspot(
+                download,
+                tf(self.language, "Mobile hotspot", "Mobil etkin nokta").into(),
+            );
+            self.install_phone_server(server, Some(sharing::profile_at(address)));
+        } else {
+            if self.sharing.is_none() {
+                self.phone_send_offline();
+            }
+            self.raise_notice(
                 tf(
                     self.language,
                     "Couldn't send via the hotspot",
                     "Etkin noktadan g\u{f6}nderilemedi",
                 ),
-                tf(
-                    self.language,
-                    "Couldn't open the connection",
-                    "Ba\u{11f}lant\u{131} a\u{e7}\u{131}lamad\u{131}",
-                ),
+                connection_failed(self.language),
                 Icon::Warning,
-            ),
+            );
         }
+        self.refresh();
+    }
+
+    fn phone_send_done(&mut self) {
+        self.island.transfer_done(self.now());
+        self.sharing = None;
+        if let Some(bottom) = self.island_transition_bottom {
+            // While the region is open, the bounce can show its 4% scale-up.
+            let bounce_bottom = bottom + (bottom + 24) / 25;
+            tray::close_overlapped_island_menu(self.placement.edge.top + bounce_bottom);
+            self.island_transition_bottom = Some(bounce_bottom);
+        }
+        if let Err(error) = self.renderer.bounce() {
+            eprintln!("bounce failed: {error}");
+        }
+    }
+
+    fn pause_replaced_phone_server(&mut self, server: &Sharing) -> bool {
+        if let Some(previous) = &self.sharing {
+            previous.close();
+            self.read_sharing_events();
+            if self.sharing.is_none() {
+                return false;
+            }
+            let kept = server.keep();
+            if kept.finished_count() == kept.count() {
+                // The last item arrived, but another request held Done back.
+                self.phone_send_done();
+                return false;
+            }
+            self.island
+                .transfer_paused(self.now(), kept.finished_count());
+        }
+        true
     }
 
     /// Wi-Fi is off. With a network of the computer's still there, its code
@@ -5013,25 +5273,28 @@ impl App {
     fn radio_off(&mut self) {
         self.direct = None;
         self.island.transfer_direct_failed();
+        // The usual code is back, and so is what stands in its way.
+        self.warn_of_firewall();
         if self.sharing.is_some() {
             self.notify(
                 tf(
                     self.language,
-                    "Couldn't connect directly",
-                    "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
+                    "Couldn't connect to the phone",
+                    "Telefona ba\u{11f}lan\u{131}lamad\u{131}",
                 ),
                 tf(self.language, "Wi-Fi is off", "Wi-Fi kapal\u{131}"),
                 Icon::Warning,
             );
         } else {
-            self.island.transfer_offline(true);
-            self.waiting_for_wifi = true;
+            self.phone_send_offline();
         }
     }
 
     fn direct_failed(&mut self, reason: &'static str) {
         self.direct = None;
         self.island.transfer_direct_failed();
+        // The usual code is back, and so is what stands in its way.
+        self.warn_of_firewall();
         // Without a network of the computer's either, there is nothing left to show.
         if self.sharing.is_none() {
             self.island.cancel_transfer();
@@ -5039,8 +5302,8 @@ impl App {
         self.notify(
             tf(
                 self.language,
-                "Couldn't connect directly",
-                "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
+                "Couldn't connect to the phone",
+                "Telefona ba\u{11f}lan\u{131}lamad\u{131}",
             ),
             reason,
             Icon::Warning,
@@ -5048,35 +5311,56 @@ impl App {
     }
 
     fn on_sharing(&mut self) {
-        let Some(events) = self.sharing.as_ref().map(Sharing::events) else {
+        if self.sharing.is_none() {
             return;
-        };
-        let now = self.now();
-        for event in events {
-            match event {
-                SharingEvent::Visited => self.island.transfer_visited(),
-                SharingEvent::Progress(sent) => self.island.transfer_progress(sent),
-                SharingEvent::BrokeOff => self.island.transfer_broke_off(now),
-                SharingEvent::Done => {
-                    self.island.transfer_done(now);
-                    self.sharing = None;
-                    if let Some(bottom) = self.island_transition_bottom {
-                        // While the region is open, the bounce can show its 4% scale-up.
-                        let bounce_bottom = bottom + (bottom + 24) / 25;
-                        tray::close_overlapped_island_menu(self.placement.edge.top + bounce_bottom);
-                        self.island_transition_bottom = Some(bounce_bottom);
-                    }
-                    if let Err(error) = self.renderer.bounce() {
-                        eprintln!("bounce failed: {error}");
-                    }
-                }
-                SharingEvent::Expired => {
-                    self.island.cancel_transfer();
-                    self.sharing = None;
-                }
-            }
+        }
+        // Asking Windows for the network after every part would slow the island.
+        if self.read_sharing_events() && self.phone_network_moved {
+            self.update_phone_network();
         }
         self.refresh();
+    }
+
+    fn read_sharing_events(&mut self) -> bool {
+        let Some(events) = self.sharing.as_ref().map(Sharing::events) else {
+            return false;
+        };
+        let now = self.now();
+        let mut paused = false;
+        for event in events {
+            match event {
+                SharingEvent::Visited => self.phone_got_through(),
+                SharingEvent::Progress(sent) => {
+                    if let Some(server) = &self.sharing {
+                        self.island.transfer_total(server.total());
+                        self.island.transfer_progress(sent);
+                    }
+                }
+                SharingEvent::Paused { finished } => {
+                    self.island.transfer_paused(now, finished);
+                    paused = true;
+                }
+                SharingEvent::Done => {
+                    self.phone_send_done();
+                    break;
+                }
+                SharingEvent::Expired => {
+                    self.phone_code_timed_out();
+                    break;
+                }
+                SharingEvent::Gone(name) => self.raise_notice(
+                    tf(self.language, "File not found", "Dosya bulunamad\u{131}"),
+                    &name,
+                    Icon::Warning,
+                ),
+                SharingEvent::Skipped(count) => self.raise_notice(
+                    &skipped_phone_files(self.language, count),
+                    "",
+                    Icon::Warning,
+                ),
+            }
+        }
+        paused
     }
 
     fn start_convert(&mut self, target: Target) {
@@ -5196,6 +5480,11 @@ impl App {
     }
 
     fn notify(&mut self, title: &str, detail: &str, icon: Icon) {
+        self.raise_notice(title, detail, icon);
+        self.refresh();
+    }
+
+    fn raise_notice(&mut self, title: &str, detail: &str, icon: Icon) {
         let now = self.now();
         self.island.upsert_at(
             Activity {
@@ -5218,7 +5507,6 @@ impl App {
         if let Some(window) = &self.settings {
             window.announce("islora.settings.notice", &announcement, assertive);
         }
-        self.refresh();
     }
 
     fn quick_controls_targets(&self, page: QuickPage, modes_offered: bool) -> Vec<QuickTarget> {
@@ -6055,15 +6343,15 @@ impl App {
                     name: photo.name().to_owned(),
                     summary: summary(std::slice::from_ref(&photo), self.language),
                     total: photo.size,
+                    count: 1,
+                    finished: 0,
                     code: Arc::new(code),
                     network: tf(self.language, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
                     warning: (step == 6).then(|| {
-                        tf(
-                            self.language,
-                            "The firewall is blocking access on this network",
-                            "G\u{fc}venlik duvar\u{131} bu a\u{11f}da engelliyor",
-                        )
-                        .to_owned()
+                        Reach::Blocked
+                            .warning(self.language)
+                            .unwrap_or_default()
+                            .to_owned()
                     }),
                     stage: Stage::Waiting {
                         until: now + WAIT_MS,
@@ -6110,11 +6398,16 @@ impl App {
                 ) else {
                     return;
                 };
-                self.begin_transfer(std::slice::from_ref(&photo), waiting, "Islora".into(), None);
+                self.begin_transfer(
+                    std::slice::from_ref(&photo),
+                    waiting,
+                    "Islora".into(),
+                    false,
+                );
                 self.island.transfer_direct_preparing();
                 if step >= 19 {
                     self.island
-                        .transfer_direct_ready(join, "Islora-K4FX".into(), download);
+                        .transfer_direct_ready(now, join, "Islora-K4FX".into(), download);
                 }
                 if step == 20 {
                     self.island.transfer_direct_joined();
@@ -6193,7 +6486,7 @@ impl App {
                     std::slice::from_ref(&photo),
                     code,
                     tf(self.language, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
-                    None,
+                    false,
                 );
                 if step == 25 {
                     let mut volume = Indicator::Volume {
@@ -6756,6 +7049,75 @@ fn ask_running_copy_for_settings() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NetworkChange {
+    None,
+    NewCode,
+    Offline,
+}
+
+fn network_change(current: Option<Ipv4Addr>, available: Option<Ipv4Addr>) -> NetworkChange {
+    match available {
+        _ if current == available => NetworkChange::None,
+        Some(_) => NetworkChange::NewCode,
+        None => NetworkChange::Offline,
+    }
+}
+
+fn connection_failed(lang: Language) -> &'static str {
+    tf(
+        lang,
+        "Couldn't open the connection",
+        "Ba\u{11f}lant\u{131} a\u{e7}\u{131}lamad\u{131}",
+    )
+}
+
+fn plain_phone_items(files: &[DroppedFile]) -> std::result::Result<Vec<Item>, ListError> {
+    if files.len() > MOST_FILES {
+        return Err(ListError::TooMany);
+    }
+    Ok(files
+        .iter()
+        .map(|file| Item::File {
+            path: Path::new(&file.path).components().collect(),
+            name: file.name().to_owned(),
+            size: file.size,
+        })
+        .collect())
+}
+
+fn listing_error(lang: Language, error: &ListError) -> &str {
+    match error {
+        ListError::TooMany => tf(lang, "More than 20,000 files", "20.000'den fazla dosya var"),
+        ListError::Unreadable(name) => name,
+        ListError::Stopped => tf(
+            lang,
+            "Couldn't list the folder",
+            "Klas\u{f6}r listelenemedi",
+        ),
+    }
+}
+
+fn skipped_phone_files(lang: Language, count: usize) -> String {
+    format!(
+        "{count} {}",
+        tf(lang, "files were left out", "dosya atland\u{131}")
+    )
+}
+
+fn transfer_timeout_detail(lang: Language, sent: usize, count: usize) -> String {
+    if sent == 0 {
+        tf(
+            lang,
+            "Nothing was downloaded",
+            "Hi\u{e7}bir dosya indirilmedi",
+        )
+        .into()
+    } else {
+        format!("{sent}/{count} {}", tf(lang, "sent", "g\u{f6}nderildi"))
+    }
+}
+
 /// Tests read where the server listens, which nothing prints otherwise.
 fn prints_address() -> bool {
     std::env::args().any(|a| a == "--print-address")
@@ -7225,19 +7587,54 @@ unsafe extern "system" fn island_proc(
             with_app(App::on_pointer_left);
         }
         MSG_SHARING => {
-            with_app(App::on_sharing);
+            if with_app(App::on_sharing).is_none() {
+                unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        TIMER_SHARING_RESULT,
+                        PHONE_RESULT_RETRY_MS,
+                        None,
+                    )
+                };
+            }
+        }
+        MSG_LISTED => {
+            if with_app(App::on_listed).is_none() {
+                unsafe { SetTimer(Some(hwnd), TIMER_LISTED_RESULT, PHONE_RESULT_RETRY_MS, None) };
+            }
         }
         MSG_IMAGING => {
             with_app(App::on_imaging);
         }
         MSG_DIRECT => {
-            with_app(App::on_direct);
+            if with_app(App::on_direct).is_none() {
+                unsafe { SetTimer(Some(hwnd), TIMER_DIRECT_RESULT, PHONE_RESULT_RETRY_MS, None) };
+            }
         }
         MSG_FIREWALL => {
-            with_app(|app| app.on_firewall(wparam, lparam));
+            if with_app(|app| app.on_firewall(wparam, lparam)).is_none() {
+                // The answer is lost, so the firewall is looked at once more.
+                unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        TIMER_FIREWALL_AGAIN,
+                        PHONE_RESULT_RETRY_MS,
+                        None,
+                    )
+                };
+            }
         }
         MSG_NETWORK_CHANGED => {
-            with_app(App::on_network_changed);
+            if with_app(App::on_network_changed).is_none() {
+                unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        TIMER_NETWORK_RESULT,
+                        PHONE_RESULT_RETRY_MS,
+                        None,
+                    )
+                };
+            }
         }
         WM_TIMER => {
             with_app(|app| app.on_timer(wparam.0));
@@ -7712,6 +8109,71 @@ fn calendar_address() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_waiting_send_tracks_the_computers_network() {
+        let home = Ipv4Addr::new(192, 168, 1, 4);
+        let other = Ipv4Addr::new(192, 168, 2, 4);
+        assert_eq!(network_change(Some(home), Some(home)), NetworkChange::None);
+        assert_eq!(
+            network_change(Some(home), Some(other)),
+            NetworkChange::NewCode
+        );
+        assert_eq!(network_change(Some(home), None), NetworkChange::Offline);
+        assert_eq!(network_change(None, None), NetworkChange::None);
+        assert_eq!(network_change(None, Some(home)), NetworkChange::NewCode);
+    }
+
+    #[test]
+    fn transfer_notices_are_localized() {
+        for (lang, none, some, skipped, too_many, listing_failed) in [
+            (
+                Language::English,
+                "Nothing was downloaded",
+                "1/3 sent",
+                "2 files were left out",
+                "More than 20,000 files",
+                "Couldn't list the folder",
+            ),
+            (
+                Language::Turkish,
+                "Hi\u{e7}bir dosya indirilmedi",
+                "1/3 g\u{f6}nderildi",
+                "2 dosya atland\u{131}",
+                "20.000'den fazla dosya var",
+                "Klas\u{f6}r listelenemedi",
+            ),
+        ] {
+            assert_eq!(transfer_timeout_detail(lang, 0, 3), none);
+            assert_eq!(transfer_timeout_detail(lang, 1, 3), some);
+            assert_eq!(skipped_phone_files(lang, 2), skipped);
+            assert_eq!(listing_error(lang, &ListError::TooMany), too_many);
+            assert_eq!(listing_error(lang, &ListError::Stopped), listing_failed);
+        }
+    }
+
+    #[test]
+    fn plain_phone_drop_enforces_the_file_limit() {
+        let files = vec![
+            DroppedFile {
+                path: "a.txt".into(),
+                size: 1,
+                is_folder: false
+            };
+            MOST_FILES + 1
+        ];
+        assert_eq!(
+            plain_phone_items(&files[..MOST_FILES]).unwrap().len(),
+            MOST_FILES
+        );
+        assert!(matches!(plain_phone_items(&files), Err(ListError::TooMany)));
+    }
+
+    #[test]
+    fn unreadable_phone_folder_uses_its_name_as_detail() {
+        let error = ListError::Unreadable("Docs".into());
+        assert_eq!(listing_error(Language::English, &error), "Docs");
+        assert_eq!(listing_error(Language::Turkish, &error), "Docs");
+    }
 
     #[test]
     fn liquid_press_uses_the_existing_button_targets() {
