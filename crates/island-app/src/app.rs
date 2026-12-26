@@ -1738,7 +1738,7 @@ impl App {
                         self.refresh();
                         return;
                     }
-                    if waiting
+                    if self.island.transfer_warns()
                         && matches!(self.firewall_watch, Some((_, Reach::Blocked)))
                         && on_transfer_warning(pill_x, pill_y)
                     {
@@ -4980,17 +4980,22 @@ impl App {
             if prints_address() {
                 eprintln!("firewall {reach:?}");
             }
-            self.island
-                .transfer_warning(reach.warning(crate::i18n::current()).map(str::to_owned));
+            self.warn_of_firewall();
             self.refresh();
         }
+    }
+
+    fn warn_of_firewall(&mut self) {
+        let warning = self
+            .firewall_watch
+            .and_then(|(_, reach)| reach.warning(crate::i18n::current()));
+        self.island.transfer_warning(warning.map(str::to_owned));
     }
 
     /// The user may have allowed the app since, so the warning can go.
     fn look_at_firewall_again(&mut self) {
         if self.sharing.is_some()
-            && let Some((profile, reach)) = self.firewall_watch
-            && reach != Reach::Open
+            && let Some((profile, _)) = self.firewall_watch
         {
             firewall::check(self.island_window, profile, self.firewall_ticket);
         }
@@ -5062,6 +5067,7 @@ impl App {
             self.shared_kept = Some(kept);
         }
         self.island.transfer_offline(true);
+        self.firewall_watch = None;
         self.waiting_for_wifi = true;
     }
 
@@ -5267,6 +5273,8 @@ impl App {
     fn radio_off(&mut self) {
         self.direct = None;
         self.island.transfer_direct_failed();
+        // The usual code is back, and so is what stands in its way.
+        self.warn_of_firewall();
         if self.sharing.is_some() {
             self.notify(
                 tf(
@@ -5285,6 +5293,8 @@ impl App {
     fn direct_failed(&mut self, reason: &'static str) {
         self.direct = None;
         self.island.transfer_direct_failed();
+        // The usual code is back, and so is what stands in its way.
+        self.warn_of_firewall();
         // Without a network of the computer's either, there is nothing left to show.
         if self.sharing.is_none() {
             self.island.cancel_transfer();
@@ -7602,7 +7612,17 @@ unsafe extern "system" fn island_proc(
             }
         }
         MSG_FIREWALL => {
-            with_app(|app| app.on_firewall(wparam, lparam));
+            if with_app(|app| app.on_firewall(wparam, lparam)).is_none() {
+                // The answer is lost, so the firewall is looked at once more.
+                unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        TIMER_FIREWALL_AGAIN,
+                        PHONE_RESULT_RETRY_MS,
+                        None,
+                    )
+                };
+            }
         }
         MSG_NETWORK_CHANGED => {
             if with_app(App::on_network_changed).is_none() {

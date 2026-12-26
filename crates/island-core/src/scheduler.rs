@@ -595,6 +595,16 @@ impl Island {
         }
     }
 
+    /// Whether the open view shows the warning, and not something in its place.
+    pub fn transfer_warns(&self) -> bool {
+        self.transfer.as_ref().is_some_and(|transfer| {
+            transfer.warning.is_some()
+                && matches!(transfer.stage, Stage::Waiting { .. })
+                && !transfer.offline
+                && transfer.direct != Some(Direct::Preparing)
+        })
+    }
+
     /// Windows' Mobile Hotspot is on: the files are served there instead, for
     /// a phone that is already on it.
     pub fn transfer_hotspot(&mut self, download: QrMatrix, network: String) {
@@ -3846,6 +3856,25 @@ mod tests {
         assert_eq!(after.presentation, Presentation::Compact);
         assert_eq!(after.activity.map(|a| a.kind), Some(Kind::Media));
         assert_eq!(island.transfer_stage(), None);
+    }
+
+    #[test]
+    fn a_warning_counts_as_shown_only_where_it_is_drawn() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        assert!(!island.transfer_warns());
+        island.transfer_warning(Some("blocked".into()));
+        assert!(island.transfer_warns());
+        island.transfer_offline(true);
+        assert!(!island.transfer_warns());
+        island.transfer_offline(false);
+        island.transfer_direct_preparing();
+        island.transfer_warning(Some("blocked".into()));
+        assert!(!island.transfer_warns());
+        island.transfer_direct_failed();
+        assert!(island.transfer_warns());
+        island.transfer_progress(1);
+        assert!(!island.transfer_warns());
     }
 
     #[test]
