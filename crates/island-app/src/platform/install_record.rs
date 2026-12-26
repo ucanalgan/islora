@@ -33,22 +33,19 @@ fn refresh_at(key: &str, exe: &Path, version: &str) -> Result<bool> {
     let Some(folder) = read(&key, FOLDER)? else {
         return Ok(false);
     };
-    if !is_in(exe, &folder) || read(&key, VERSION)?.as_deref() == Some(version) {
+    if !is_installed(exe, &folder) || read(&key, VERSION)?.as_deref() == Some(version) {
         return Ok(false);
     }
     write(&key, VERSION, version)?;
     Ok(true)
 }
 
-/// Whether `exe` lies directly in `folder`, which the installer writes with a
-/// backslash at the end.
-fn is_in(exe: &Path, folder: &str) -> bool {
-    let plain = |path: &str| path.trim_end_matches('\\').to_lowercase();
-    !folder.is_empty()
-        && exe
-            .parent()
-            .and_then(Path::to_str)
-            .is_some_and(|parent| plain(parent) == plain(folder))
+/// Whether `exe` is the `islora.exe` the installer put in `folder`, which it
+/// writes with a backslash at the end.
+fn is_installed(exe: &Path, folder: &str) -> bool {
+    let installed = format!("{}\\islora.exe", folder.trim_end_matches('\\'));
+    exe.to_str()
+        .is_some_and(|exe| exe.to_lowercase() == installed.to_lowercase())
 }
 
 fn read(key: &HSTRING, name: PCWSTR) -> Result<Option<String>> {
@@ -142,6 +139,7 @@ mod tests {
         for exe in [
             r"C:\Users\Çağrı\Downloads\islora.exe",
             r"C:\Users\Çağrı\AppData\Local\Programs\Islora\sub\islora.exe",
+            r"C:\Users\Çağrı\AppData\Local\Programs\Islora\islora-old.exe",
         ] {
             assert!(!refresh_at(&key.0, Path::new(exe), "1.6.0").unwrap());
         }

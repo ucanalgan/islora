@@ -102,7 +102,7 @@ Islora hides during full screen apps, and stays out of screenshots, recordings a
 
 Islora looks for a new version once a day and tells you on the island. Nothing is installed until you press **Update** under **Settings → Updates & Backup**, and only a release with a valid signature is accepted. Coming from 1.0.x, download the new version by hand once.
 
-Already using the single exe? The installer keeps your settings and offers to move the old file to the Recycle Bin. To remove Islora, use **Windows Settings → Apps → Installed apps**; your settings stay unless you choose to delete them. [More about installing](docs/GUIDE.md#install-move-and-remove)
+Already using the single exe? The installer keeps your settings. If the old copy is running or starts with Windows, it also offers to move that file to the Recycle Bin. To remove Islora, use **Windows Settings → Apps → Installed apps**; your settings stay unless you choose to delete them. [More about installing](docs/GUIDE.md#install-move-and-remove)
 
 </details>
 
@@ -224,7 +224,7 @@ Ada tam ekran uygulamalarda gizlenir; ekran görüntüsüne, kayda ve ekran payl
 
 Islora günde bir kez yeni sürüme bakar ve adada haber verir. **Ayarlar → Güncelleme ve Yedek** sayfasında **Güncelle**'ye basmadan hiçbir şey kurulmaz ve yalnız geçerli imzası olan sürüm kabul edilir. 1.0.x kullanıyorsan yeni sürümü bir kez elle indir.
 
-Tek exe'yi mi kullanıyorsun? Kurulum ayarlarını korur ve eski dosyayı Geri Dönüşüm Kutusu'na taşımayı önerir. Islora'yı kaldırmak için **Windows Ayarları → Uygulamalar → Yüklü uygulamalar**'ı kullan; silmeyi seçmezsen ayarların kalır. [Kurulum hakkında daha fazlası](docs/GUIDE.md#install-move-and-remove) (İngilizce)
+Tek exe'yi mi kullanıyorsun? Kurulum ayarlarını korur. Eski kopya çalışıyorsa ya da Windows ile başlıyorsa o dosyayı Geri Dönüşüm Kutusu'na taşımayı da önerir. Islora'yı kaldırmak için **Windows Ayarları → Uygulamalar → Yüklü uygulamalar**'ı kullan; silmeyi seçmezsen ayarların kalır. [Kurulum hakkında daha fazlası](docs/GUIDE.md#install-move-and-remove) (İngilizce)
 
 </details>
 

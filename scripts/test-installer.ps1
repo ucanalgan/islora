@@ -19,6 +19,12 @@ $config = Join-Path $settings 'config.toml'
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{AE535796-F903-4877-8D05-D3931D46433F}_is1'
 $work = Join-Path $env:RUNNER_TEMP 'islora-setup-test'
+# A machine where Islora was ever used is not a throwaway one.
+if ((Test-Path $entry) -or (Test-Path $settings) -or (Test-Path $app) -or
+    (Get-ItemProperty $run -ErrorAction SilentlyContinue).Islora -or
+    (Get-Process islora -ErrorAction SilentlyContinue)) {
+    throw 'Islora is already used on this account. Nothing was changed.'
+}
 New-Item -ItemType Directory -Force $work | Out-Null
 
 function Assert([bool]$Condition, [string]$What) {
@@ -54,11 +60,11 @@ function Uninstall([string[]]$Options = @()) {
 }
 function Get-RunEntry { (Get-ItemProperty $run -ErrorAction SilentlyContinue).Islora }
 function Set-RunEntry([string]$Command) {
-    New-Item $run -Force -ErrorAction SilentlyContinue | Out-Null
+    if (-not (Test-Path $run)) { New-Item $run | Out-Null }
     Set-ItemProperty $run Islora $Command
 }
 function Get-Hash([string]$File) { (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash }
-function Get-Copies([string]$Path) { @(Get-Process islora -ErrorAction SilentlyContinue | Where-Object Path -eq $Path) }
+function Get-Copies([string]$Path) { @(Get-Process ([IO.Path]::GetFileNameWithoutExtension($Path)) -ErrorAction SilentlyContinue | Where-Object Path -eq $Path) }
 function Start-Copy([string]$Path) {
     Start-Process $Path | Out-Null
     Assert (Wait-Until { (Get-Copies $Path).Count -eq 1 }) "started $Path"
@@ -134,6 +140,13 @@ $recycled = (New-Object -ComObject Shell.Application).NameSpace(10).Items() |
 Assert ($null -ne $recycled) 'it is in the Recycle Bin'
 Assert (Test-Path $exe) 'the installed exe is not'
 
+$link = Join-Path $work 'link'
+New-Item -ItemType Junction -Path $link -Target $app | Out-Null
+Set-RunEntry "`"$link\islora.exe`""
+Assert ((Install '/MOVEOLDCOPY=1') -eq 0) 'setup succeeds'
+Assert (Test-Path $exe) 'the installed exe, reached through a link, is not taken for an old one'
+[IO.Directory]::Delete($link)
+
 Write-Host '8. A copy that does not close'
 $taken = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\Islora', [ref]$taken)
@@ -149,8 +162,12 @@ try {
 
 Write-Host '9. Uninstall with another copy at startup, and with the settings'
 Set-RunEntry '"C:\Elsewhere\islora.exe"'
+$own = Join-Path $env:LOCALAPPDATA 'Islora\mine.txt'
+New-Item -ItemType Directory -Force (Split-Path $own) | Out-Null
+Set-Content $own 'not from Islora'
 Assert ((Uninstall '/DELETESETTINGS') -eq 0) 'uninstall succeeds'
 Assert ((Get-RunEntry) -eq '"C:\Elsewhere\islora.exe"') 'the entry of another copy stays'
 Assert (-not (Test-Path $settings)) 'the settings are gone when asked for'
+Assert (Test-Path $own) 'a file of the user beside them stays'
 Remove-ItemProperty $run Islora
 Write-Host 'All installer checks passed.'

@@ -73,8 +73,15 @@ function Assert-NoPersonalStrings([string]$File) {
     Write-Host "Scanning $([IO.Path]::GetFileName($File)) for personal strings..."
     $bytes = [IO.File]::ReadAllBytes($File)
     $hits = @()
-    foreach ($enc in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
-        $hay = $enc.GetString($bytes)
+    # UTF-16 text may start at an odd offset too.
+    $views = @(
+        , @([Text.Encoding]::UTF8, 0)
+        , @([Text.Encoding]::Unicode, 0)
+        , @([Text.Encoding]::Unicode, 1)
+    )
+    foreach ($view in $views) {
+        $enc = $view[0]
+        $hay = $enc.GetString($bytes, $view[1], $bytes.Length - $view[1])
         foreach ($needle in $needles) {
             if ($hay.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 $hits += "'$needle' ($($enc.WebName))"

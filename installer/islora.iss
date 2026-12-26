@@ -100,8 +100,11 @@ const
   PROCESS_QUERY_LIMITED_INFORMATION = $1000;
   DRIVE_FIXED = 3;
   FO_DELETE = 3;
-  { ALLOWUNDO, NOCONFIRMATION, SILENT and NOERRORUI. }
-  RecycleFlags = $0454;
+  { ALLOWUNDO, NOCONFIRMATION, SILENT, NOERRORUI and WANTNUKEWARNING: Windows
+    asks before it deletes a file that the Recycle Bin does not take. }
+  RecycleFlags = $4454;
+  OPEN_EXISTING = 3;
+  SHARE_ALL = 7;
 
 type
   TFileOperation = record
@@ -123,6 +126,10 @@ function CloseHandle(Handle: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall setuponly';
 function QueryFullProcessImageName(Process: THandle; Flags: DWORD; Name: String; var Size: DWORD): BOOL;
   external 'QueryFullProcessImageNameW@kernel32.dll stdcall setuponly';
+function CreateFile(Name: String; Access, Share: DWORD; Security: LongInt; Creation, Flags: DWORD; Template: LongInt): THandle;
+  external 'CreateFileW@kernel32.dll stdcall setuponly';
+function GetFinalPathNameByHandle(Handle: THandle; Path: String; Size, Flags: DWORD): DWORD;
+  external 'GetFinalPathNameByHandleW@kernel32.dll stdcall setuponly';
 function GetDriveType(Root: String): UINT;
   external 'GetDriveTypeW@kernel32.dll stdcall setuponly';
 function SHFileOperation(var Operation: TFileOperation): Integer;
@@ -208,6 +215,33 @@ begin
   CloseHandle(Process);
 end;
 
+{ Where a file really is, past links and short names; empty if unknown. }
+function FinalPath(Path: String): String;
+var
+  Handle: THandle;
+  Size: DWORD;
+begin
+  Result := '';
+  Handle := CreateFile(Path, 0, SHARE_ALL, 0, OPEN_EXISTING, 0, 0);
+  { On a handle that could not be opened this gives 0, and so an empty path. }
+  SetLength(Result, 1024);
+  Size := GetFinalPathNameByHandle(Handle, Result, 1024, 0);
+  CloseHandle(Handle);
+  if Size < 1024 then
+    SetLength(Result, Size)
+  else
+    Result := '';
+end;
+
+{ Unknown counts as the same, so that a file in doubt is left alone. }
+function MayBeSameFile(Path, Other: String): Boolean;
+var
+  Real: String;
+begin
+  Real := FinalPath(Path);
+  Result := (Real = '') or (CompareText(Real, FinalPath(Other)) = 0);
+end;
+
 { Only a plain file on a local disk, where the Recycle Bin works. }
 procedure AddOldCopy(Path: String);
 var
@@ -216,7 +250,7 @@ begin
   if (Path = '') or (CompareText(ExtractFileExt(Path), '.exe') <> 0) or not FileExists(Path) then
     exit;
   Path := ExpandFileName(Path);
-  if CompareText(Path, AddBackslash(WizardDirValue) + 'islora.exe') = 0 then
+  if MayBeSameFile(Path, AddBackslash(WizardDirValue) + 'islora.exe') then
     exit;
   if GetDriveType(AddBackslash(ExtractFileDrive(Path))) <> DRIVE_FIXED then
     exit;
@@ -226,23 +260,31 @@ begin
   OldCopies.Add(Path);
 end;
 
-function InitializeSetup: Boolean;
+{ The message to show if a newer version is installed, else empty. An app that
+  updated itself is newer than the setup it came with. }
+function NewerInstalled: String;
 var
   Installed, Folder: String;
   InstalledVersion, ThisVersion: Int64;
 begin
-  Result := True;
-  { An app that updated itself is newer than the setup it came with. }
+  Result := '';
   if RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', Installed) and
      RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Folder) and
      FileExists(AddBackslash(Folder) + 'islora.exe') and
      StrToVersion(Installed, InstalledVersion) and
      StrToVersion('{#AppVersion}', ThisVersion) and
-     (ComparePackedVersion(InstalledVersion, ThisVersion) > 0) then begin
-    SuppressibleMsgBox(FmtMessage(CustomMessage('NewerInstalled'), [Installed, '{#AppVersion}']),
-      mbInformation, MB_OK, IDOK);
-    Result := False;
-  end;
+     (ComparePackedVersion(InstalledVersion, ThisVersion) > 0) then
+    Result := FmtMessage(CustomMessage('NewerInstalled'), [Installed, '{#AppVersion}']);
+end;
+
+function InitializeSetup: Boolean;
+var
+  Problem: String;
+begin
+  Problem := NewerInstalled;
+  Result := Problem = '';
+  if not Result then
+    SuppressibleMsgBox(Problem, mbInformation, MB_OK, IDOK);
 end;
 
 procedure InitializeWizard;
@@ -273,8 +315,9 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  Result := '';
-  if not StopIslora then
+  { The app may have updated itself since the setup was opened. }
+  Result := NewerInstalled;
+  if (Result = '') and not StopIslora then
     Result := CustomMessage('StillRunning');
 end;
 
@@ -286,7 +329,9 @@ var
   Value: String;
 begin
   Result := False;
-  if not LoadStringsFromFile(ExpandConstant('{userappdata}\Islora\config.toml'), Lines) then
+  { The app brings the backup back when the main file is missing. }
+  if not LoadStringsFromFile(ExpandConstant('{userappdata}\Islora\config.toml'), Lines) and
+     not LoadStringsFromFile(ExpandConstant('{userappdata}\Islora\config.toml.bak'), Lines) then
     exit;
   for Index := 0 to GetArrayLength(Lines) - 1 do begin
     Equals := Pos('=', Lines[Index]);
@@ -301,12 +346,15 @@ begin
 end;
 
 { A new user gets the entry from the app on its first start. Here it only
-  moves from an older copy, or comes back after an uninstall. }
-procedure PointAutostartHere;
+  moves from an older copy, or comes back after an uninstall. False if it
+  still points elsewhere. }
+function PointAutostartHere: Boolean;
 begin
-  if RegValueExists(HKCU, RunKey, 'Islora') or SettingsWantAutostart then
-    if not RegWriteStringValue(HKCU, RunKey, 'Islora', '"' + ExpandConstant('{app}\islora.exe') + '"') then
-      Log('The startup entry could not be written.');
+  Result := True;
+  if RegValueExists(HKCU, RunKey, 'Islora') or SettingsWantAutostart then begin
+    RegWriteStringValue(HKCU, RunKey, 'Islora', '"' + ExpandConstant('{app}\islora.exe') + '"');
+    Result := StartsProgram(ExpandConstant('{app}\islora.exe'));
+  end;
 end;
 
 function MoveToRecycleBin(Path: String): Boolean;
@@ -328,12 +376,17 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Index: Integer;
+  Moved: Boolean;
 begin
   if CurStep <> ssPostInstall then
     exit;
-  PointAutostartHere;
+  Moved := PointAutostartHere;
+  if not Moved then
+    Log('The startup entry could not be written, so an old copy stays.');
   for Index := 0 to OldCopies.Count - 1 do
-    if OldCopyPage.Values[Index] and not MoveToRecycleBin(OldCopies[Index]) then
+    if OldCopyPage.Values[Index] and
+       (not Moved or MayBeSameFile(OldCopies[Index], ExpandConstant('{app}\islora.exe')) or
+        not MoveToRecycleBin(OldCopies[Index])) then
       SuppressibleMsgBox(FmtMessage(CustomMessage('OldCopyKept'), [OldCopies[Index]]),
         mbInformation, MB_OK, IDOK);
 end;
@@ -346,6 +399,20 @@ begin
   for Index := 1 to ParamCount do
     if CompareText(ParamStr(Index), Name) = 0 then
       Result := True;
+end;
+
+{ Only the app's own files: people may keep others, even an exe, beside them. }
+procedure DeleteSettingsFiles;
+var
+  Roaming, Local: String;
+begin
+  Roaming := ExpandConstant('{userappdata}\Islora');
+  Local := ExpandConstant('{localappdata}\Islora');
+  DelTree(Roaming + '\config.*', False, True, False);
+  DeleteFile(Local + '\settings_window.txt');
+  DeleteFile(Local + '\crash.log');
+  RemoveDir(Roaming);
+  RemoveDir(Local);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -366,8 +433,7 @@ begin
       DeleteSettings := MsgBox(CustomMessage('DeleteSettings'), mbConfirmation,
         MB_YESNO or MB_DEFBUTTON2) = IDYES;
     if DeleteSettings then begin
-      DelTree(ExpandConstant('{userappdata}\Islora'), True, True, True);
-      DelTree(ExpandConstant('{localappdata}\Islora'), True, True, True);
+      DeleteSettingsFiles;
       { Whether Task Manager lets the entry start; kept with the settings. }
       if not RegValueExists(HKCU, RunKey, 'Islora') then
         RegDeleteValue(HKCU, ApprovedKey, 'Islora');
