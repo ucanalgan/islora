@@ -218,6 +218,8 @@ struct ItemProgress {
     size: u64,
     content: Option<Content>,
     revision: u64,
+    /// Counts the downloads of this item, to know the latest.
+    started: u64,
     finished: bool,
 }
 
@@ -251,6 +253,7 @@ impl Kept {
                 size: item.size(),
                 content: None,
                 revision: 0,
+                started: 0,
                 finished: false,
             })
             .collect();
@@ -1235,6 +1238,7 @@ struct Offer {
 struct Ticket {
     index: usize,
     revision: u64,
+    started: u64,
 }
 
 struct Download<'a>(&'a Shared);
@@ -1283,9 +1287,11 @@ impl<'a> Download<'a> {
             }
             item.content = Some(offer.content);
             skipped += offer.skipped;
+            item.started = item.started.wrapping_add(1);
             tickets.push(Ticket {
                 index: offer.index,
                 revision: item.revision,
+                started: item.started,
             });
             let covered = item.coverage.covered();
             states.covered = states.covered - u128::from(previous_covered) + u128::from(covered);
@@ -1336,10 +1342,13 @@ impl<'a> Download<'a> {
     }
 
     fn forget(&self, tickets: &[Ticket]) {
+        let _progress = self.0.progress();
         let mut states = self.0.kept.states();
         for ticket in tickets {
             let item = &mut states.items[ticket.index];
-            if item.revision == ticket.revision && !item.finished {
+            // A later download, maybe on another address, counts on what is there.
+            let latest = item.started == ticket.started;
+            if latest && item.revision == ticket.revision && !item.finished {
                 let covered = item.coverage.covered();
                 item.coverage.restart();
                 states.covered -= u128::from(covered);
@@ -2014,6 +2023,33 @@ mod tests {
             events.try_iter().last(),
             Some(SharingEvent::Paused { finished: 0 })
         );
+    }
+
+    #[test]
+    fn a_broken_zip_leaves_a_later_download_its_bytes() {
+        let dir = TempDir::new();
+        let (shared, events) = share(vec![file(&dir, "a", b"abcdef")]);
+        let offer = |restart| {
+            [Offer {
+                index: 0,
+                size: 6,
+                content: Content::File(1),
+                restart,
+                skipped: 0,
+            }]
+        };
+        let zip = Download::begin(&shared).unwrap();
+        let old = zip.start(offer(true)).unwrap();
+        let range = Download::begin(&shared).unwrap();
+        let new = range.start(offer(false)).unwrap()[0];
+        range.sent(new, 0, 3);
+        zip.forget(&old);
+        assert_eq!(shared.kept.states().covered, 3);
+        range.sent(new, 3, 3);
+        range.finish(new, false);
+        drop(zip);
+        drop(range);
+        assert_eq!(events.try_iter().last(), Some(SharingEvent::Done));
     }
 
     #[test]
