@@ -11,6 +11,7 @@ pub mod drop_target;
 pub mod file_dialog;
 pub mod hotkey;
 pub mod http_get;
+pub mod install_record;
 pub(crate) mod locale;
 pub mod native_osd;
 pub mod native_toast;
