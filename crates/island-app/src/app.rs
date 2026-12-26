@@ -5279,8 +5279,8 @@ impl App {
             self.notify(
                 tf(
                     self.language,
-                    "Couldn't connect directly",
-                    "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
+                    "Couldn't connect to the phone",
+                    "Telefona ba\u{11f}lan\u{131}lamad\u{131}",
                 ),
                 tf(self.language, "Wi-Fi is off", "Wi-Fi kapal\u{131}"),
                 Icon::Warning,
@@ -5302,8 +5302,8 @@ impl App {
         self.notify(
             tf(
                 self.language,
-                "Couldn't connect directly",
-                "Do\u{11f}rudan ba\u{11f}lant\u{131} kurulamad\u{131}",
+                "Couldn't connect to the phone",
+                "Telefona ba\u{11f}lan\u{131}lamad\u{131}",
             ),
             reason,
             Icon::Warning,

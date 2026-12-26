@@ -1171,14 +1171,21 @@ impl Scene {
                             0.7,
                             Align::Center,
                         ));
-                        t("Connect directly", "Do\u{11f}rudan ba\u{11f}lan")
+                        t("Send without Wi-Fi", "Wi-Fi's\u{131}z g\u{f6}nder")
                     }
                     Some(Direct::Ready { code: join, .. }) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: join,
                         });
-                        t("Connect your phone", "Telefonu ba\u{11f}la")
+                        t("1/2 Connect your phone", "1/2 Telefonu ba\u{11f}la")
+                    }
+                    Some(Direct::Joined { .. }) => {
+                        painting.codes.push(CodeRun {
+                            bounds: code,
+                            code: &transfer.code,
+                        });
+                        t("2/2 Download the files", "2/2 Dosyalar\u{131} indir")
                     }
                     // No code without a network: Wi-Fi in its place, dimmed.
                     None if transfer.offline => {
@@ -1390,8 +1397,8 @@ impl Scene {
                     let (hint, opacity) = if transfer.nudge {
                         (
                             t(
-                                "If it doesn't open, try Connect directly",
-                                "A\u{e7}\u{131}lmazsa Do\u{11f}rudan ba\u{11f}lan'\u{131} dene",
+                                "Not opening? Try No shared Wi-Fi",
+                                "A\u{e7}\u{131}lmad\u{131} m\u{131}? Ortak Wi-Fi yok'a bas",
                             ),
                             0.9,
                         )
@@ -1412,7 +1419,7 @@ impl Scene {
                         rgb: None,
                     });
                     painting.texts.push(canvas.text(
-                        t("Connect directly", "Do\u{11f}rudan ba\u{11f}lan"),
+                        t("No shared Wi-Fi", "Ortak Wi-Fi yok"),
                         other,
                         11.5,
                         true,
@@ -1442,7 +1449,7 @@ impl Scene {
                 Some(Direct::Preparing) => {
                     painting.texts.push(canvas.text(
                         t(
-                            "Islora is setting up its own network",
+                            "Islora makes a network",
                             "Islora kendi a\u{11f}\u{131}n\u{131} kuruyor",
                         ),
                         line_beside_time,
@@ -1453,7 +1460,7 @@ impl Scene {
                     ));
                     painting.texts.push(canvas.text(
                         t(
-                            "If your phone is on a different network",
+                            "For when you share no Wi-Fi",
                             "Telefon ba\u{15f}ka bir a\u{11f}daysa",
                         ),
                         note,
@@ -1474,10 +1481,7 @@ impl Scene {
                     ));
                     waiting_note(
                         &mut painting,
-                        t(
-                            "Scan with your camera to join this network",
-                            "Kamerayla okut, bu a\u{11f}a kat\u{131}l",
-                        ),
+                        t("Scan it and tap Join", "Kodu okut, \"Kat\u{131}l\"a bas"),
                         0.6,
                         None,
                     );
@@ -1494,8 +1498,8 @@ impl Scene {
                     waiting_note(
                         &mut painting,
                         t(
-                            "Connected. Now scan this code",
-                            "Ba\u{11f}land\u{131}, \u{15f}imdi bu kodu okut",
+                            "Connected. Now scan this",
+                            "Ba\u{11f}land\u{131}, \u{15f}imdi bunu okut",
                         ),
                         1.0,
                         Some(PHONE_COLOR),
