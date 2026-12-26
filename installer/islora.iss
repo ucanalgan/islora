@@ -41,6 +41,9 @@ SetupMutex=Local\IsloraSetup
 OutputBaseFilename=islora-setup
 SetupIconFile=..\assets\app.ico
 WizardStyle=modern dynamic
+; Both also fit the dark look.
+WizardImageFile=..\assets\setup-side.png
+WizardSmallImageFile=..\assets\setup-small.png
 ; release.ps1 also builds an uncompressed twin, only to search it for personal
 ; strings that compression would hide.
 #ifdef Uncompressed
@@ -54,6 +57,23 @@ SolidCompression=yes
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "tr"; MessagesFile: "compiler:Languages\Turkish.isl"
 
+[Messages]
+en.FinishedLabel=Islora is installed. You can also start it from the Start menu.
+; The Turkish file is formal, and its ready page names the wrong button.
+tr.ExitSetupMessage=Kurulum tamamlanmadı. Şimdi çıkarsan Islora kurulmayacak.%n%nKurulumu daha sonra yeniden çalıştırabilirsin.%n%nÇıkılsın mı?
+tr.ReadyLabel1=Islora bilgisayarına kurulmaya hazır.
+tr.ReadyLabel2b=Başlamak için Kur'a tıkla.
+tr.PreparingDesc=Islora bilgisayarına kurulmaya hazırlanıyor.
+tr.CannotContinue=Kurulum yapılamadı. Çıkmak için İptal'e tıkla.
+tr.InstallingLabel=Islora bilgisayarına kuruluyor, lütfen bekle.
+tr.FinishedHeadingLabel=Islora kuruldu
+tr.FinishedLabel=Islora'yı Başlat menüsünden de açabilirsin.
+tr.ClickFinish=Kurulumdan çıkmak için Bitti'ye tıkla.
+tr.ConfirmUninstall=%1 bilgisayarından kaldırılsın mı?
+tr.UninstallStatusLabel=%1 bilgisayarından kaldırılıyor, lütfen bekle.
+tr.UninstalledAll=%1 bilgisayarından kaldırıldı.
+tr.UninstalledMost=%1 kaldırıldı.%n%nBazı dosyalar kaldırılamadı. Bunları kendin silebilirsin.
+
 [CustomMessages]
 en.StillRunning=Islora is still running and did not close. Quit it from its icon in the notification area, then try again.
 tr.StillRunning=Islora hâlâ çalışıyor ve kapanmadı. Bildirim alanındaki simgesinden çıkış yapıp yeniden dene.
@@ -63,12 +83,12 @@ en.OldCopyTitle=Your current copy
 tr.OldCopyTitle=Şu anki kopyan
 en.OldCopyDescription=You already use Islora without the installer.
 tr.OldCopyDescription=Islora'yı zaten kurulumsuz kullanıyorsun.
-en.OldCopyText=Your settings are kept. With the old file gone, you will not start the wrong copy by mistake. Move it to the Recycle Bin?
-tr.OldCopyText=Ayarların korunur. Eski dosya kalkarsa yanlışlıkla onu açmazsın. Geri Dönüşüm Kutusu'na taşınsın mı?
+en.OldCopyText=Your settings are kept. With the old file gone, you will not start the wrong copy by mistake. The ticked file goes to the Recycle Bin.
+tr.OldCopyText=Ayarların korunur. Eski dosya kalkarsa yanlışlıkla onu açmazsın. İşaretli dosya Geri Dönüşüm Kutusu'na taşınır.
 en.OldCopyKept=The old copy could not be moved to the Recycle Bin. You can delete it yourself:%n%n%1
 tr.OldCopyKept=Eski kopya Geri Dönüşüm Kutusu'na taşınamadı. Kendin silebilirsin:%n%n%1
 en.DeleteSettings=Delete your Islora settings too?%n%nThis includes the calendar address and the backups of the settings. Choose No to keep them for a later install.
-tr.DeleteSettings=Islora ayarların da silinsin mi?%n%nTakvim adresi ve ayar yedekleri de silinir. Sonra yeniden kurarsan kalsınlar diye Hayır'ı seç.
+tr.DeleteSettings=Islora ayarların da silinsin mi?%n%nTakvim adresin ve ayar yedekleri de silinir. İleride yeniden kurarsan ayarların kalsın istiyorsan Hayır'ı seç.
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "islora.exe"; Flags: ignoreversion
