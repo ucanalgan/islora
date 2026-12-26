@@ -4,9 +4,11 @@
 
 <br>
 
-<a href="https://github.com/ucanalgan/islora/releases/latest/download/islora.exe"><img src="assets/download.svg" height="60" alt="Download Islora for Windows 11, 64-bit, one exe"></a>
+<a href="https://github.com/ucanalgan/islora/releases/latest/download/islora-setup.exe"><img src="assets/download.svg" height="60" alt="Download the Islora installer for Windows 11, 64-bit"></a>
 
-<sub>Free and open source · no installer, no account, no telemetry · English / Türkçe</sub>
+<sub>or <a href="https://github.com/ucanalgan/islora/releases/latest/download/islora.exe">islora.exe on its own</a>, without installing</sub>
+
+<sub>Free and open source · no administrator rights, no account, no telemetry · English / Türkçe</sub>
 
 [Release notes](https://github.com/ucanalgan/islora/releases/latest) · [Guide](docs/GUIDE.md) · [Report a problem](https://github.com/ucanalgan/islora/issues)
 
@@ -69,8 +71,8 @@ You find these under **Settings → Appearance**. The colour of the cover is **A
 
 #### Get started
 
-1. Download `islora.exe` and put it in any folder.
-2. Run it. The exe has no Windows code signature, so SmartScreen may warn you the first time: choose **More info → Run anyway**. You can [check the download](docs/GUIDE.md#check-the-download) first.
+1. Download `islora-setup.exe` and run it. It installs for your account only and adds Islora to the Start menu. Prefer a single file? Put `islora.exe` in any folder and run that instead.
+2. Neither file has a Windows code signature, so SmartScreen may warn you: choose **More info → Run anyway**. You can [check the download](docs/GUIDE.md#check-the-download) first.
 3. The settings open by themselves. Pick a look, then play some music.
 
 | To | Do this |
@@ -100,6 +102,8 @@ Islora hides during full screen apps, and stays out of screenshots, recordings a
 
 Islora looks for a new version once a day and tells you on the island. Nothing is installed until you press **Update** under **Settings → Updates & Backup**, and only a release with a valid signature is accepted. Coming from 1.0.x, download the new version by hand once.
 
+Already using the single exe? The installer keeps your settings and offers to move the old file to the Recycle Bin. To remove Islora, use **Windows Settings → Apps → Installed apps**; your settings stay unless you choose to delete them. [More about installing](docs/GUIDE.md#install-move-and-remove)
+
 </details>
 
 <details>
@@ -126,7 +130,7 @@ cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-The binary is `target\release\islora.exe`. `crates/island-core` holds the logic without any Windows dependency, and `crates/island-app` the windows, drawing and event sources; see [architecture](docs/ARCHITECTURE.md). Pull requests go to the `dev` branch.
+The binary is `target\release\islora.exe`. `scripts\release.ps1` also builds the installer and needs Inno Setup 6.7 or later. `crates/island-core` holds the logic without any Windows dependency, and `crates/island-app` the windows, drawing and event sources; see [architecture](docs/ARCHITECTURE.md). Pull requests go to the `dev` branch.
 
 </details>
 
@@ -189,8 +193,8 @@ Bunlar **Ayarlar → Görünüm** sayfasında. Kapağın rengi ise **Ayarlar →
 
 #### Başlarken
 
-1. `islora.exe` dosyasını indir ve istediğin klasöre koy.
-2. Çalıştır. Dosyada Windows kod imzası olmadığı için SmartScreen ilk seferde uyarabilir: **Ek bilgi → Yine de çalıştır**'ı seç. İstersen önce [indirdiğin dosyayı doğrula](docs/GUIDE.md#check-the-download) (İngilizce).
+1. `islora-setup.exe` dosyasını indir ve çalıştır. Yalnız senin hesabına kurulur ve Islora'yı Başlat menüsüne ekler. Tek dosya mı istiyorsun? `islora.exe` dosyasını istediğin klasöre koyup onu çalıştır.
+2. İki dosyada da Windows kod imzası olmadığı için SmartScreen uyarabilir: **Ek bilgi → Yine de çalıştır**'ı seç. İstersen önce [indirdiğin dosyayı doğrula](docs/GUIDE.md#check-the-download) (İngilizce).
 3. Ayarlar kendiliğinden açılır. Bir görünüm seç, sonra müzik aç.
 
 | Ne yapmak istiyorsun? | Nasıl? |
@@ -220,6 +224,8 @@ Ada tam ekran uygulamalarda gizlenir; ekran görüntüsüne, kayda ve ekran payl
 
 Islora günde bir kez yeni sürüme bakar ve adada haber verir. **Ayarlar → Güncelleme ve Yedek** sayfasında **Güncelle**'ye basmadan hiçbir şey kurulmaz ve yalnız geçerli imzası olan sürüm kabul edilir. 1.0.x kullanıyorsan yeni sürümü bir kez elle indir.
 
+Tek exe'yi mi kullanıyorsun? Kurulum ayarlarını korur ve eski dosyayı Geri Dönüşüm Kutusu'na taşımayı önerir. Islora'yı kaldırmak için **Windows Ayarları → Uygulamalar → Yüklü uygulamalar**'ı kullan; silmeyi seçmezsen ayarların kalır. [Kurulum hakkında daha fazlası](docs/GUIDE.md#install-move-and-remove) (İngilizce)
+
 </details>
 
 <details>
@@ -246,7 +252,7 @@ cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-Program `target\release\islora.exe` olarak çıkar. Kodun düzeni [mimari belgesinde](docs/ARCHITECTURE.md) (İngilizce). Katkılar `dev` dalına gönderilir.
+Program `target\release\islora.exe` olarak çıkar. `scripts\release.ps1` kurulum dosyasını da üretir ve Inno Setup 6.7 ya da üstünü ister. Kodun düzeni [mimari belgesinde](docs/ARCHITECTURE.md) (İngilizce). Katkılar `dev` dalına gönderilir.
 
 </details>
 

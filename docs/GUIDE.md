@@ -3,6 +3,7 @@
 Everything the [README](../README.md) leaves out. Names of buttons and pages are those of the English interface; Islora follows the Windows display language (Turkish, otherwise English), and you can change it under **Settings > General**.
 
 - [Check the download](#check-the-download)
+- [Install, move and remove](#install-move-and-remove)
 - [What it shows](#what-it-shows)
 - [Using it](#using-it)
 - [Updates](#updates)
@@ -13,11 +14,25 @@ Everything the [README](../README.md) leaves out. Names of buttons and pages are
 
 ## Check the download
 
-Each release has a `SHA256SUMS.txt`. Compare it with the result of this command, run where you saved the exe:
+Each release has a `SHA256SUMS.txt`. Compare it with the result of this command, run where you saved the file:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\islora.exe
+Get-FileHash -Algorithm SHA256 .\islora-setup.exe
 ```
+
+For the single exe, use `.\islora.exe` instead.
+
+## Install, move and remove
+
+`islora-setup.exe` installs Islora for your Windows account only, in `%LOCALAPPDATA%\Programs\Islora`, and adds it to the Start menu. It needs no administrator rights. It contains the same `islora.exe` that is offered on its own, and both update themselves the same way.
+
+**If Islora is running,** the setup asks it to close and waits. It never ends it by force; if it does not close, the setup tells you and changes nothing.
+
+**If you use the single exe,** your settings are kept, and if Islora starts with Windows, that entry now starts the installed copy. The setup shows where the old exe is when it is running or starts with Windows, and moves it to the Recycle Bin unless you clear the box. An exe it does not find stays where it is.
+
+**To remove Islora,** open **Windows Settings > Apps > Installed apps**. This removes the program, the Start menu entry and its startup entry. You are asked whether to delete your settings too; the answer is No unless you change it. To remove the single exe, turn off starting with Windows under **Settings > General**, quit Islora and delete the file.
+
+An older setup does not replace a newer installed version.
 
 ## What it shows
 
