@@ -4290,6 +4290,36 @@ mod tests {
     }
 
     #[test]
+    fn known_volume_and_brightness_draw_a_slider_not_the_settings_button() {
+        let canvas = Canvas {
+            scale: 1.0,
+            width: 400.0,
+            height: 170.0,
+            corner: 42.0,
+            notch: false,
+            liquid: false,
+            vivid: false,
+        };
+        for (page, button) in [
+            (QuickPage::Volume, "Open Windows sound settings"),
+            (QuickPage::Brightness, "Open Windows display settings"),
+        ] {
+            for level in [None, Some(0), Some(42), Some(100)] {
+                let mut view = quick_view(page);
+                view.volume = level.map(|level| (level, false));
+                view.brightness = level;
+                let painting = quick_controls_panel(&view, &canvas, Language::English, false);
+                assert_eq!(
+                    painting.texts.iter().any(|text| text.text == button),
+                    level.is_none(),
+                    "{page:?} {level:?}"
+                );
+                assert_eq!(painting.owned_labels.len(), usize::from(level.is_some()));
+            }
+        }
+    }
+
+    #[test]
     fn g1_panel_background_follows_material() {
         assert_eq!(panel_background(true, false), None);
         assert_eq!(panel_background(true, true), None);

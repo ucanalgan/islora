@@ -1,17 +1,20 @@
 //! On a single-monitor system, WMI can control an active integrated panel.
 //! Multi-monitor mapping is deliberately left to the Windows settings fallback.
 
+use windows::Win32::Foundation::DISP_E_TYPEMISMATCH;
 use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4, VT_UI1, VT_UI4, VariantClear};
+use windows::Win32::System::Variant::{
+    VARIANT, VT_BSTR, VT_EMPTY, VT_I4, VT_NULL, VT_UI1, VT_UI4, VariantClear,
+};
 use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
+    IWbemClassObject, IWbemLocator, IWbemServices, WBEM_E_NOT_FOUND, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WbemLocator,
 };
-use windows::core::{BSTR, PCWSTR, Result, w};
+use windows::core::{BSTR, Error, PCWSTR, Result, w};
 
 pub(super) fn brightness(
     device_id: &str,
@@ -141,10 +144,14 @@ unsafe fn read_or_set(
                 Some(&mut output),
                 None,
             )?;
-            let Some(output) = output else {
-                return Ok(None);
+            let returned = match &output {
+                Some(output) => match number_property(output, w!("ReturnValue")) {
+                    Err(error) if error.code().0 == WBEM_E_NOT_FOUND.0 => None,
+                    returned => returned?,
+                },
+                None => None,
             };
-            if number_property(&output, w!("ReturnValue"))? != Some(0) {
+            if !change_accepted(returned) {
                 return Ok(None);
             }
             let Some(updated) = one_active(&services, "WmiMonitorBrightness")? else {
@@ -161,6 +168,12 @@ unsafe fn read_or_set(
             .and_then(|value| u8::try_from(value).ok())
             .filter(|value| *value <= 100))
     }
+}
+
+/// Some systems declare `WmiSetBrightness` without a return value. The call
+/// itself reports its errors, so only a nonzero value means it was refused.
+fn change_accepted(returned: Option<u32>) -> bool {
+    returned.is_none_or(|code| code == 0)
 }
 
 fn same_display(device_id: &str, instance_name: &str) -> bool {
@@ -211,17 +224,16 @@ unsafe fn number_property(object: &IWbemClassObject, name: PCWSTR) -> Result<Opt
         let mut value = VARIANT::default();
         object.Get(name, 0, &mut value, None, None)?;
         let data = &value.Anonymous.Anonymous;
-        let result = if data.vt == VT_UI1 {
-            Some(u32::from(data.Anonymous.bVal))
-        } else if data.vt == VT_UI4 {
-            Some(data.Anonymous.ulVal)
-        } else if data.vt == VT_I4 {
-            u32::try_from(data.Anonymous.lVal).ok()
-        } else {
-            None
+        let result = match data.vt {
+            VT_UI1 => Ok(Some(u32::from(data.Anonymous.bVal))),
+            VT_UI4 => Ok(Some(data.Anonymous.ulVal)),
+            // The same bits, so a negative error code is still seen as one.
+            VT_I4 => Ok(Some(data.Anonymous.lVal as u32)),
+            VT_EMPTY | VT_NULL => Ok(None),
+            _ => Err(Error::from_hresult(DISP_E_TYPEMISMATCH)),
         };
         VariantClear(&mut value)?;
-        Ok(result)
+        result
     }
 }
 
@@ -239,7 +251,15 @@ unsafe fn string_property(object: &IWbemClassObject, name: PCWSTR) -> Result<Opt
 
 #[cfg(test)]
 mod tests {
-    use super::same_display;
+    use super::{change_accepted, same_display};
+
+    #[test]
+    fn a_change_without_a_return_value_counts_as_accepted() {
+        assert!(change_accepted(None));
+        assert!(change_accepted(Some(0)));
+        assert!(!change_accepted(Some(1)));
+        assert!(!change_accepted(Some(u32::MAX)));
+    }
 
     #[test]
     fn captured_device_id_matches_only_its_wmi_instance() {
