@@ -825,6 +825,7 @@ fn send_file(
             source: &mut source,
             name,
             ticket,
+            unchanged: Some((size, modified)),
         },
         first,
         length,
@@ -832,16 +833,6 @@ fn send_file(
         None,
     )?;
     stream.flush()?;
-    let current = source
-        .metadata()
-        .inspect_err(|_| download.source_lost(name))?;
-    if current.len() != size || current.last_write_time() != modified {
-        download.source_lost(name);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "download source changed",
-        ));
-    }
     download.finish(ticket, whole);
     Ok(())
 }
@@ -1059,9 +1050,25 @@ fn send_zip(
     let Some(download) = download else {
         return stream.write_all(head.as_bytes());
     };
-    let tickets = download.start(archive.offers)?;
-    stream.write_all(head.as_bytes())?;
+    let mut archive = archive;
+    let tickets = download.start(std::mem::take(&mut archive.offers))?;
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream_zip(stream, &download, &archive, &tickets))
+        // A broken ZIP starts over, so none of its bytes count for later.
+        .inspect_err(|_| download.forget(&tickets))?;
+    for ticket in tickets {
+        download.finish(ticket, true);
+    }
+    Ok(())
+}
 
+fn stream_zip(
+    stream: &mut impl Write,
+    download: &Download<'_>,
+    archive: &Archive<'_>,
+    tickets: &[Ticket],
+) -> io::Result<()> {
     let _awake = Awake::new();
     let mut crcs = Vec::with_capacity(archive.sources.len());
     let mut buffer = vec![0_u8; CHUNK];
@@ -1069,10 +1076,10 @@ fn send_zip(
         .plan
         .entries()
         .iter()
-        .zip(archive.sources)
+        .zip(&archive.sources)
         .enumerate()
     {
-        shared.check_running()?;
+        download.0.check_running()?;
         stream.write_all(&archive.plan.local_header(index))?;
         let mut crc = Crc32::new();
         if let Some(source) = source {
@@ -1087,18 +1094,19 @@ fn send_zip(
             }
             copy_payload(
                 stream,
-                &download,
+                download,
                 Payload {
                     source: &mut file,
                     name: source.name,
                     ticket: tickets[source.offer],
+                    unchanged: None,
                 },
                 source.first,
                 entry.size,
                 &mut buffer,
                 Some(&mut crc),
             )?;
-            let extra = read_payload(&download, &mut file, source.name, &mut buffer[..1])?;
+            let extra = read_payload(download, &mut file, source.name, &mut buffer[..1])?;
             let current = file
                 .metadata()
                 .inspect_err(|_| download.source_lost(source.name))?;
@@ -1113,13 +1121,9 @@ fn send_zip(
         crcs.push(crc);
         stream.write_all(&archive.plan.descriptor(index, crc))?;
     }
-    shared.check_running()?;
+    download.0.check_running()?;
     stream.write_all(&archive.plan.ending(&crcs))?;
-    stream.flush()?;
-    for ticket in tickets {
-        download.finish(ticket, true);
-    }
-    Ok(())
+    stream.flush()
 }
 
 struct Awake;
@@ -1156,6 +1160,8 @@ struct Payload<'a> {
     source: &'a mut File,
     name: &'a str,
     ticket: Ticket,
+    /// Size and time the file must still have when its last bytes go.
+    unchanged: Option<(u64, u64)>,
 }
 
 fn copy_payload(
@@ -1178,6 +1184,23 @@ fn copy_payload(
         if read == 0 {
             download.source_lost(payload.name);
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if left == read as u64
+            && let Some(expected) = payload.unchanged
+        {
+            // Checked before the last bytes go, so that the phone sees a
+            // changed file as a broken download and not as a good one.
+            let current = payload
+                .source
+                .metadata()
+                .inspect_err(|_| download.source_lost(payload.name))?;
+            if (current.len(), current.last_write_time()) != expected {
+                download.source_lost(payload.name);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "download source changed",
+                ));
+            }
         }
         let mut bytes = &buffer[..read];
         if let Some(crc) = crc.as_deref_mut() {
@@ -1309,6 +1332,18 @@ impl<'a> Download<'a> {
             item.finished |= item.coverage.is_complete();
             states.covered += u128::from(item.coverage.covered() - before);
             self.0.report_progress(&mut progress, &states, false);
+        }
+    }
+
+    fn forget(&self, tickets: &[Ticket]) {
+        let mut states = self.0.kept.states();
+        for ticket in tickets {
+            let item = &mut states.items[ticket.index];
+            if item.revision == ticket.revision && !item.finished {
+                let covered = item.coverage.covered();
+                item.coverage.restart();
+                states.covered -= u128::from(covered);
+            }
         }
     }
 
@@ -1940,10 +1975,10 @@ mod tests {
     }
 
     #[test]
-    fn file_changed_after_payload_is_not_finished() {
+    fn a_file_that_changes_on_the_way_reaches_the_phone_cut_short() {
         let dir = TempDir::new();
         let name = "file-changes";
-        let (shared, events) = share(vec![file(&dir, name, b"old")]);
+        let (shared, events) = share(vec![file(&dir, name, &vec![b'x'; CHUNK + 5])]);
         let mut writer = OnWrite {
             bytes: Vec::new(),
             writes: 0,
@@ -1951,7 +1986,30 @@ mod tests {
             hook: Some(|| set_modified(&dir.0.join(name), UNIX_EPOCH)),
         };
         assert!(respond(&mut writer, &shared, "GET /test/0 HTTP/1.1\r\n\r\n").is_err());
+        assert_eq!(response_parts(&writer.bytes).1.len(), CHUNK);
         assert!(!shared.kept.states().items[0].finished);
+        assert_eq!(
+            events.try_iter().last(),
+            Some(SharingEvent::Paused { finished: 0 })
+        );
+    }
+
+    #[test]
+    fn a_broken_zip_leaves_nothing_that_a_small_range_could_finish() {
+        let dir = TempDir::new();
+        let (shared, events) = share(vec![file(&dir, "a", b"abc"), file(&dir, "b", b"def")]);
+        let stop = shared.kept.clone();
+        let second = dir.0.join("b");
+        let mut writer = OnWrite {
+            bytes: Vec::new(),
+            writes: 0,
+            at: 3,
+            hook: Some(|| set_modified(&second, UNIX_EPOCH)),
+        };
+        assert!(respond(&mut writer, &shared, "GET /test/all HTTP/1.1\r\n\r\n").is_err());
+        assert_eq!(stop.states().covered, 0);
+        request(&shared, "/0", "GET", "Range: bytes=0-0\r\n");
+        assert_eq!(stop.finished_count(), 0);
         assert_eq!(
             events.try_iter().last(),
             Some(SharingEvent::Paused { finished: 0 })

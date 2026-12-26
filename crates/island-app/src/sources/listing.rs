@@ -72,16 +72,28 @@ pub enum ListError {
 }
 
 pub fn list(paths: &[DroppedFile], stop: &AtomicBool) -> Result<Vec<Item>, ListError> {
+    list_up_to(MOST_FILES, paths, stop)
+}
+
+fn list_up_to(
+    most: usize,
+    paths: &[DroppedFile],
+    stop: &AtomicBool,
+) -> Result<Vec<Item>, ListError> {
     check_stop(stop)?;
     // Reserve file names even when those files come after a folder in the drop.
     let mut names = HashSet::new();
-    let mut counts = Counts::default();
+    let mut counts = Counts {
+        files: 0,
+        folders: 0,
+        most,
+    };
     for file in paths {
         check_stop(stop)?;
         if file.is_folder {
-            count(&mut counts.folders)?;
+            count(&mut counts.folders, counts.most)?;
         } else {
-            count(&mut counts.files)?;
+            count(&mut counts.files, counts.most)?;
             names.insert(file.name().to_lowercase());
         }
     }
@@ -121,15 +133,15 @@ fn check_stop(stop: &AtomicBool) -> Result<(), ListError> {
     Ok(())
 }
 
-#[derive(Default)]
 struct Counts {
     files: usize,
     folders: usize,
+    most: usize,
 }
 
-fn count(seen: &mut usize) -> Result<(), ListError> {
+fn count(seen: &mut usize, most: usize) -> Result<(), ListError> {
     *seen += 1;
-    if *seen > MOST_FILES {
+    if *seen > most {
         return Err(ListError::TooMany);
     }
     Ok(())
@@ -183,10 +195,16 @@ fn list_folder(
             }
             let is_folder = info.is_dir();
             if is_folder {
-                count(&mut counts.folders)?;
+                count(&mut counts.folders, counts.most)?;
             } else if info.is_file() {
-                count(&mut counts.files)?;
+                count(&mut counts.files, counts.most)?;
             } else {
+                skipped += 1;
+                continue;
+            }
+            // The first opening of a new file can take Windows a while. Here the
+            // island says it is preparing; later the phone would wait for it.
+            if !is_folder && fs::File::open(child.path()).is_err() {
                 skipped += 1;
                 continue;
             }
@@ -368,30 +386,38 @@ pub(super) mod tests {
 
     #[test]
     fn the_limit_counts_files_and_folders_across_drops() {
+        const MOST: usize = 5;
         let dir = TempDir::new();
         let first = dir.0.join("a");
         let second = dir.0.join("b");
         fs::create_dir(&first).unwrap();
         fs::create_dir(&second).unwrap();
-        for index in 0..MOST_FILES {
+        for index in 0..MOST {
             fs::write(first.join(index.to_string()), []).unwrap();
         }
         let paths = [dropped(&first, true), dropped(&second, true)];
         let stop = AtomicBool::new(false);
-        assert!(list(&paths, &stop).is_ok());
+        assert!(list_up_to(MOST, &paths, &stop).is_ok());
         fs::create_dir(second.join("empty")).unwrap();
-        assert!(list(&paths, &stop).is_ok());
+        assert!(list_up_to(MOST, &paths, &stop).is_ok());
         assert!(matches!(
-            list(
+            list_up_to(
+                MOST,
                 &[paths[0].clone(), dropped(Path::new("direct"), false)],
                 &stop
             ),
             Err(ListError::TooMany)
         ));
         fs::write(second.join("extra.txt"), []).unwrap();
-        assert!(matches!(list(&paths, &stop), Err(ListError::TooMany)));
-        let folders = vec![dropped(&second, true); MOST_FILES + 1];
-        assert!(matches!(list(&folders, &stop), Err(ListError::TooMany)));
+        assert!(matches!(
+            list_up_to(MOST, &paths, &stop),
+            Err(ListError::TooMany)
+        ));
+        let folders = vec![dropped(&second, true); MOST + 1];
+        assert!(matches!(
+            list_up_to(MOST, &folders, &stop),
+            Err(ListError::TooMany)
+        ));
     }
 
     pub(in crate::sources) fn junction(link: &Path, target: &Path) {
@@ -405,6 +431,24 @@ pub(super) mod tests {
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
+    }
+
+    #[test]
+    fn a_file_nobody_may_open_is_left_out_while_listing() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new();
+        fs::write(dir.0.join("free"), b"x").unwrap();
+        let _locked = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(dir.0.join("locked"))
+            .unwrap();
+        let items = list(&[dropped(&dir.0, true)], &AtomicBool::new(false)).unwrap();
+        assert!(
+            matches!(&items[..], [Item::Folder { entries, skipped: 1, .. }] if entries.len() == 2)
+        );
     }
 
     #[test]

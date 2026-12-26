@@ -136,6 +136,8 @@ const TIMER_UPDATE_RESULT: usize = 18;
 const TIMER_DROP_PRESS: usize = 19;
 const TIMER_LISTED_RESULT: usize = 20;
 const TIMER_SHARING_RESULT: usize = 21;
+const TIMER_DIRECT_RESULT: usize = 22;
+const TIMER_NETWORK_RESULT: usize = 23;
 const PHONE_RESULT_RETRY_MS: u32 = 50;
 const DROP_PRESS_MIN_MS: Millis = 120;
 const DROP_PRESS_MAX_MS: Millis = 400;
@@ -565,6 +567,8 @@ struct App {
     shared_items: Option<Arc<Vec<Item>>>,
     /// Completed items to carry over when the server is down.
     shared_kept: Option<Kept>,
+    /// The network changed while bytes went, to be looked at once they stop.
+    phone_network_moved: bool,
     imaging: Imaging,
     media_session: Option<u64>,
     media_snapshot: Option<MediaSnapshot>,
@@ -873,6 +877,7 @@ pub fn run() -> Result<()> {
         firewall_ticket: 0,
         shared_items: None,
         shared_kept: None,
+        phone_network_moved: false,
         imaging: Imaging::new(island_window),
         media_session: None,
         media_snapshot: None,
@@ -1374,6 +1379,14 @@ impl App {
             TIMER_LISTED_RESULT => {
                 self.cancel_timer(TIMER_LISTED_RESULT);
                 self.on_listed();
+            }
+            TIMER_DIRECT_RESULT => {
+                self.cancel_timer(TIMER_DIRECT_RESULT);
+                self.on_direct();
+            }
+            TIMER_NETWORK_RESULT => {
+                self.cancel_timer(TIMER_NETWORK_RESULT);
+                self.on_network_changed();
             }
             TIMER_SHARING_RESULT => {
                 self.cancel_timer(TIMER_SHARING_RESULT);
@@ -4830,6 +4843,7 @@ impl App {
         self.waiting_for_wifi = false;
         self.shared_items = None;
         self.shared_kept = None;
+        self.phone_network_moved = false;
     }
 
     fn on_listed(&mut self) {
@@ -4940,6 +4954,7 @@ impl App {
     }
 
     fn on_network_changed(&mut self) {
+        self.phone_network_moved = true;
         if self.update_phone_network() {
             self.refresh();
         }
@@ -4956,6 +4971,7 @@ impl App {
             None if self.waiting_for_wifi => None,
             _ => return false,
         };
+        self.phone_network_moved = false;
         let network = sharing::local_network();
         let change = network_change(current, network.as_ref().map(|network| network.address));
         if change == NetworkChange::None {
@@ -4963,6 +4979,7 @@ impl App {
         }
         if let Some(server) = &self.sharing {
             if !server.retire() {
+                self.phone_network_moved = true;
                 return false;
             }
             // A request may have finished while the network was being checked.
@@ -5098,6 +5115,10 @@ impl App {
         let Some(events) = self.direct.as_ref().map(|(link, ..)| link.events()) else {
             return;
         };
+        if matches!(self.island.transfer_stage(), Some(Stage::Done { .. })) {
+            // The files arrived another way while the network was starting.
+            return;
+        }
         for event in events {
             match event {
                 DirectEvent::Ready(address) => self.serve_direct(address),
@@ -5158,6 +5179,20 @@ impl App {
         self.refresh();
     }
 
+    fn phone_send_done(&mut self) {
+        self.island.transfer_done(self.now());
+        self.sharing = None;
+        if let Some(bottom) = self.island_transition_bottom {
+            // While the region is open, the bounce can show its 4% scale-up.
+            let bounce_bottom = bottom + (bottom + 24) / 25;
+            tray::close_overlapped_island_menu(self.placement.edge.top + bounce_bottom);
+            self.island_transition_bottom = Some(bounce_bottom);
+        }
+        if let Err(error) = self.renderer.bounce() {
+            eprintln!("bounce failed: {error}");
+        }
+    }
+
     fn pause_replaced_phone_server(&mut self, server: &Sharing) -> bool {
         if let Some(previous) = &self.sharing {
             previous.close();
@@ -5165,8 +5200,14 @@ impl App {
             if self.sharing.is_none() {
                 return false;
             }
-            let finished = server.keep().finished_count();
-            self.island.transfer_paused(self.now(), finished);
+            let kept = server.keep();
+            if kept.finished_count() == kept.count() {
+                // The last item arrived, but another request held Done back.
+                self.phone_send_done();
+                return false;
+            }
+            self.island
+                .transfer_paused(self.now(), kept.finished_count());
         }
         true
     }
@@ -5213,7 +5254,8 @@ impl App {
         if self.sharing.is_none() {
             return;
         }
-        if self.read_sharing_events() {
+        // Asking Windows for the network after every part would slow the island.
+        if self.read_sharing_events() && self.phone_network_moved {
             self.update_phone_network();
         }
         self.refresh();
@@ -5239,17 +5281,7 @@ impl App {
                     paused = true;
                 }
                 SharingEvent::Done => {
-                    self.island.transfer_done(now);
-                    self.sharing = None;
-                    if let Some(bottom) = self.island_transition_bottom {
-                        // While the region is open, the bounce can show its 4% scale-up.
-                        let bounce_bottom = bottom + (bottom + 24) / 25;
-                        tray::close_overlapped_island_menu(self.placement.edge.top + bounce_bottom);
-                        self.island_transition_bottom = Some(bounce_bottom);
-                    }
-                    if let Err(error) = self.renderer.bounce() {
-                        eprintln!("bounce failed: {error}");
-                    }
+                    self.phone_send_done();
                     break;
                 }
                 SharingEvent::Expired => {
@@ -7517,13 +7549,24 @@ unsafe extern "system" fn island_proc(
             with_app(App::on_imaging);
         }
         MSG_DIRECT => {
-            with_app(App::on_direct);
+            if with_app(App::on_direct).is_none() {
+                unsafe { SetTimer(Some(hwnd), TIMER_DIRECT_RESULT, PHONE_RESULT_RETRY_MS, None) };
+            }
         }
         MSG_FIREWALL => {
             with_app(|app| app.on_firewall(wparam, lparam));
         }
         MSG_NETWORK_CHANGED => {
-            with_app(App::on_network_changed);
+            if with_app(App::on_network_changed).is_none() {
+                unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        TIMER_NETWORK_RESULT,
+                        PHONE_RESULT_RETRY_MS,
+                        None,
+                    )
+                };
+            }
         }
         WM_TIMER => {
             with_app(|app| app.on_timer(wparam.0));
