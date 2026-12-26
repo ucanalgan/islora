@@ -46,15 +46,21 @@ jobs:
         run: cargo test --workspace --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Release build
+      - name: Inno Setup
         shell: pwsh
         run: |
-          $repo = (Resolve-Path .).Path
-          $env:RUSTFLAGS = "--remap-path-prefix=$repo=."
-          cargo build --release --locked
-      - name: Release SHA-256 checksum
-        shell: pwsh
+          $file = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $file
+          $hash = (Get-FileHash -Algorithm SHA256 $file).Hash
+          if ($hash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') { throw "Unexpected Inno Setup: $hash" }
+          $process = Start-Process $file '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup failed with exit code $($process.ExitCode)" }
+      - name: Release files
+        shell: powershell
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 target/release/islora.exe).Hash.ToLowerInvariant()
-          "$hash  islora.exe" | Set-Content -Encoding ascii target/release/SHA256SUMS.txt
-          Get-Content target/release/SHA256SUMS.txt
+          .\scripts\release.ps1
+          Get-Content target\release-stage\SHA256SUMS.txt
+      - name: Install, upgrade, migrate and uninstall
+        shell: pwsh
+        timeout-minutes: 10
+        run: .\scripts\test-installer.ps1
