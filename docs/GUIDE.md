@@ -150,7 +150,7 @@ There are exceptions:
 
 - Moving between several displays, and reconnecting them, needs more testing on real hardware.
 - Windows shows volume and brightness in one shared window, so the two flyouts can only be hidden together.
-- The first time you send to a phone, Windows asks whether Islora may use the network. Allow it, or the phone cannot connect. The open code says so when the firewall turns phones away on the network you are on.
+- The first time you send to a phone, Windows asks whether Islora may use the network. Allow it, or the phone cannot connect. If the firewall turns phones away on the network you are on, the open code says so. Click that line to open Windows' list of allowed apps and tick Islora for that kind of network. The line goes away by itself once it is allowed.
 - **Connect directly** needs a Wi-Fi card that supports Wi-Fi Direct, as most laptops have. The phone shows that its network has no internet while it is joined, which is expected. With Windows' Mobile Hotspot on, the phone has to be on the hotspot already, as Islora cannot read its password to offer a code for joining it.
 - Telling songs from videos rests on what each site sends. A page that sends nothing counts as a video, and an odd title can be misread.
 - A screen clip shows a preview only when the Snipping Tool saves it as a file. Otherwise the island says it was copied.

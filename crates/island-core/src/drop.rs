@@ -277,6 +277,18 @@ pub fn on_transfer_stop(x: f32, y: f32) -> bool {
     TRANSFER_STOP.contains(x, y)
 }
 
+/// The line that says what stands in the phone's way.
+pub const TRANSFER_WARNING: Rect = Rect {
+    x: TRANSFER_TEXT_LEFT,
+    y: 86.0,
+    width: Pill::EXPANDED.width - TRANSFER_TEXT_LEFT - 12.0,
+    height: 24.0,
+};
+
+pub fn on_transfer_warning(x: f32, y: f32) -> bool {
+    TRANSFER_WARNING.contains(x, y)
+}
+
 /// Asks for the island's own network, for a phone on another network.
 pub const TRANSFER_DIRECT: Rect = Rect {
     x: TRANSFER_STOP.x + TRANSFER_STOP.width + 8.0,
@@ -451,6 +463,7 @@ mod tests {
             TRANSFER_CODE,
             TRANSFER_STOP,
             TRANSFER_DIRECT,
+            TRANSFER_WARNING,
             HEADER,
         ] {
             assert!(inside_pill(rect), "{rect:?}");

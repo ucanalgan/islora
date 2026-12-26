@@ -17,10 +17,11 @@ use island_core::convert::Target;
 use island_core::copies::{Copies, CopyKind, CopyNotice};
 use island_core::direct;
 use island_core::drop::{
-    DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, shelf_hit,
+    DropView, ShelfHit, Zone, on_transfer_direct, on_transfer_stop, on_transfer_warning, shelf_hit,
 };
 use island_core::edge::{EDGE_LOOK_MS, EDGE_PARKED_MS, EdgeStep, EdgeStrip};
 use island_core::files::{DroppedFile, count_label, file_name, format_size, summary};
+use island_core::firewall::Reach;
 use island_core::focus::{CHANGE_WAIT_MS, FocusReport, FocusStatus, FocusTracker, START_WAIT_MS};
 use island_core::ics::{self, Event};
 use island_core::indicator::{SCREENSHOT_MS, cpu_percent, memory_percent};
@@ -138,6 +139,10 @@ const TIMER_LISTED_RESULT: usize = 20;
 const TIMER_SHARING_RESULT: usize = 21;
 const TIMER_DIRECT_RESULT: usize = 22;
 const TIMER_NETWORK_RESULT: usize = 23;
+const TIMER_FIREWALL_AGAIN: usize = 24;
+/// How often a firewall in the way is looked at again. Windows has no event for
+/// it, and this runs only while the open code warns of it.
+const FIREWALL_AGAIN_MS: u32 = 3_000;
 const PHONE_RESULT_RETRY_MS: u32 = 50;
 const DROP_PRESS_MIN_MS: Millis = 120;
 const DROP_PRESS_MAX_MS: Millis = 400;
@@ -564,6 +569,9 @@ struct App {
     waiting_for_wifi: bool,
     /// Which server the firewall's answer is for, as an older one may be late.
     firewall_ticket: usize,
+    /// The firewall profile of the network being served, and what stood in the
+    /// phone's way there when last looked.
+    firewall_watch: Option<(u32, Reach)>,
     shared_items: Option<Arc<Vec<Item>>>,
     /// Completed items to carry over when the server is down.
     shared_kept: Option<Kept>,
@@ -875,6 +883,7 @@ pub fn run() -> Result<()> {
         direct: None,
         waiting_for_wifi: false,
         firewall_ticket: 0,
+        firewall_watch: None,
         shared_items: None,
         shared_kept: None,
         phone_network_moved: false,
@@ -1380,6 +1389,10 @@ impl App {
                 self.cancel_timer(TIMER_LISTED_RESULT);
                 self.on_listed();
             }
+            TIMER_FIREWALL_AGAIN => {
+                self.cancel_timer(TIMER_FIREWALL_AGAIN);
+                self.look_at_firewall_again();
+            }
             TIMER_DIRECT_RESULT => {
                 self.cancel_timer(TIMER_DIRECT_RESULT);
                 self.on_direct();
@@ -1723,6 +1736,14 @@ impl App {
                         self.island.cancel_transfer();
                         self.clear_phone_send();
                         self.refresh();
+                        return;
+                    }
+                    if waiting
+                        && matches!(self.firewall_watch, Some((_, Reach::Blocked)))
+                        && on_transfer_warning(pill_x, pill_y)
+                    {
+                        // The view stays open, so the code is there once allowed.
+                        shell::open_firewall_apps();
                         return;
                     }
                     if waiting
@@ -4844,6 +4865,7 @@ impl App {
         self.shared_items = None;
         self.shared_kept = None;
         self.phone_network_moved = false;
+        self.firewall_watch = None;
     }
 
     fn on_listed(&mut self) {
@@ -4922,6 +4944,7 @@ impl App {
         self.island.transfer_warning(None);
         self.island.transfer_offline(false);
         self.firewall_ticket = self.firewall_ticket.wrapping_add(1);
+        self.firewall_watch = profile.map(|profile| (profile, Reach::Open));
         if let Some(profile) = profile {
             firewall::check(self.island_window, profile, self.firewall_ticket);
         }
@@ -4943,7 +4966,17 @@ impl App {
 
     fn on_firewall(&mut self, wparam: WPARAM, lparam: LPARAM) {
         let (reach, ticket) = firewall::answer(wparam, lparam);
-        if ticket == self.firewall_ticket && self.sharing.is_some() {
+        if ticket != self.firewall_ticket || self.sharing.is_none() {
+            return;
+        }
+        let Some((_, known)) = &mut self.firewall_watch else {
+            return;
+        };
+        let changed = std::mem::replace(known, reach) != reach;
+        if reach != Reach::Open {
+            self.set_timer(TIMER_FIREWALL_AGAIN, FIREWALL_AGAIN_MS);
+        }
+        if changed {
             if prints_address() {
                 eprintln!("firewall {reach:?}");
             }
@@ -4951,6 +4984,23 @@ impl App {
                 .transfer_warning(reach.warning(crate::i18n::current()).map(str::to_owned));
             self.refresh();
         }
+    }
+
+    /// The user may have allowed the app since, so the warning can go.
+    fn look_at_firewall_again(&mut self) {
+        if self.sharing.is_some()
+            && let Some((profile, reach)) = self.firewall_watch
+            && reach != Reach::Open
+        {
+            firewall::check(self.island_window, profile, self.firewall_ticket);
+        }
+    }
+
+    /// A phone that opened the page got through, whatever the rules say.
+    fn phone_got_through(&mut self) {
+        self.island.transfer_visited();
+        self.firewall_watch = None;
+        self.island.transfer_warning(None);
     }
 
     fn on_network_changed(&mut self) {
@@ -5269,7 +5319,7 @@ impl App {
         let mut paused = false;
         for event in events {
             match event {
-                SharingEvent::Visited => self.island.transfer_visited(),
+                SharingEvent::Visited => self.phone_got_through(),
                 SharingEvent::Progress(sent) => {
                     if let Some(server) = &self.sharing {
                         self.island.transfer_total(server.total());
@@ -6288,12 +6338,10 @@ impl App {
                     code: Arc::new(code),
                     network: tf(self.language, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
                     warning: (step == 6).then(|| {
-                        tf(
-                            self.language,
-                            "The firewall is blocking access on this network",
-                            "G\u{fc}venlik duvar\u{131} bu a\u{11f}da engelliyor",
-                        )
-                        .to_owned()
+                        Reach::Blocked
+                            .warning(self.language)
+                            .unwrap_or_default()
+                            .to_owned()
                     }),
                     stage: Stage::Waiting {
                         until: now + WAIT_MS,
