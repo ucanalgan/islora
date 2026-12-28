@@ -95,10 +95,10 @@ impl IndicatorStyle {
 /// Size of the transparent window that hosts the pill, in DIPs. The pill can
 /// overshoot its target while springing, so this is larger than `EXPANDED`.
 pub const WINDOW_WIDTH: f32 = 460.0;
-pub const WINDOW_HEIGHT: f32 = 220.0;
+pub const WINDOW_HEIGHT: f32 = 270.0;
 
 /// Gap between the screen edge and a floating pill.
-pub const TOP_MARGIN: f32 = 8.0;
+pub const TOP_MARGIN: f32 = 10.0;
 
 /// The compact pill fits what it shows, within these widths.
 pub const COMPACT_MIN_WIDTH: f32 = 84.0;
@@ -168,6 +168,27 @@ pub enum Material {
     Black,
     /// Shows a blurred view of what lies behind it.
     Glass,
+    /// Bends what lies behind it at its rim, as a lens would.
+    Liquid,
+}
+
+/// How buttons look on liquid glass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiquidLook {
+    #[default]
+    Clear,
+    Vivid,
+}
+
+impl LiquidLook {
+    pub const ALL: [Self; 2] = [Self::Clear, Self::Vivid];
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Vivid => "vivid",
+        }
+    }
 }
 
 /// How the compact music pill's bars move while music plays.
@@ -382,6 +403,7 @@ impl Material {
         match self {
             Material::Black => "black",
             Material::Glass => "glass",
+            Material::Liquid => "liquid",
         }
     }
 
@@ -607,6 +629,18 @@ pub const EVENT_HIDE_HEIGHT: f32 = 34.0;
 pub fn on_event_hide(x: f32, y: f32) -> bool {
     (x - Pill::EXPANDED.width / 2.0).abs() <= EVENT_HIDE_WIDTH / 2.0
         && (y - MEDIA_BUTTON_Y).abs() <= EVENT_HIDE_HEIGHT / 2.0
+}
+
+/// The cover in the expanded media view, a square.
+pub const COVER_X: f32 = 24.0;
+pub const COVER_Y: f32 = 20.0;
+pub const COVER_SIZE: f32 = 72.0;
+
+/// Whether a point is on the cover, the title or the artist in the expanded media
+/// view, which lead to the player.
+pub fn on_media_info(x: f32, y: f32) -> bool {
+    let right = Pill::EXPANDED.width - COVER_X - HOME_SHORTCUT_SIZE;
+    (COVER_X..=right).contains(&x) && (COVER_Y..=COVER_Y + COVER_SIZE).contains(&y)
 }
 
 /// The position bar inside the expanded pill.
@@ -952,6 +986,9 @@ mod tests {
         assert_eq!(Material::Glass.in_effect(true, true), Material::Black);
         assert_eq!(Material::Glass.in_effect(false, false), Material::Black);
         assert_eq!(Material::Black.in_effect(true, false), Material::Black);
+        assert_eq!(Material::Liquid.in_effect(true, false), Material::Liquid);
+        assert_eq!(Material::Liquid.in_effect(true, true), Material::Black);
+        assert_eq!(Material::Liquid.in_effect(false, false), Material::Black);
     }
 
     #[test]
@@ -1077,5 +1114,22 @@ mod tests {
                 radius: 27.0
             }
         );
+    }
+
+    #[test]
+    fn the_song_leads_to_the_player_without_taking_other_clicks() {
+        assert!(on_media_info(COVER_X + 5.0, COVER_Y + 5.0));
+        assert!(on_media_info(200.0, 40.0));
+        assert!(!on_media_info(10.0, 40.0));
+        assert!(!on_media_info(HOME_SHORTCUT_X, HOME_SHORTCUT_Y));
+        for y in 0..Pill::EXPANDED.height as i32 {
+            for x in 0..Pill::EXPANDED.width as i32 {
+                let (x, y) = (x as f32, y as f32);
+                let taken = on_home_shortcut(x, y)
+                    || on_progress_bar(x, y)
+                    || MediaButton::at(x, y).is_some();
+                assert!(!(taken && on_media_info(x, y)), "{x}, {y}");
+            }
+        }
     }
 }

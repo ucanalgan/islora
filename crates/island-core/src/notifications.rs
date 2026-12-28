@@ -1,5 +1,6 @@
 //! Small, private queue of Windows notifications waiting for the island.
 
+use crate::i18n::t;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -85,7 +86,12 @@ impl Notice {
             } else {
                 self.app.clone()
             };
-            (title, "Yeni bildirim".to_owned(), None, 0)
+            (
+                title,
+                t("New notification", "Yeni bildirim").to_owned(),
+                None,
+                0,
+            )
         } else {
             let title = match (grouped, self.title.is_empty()) {
                 (false, true) => self.app.clone(),

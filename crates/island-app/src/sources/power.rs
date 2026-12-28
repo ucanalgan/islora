@@ -21,13 +21,22 @@ use windows::core::{GUID, Result};
 /// it changes alone, without the older Battery Saver report. The Windows SDK
 /// this crate is made from predates it, so it is spelled out here.
 const GUID_ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
+const ENERGY_SAVER_HIGH_SAVINGS: u32 = 2;
 
 #[derive(Debug, PartialEq)]
 pub enum PowerEvent {
-    Source { on_battery: bool },
+    Source {
+        on_battery: bool,
+    },
     Battery(u8),
     Brightness(u8),
-    Saver { source: SaverSource, on: bool },
+    /// `strict` when Windows asks for more than its standard savings, which can stay
+    /// on all the time, plugged in as well.
+    Saver {
+        source: SaverSource,
+        on: bool,
+        strict: bool,
+    },
 }
 
 pub struct PowerWatch {
@@ -97,11 +106,58 @@ pub fn decode(wparam: WPARAM, lparam: LPARAM) -> Option<PowerEvent> {
         GUID_POWER_SAVING_STATUS => Some(PowerEvent::Saver {
             source: SaverSource::Battery,
             on: value != 0,
+            strict: value != 0,
         }),
         GUID_ENERGY_SAVER_STATUS => Some(PowerEvent::Saver {
             source: SaverSource::Energy,
             on: value != 0,
+            strict: value >= ENERGY_SAVER_HIGH_SAVINGS,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hear(setting: GUID, value: u32) -> Option<PowerEvent> {
+        #[repr(C)]
+        struct Message {
+            setting: GUID,
+            length: u32,
+            value: u32,
+        }
+        let message = Message {
+            setting,
+            length: 4,
+            value,
+        };
+        decode(
+            WPARAM(PBT_POWERSETTINGCHANGE as usize),
+            LPARAM(&raw const message as isize),
+        )
+    }
+
+    #[test]
+    fn standard_savings_are_reported_but_not_strict() {
+        for (value, on, strict) in [(0, false, false), (1, true, false), (2, true, true)] {
+            assert_eq!(
+                hear(GUID_ENERGY_SAVER_STATUS, value),
+                Some(PowerEvent::Saver {
+                    source: SaverSource::Energy,
+                    on,
+                    strict
+                })
+            );
+        }
+        assert_eq!(
+            hear(GUID_POWER_SAVING_STATUS, 1),
+            Some(PowerEvent::Saver {
+                source: SaverSource::Battery,
+                on: true,
+                strict: true
+            })
+        );
     }
 }

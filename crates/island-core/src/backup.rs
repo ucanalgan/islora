@@ -27,6 +27,7 @@ const PORTABLE_KEYS: &[&str] = &[
     "island_style",
     "language",
     "material",
+    "liquid_look",
     "media_layout",
     "muted_apps",
     "notices_off",
@@ -548,6 +549,38 @@ wave_shape = \"pulse_dots\"
         assert_eq!(
             parsed.settings.get("wave_shape").map(String::as_str),
             Some("pulse_dots")
+        );
+    }
+
+    #[test]
+    fn liquid_look_survives_backup_roundtrip() {
+        use crate::{
+            layout::{LiquidLook, Material},
+            settings::Settings,
+        };
+
+        let backup = parse_and_verify(export_json("liquid_look = \"vivid\"\n").as_bytes()).unwrap();
+        assert_eq!(
+            backup.settings.get("liquid_look").map(String::as_str),
+            Some("vivid")
+        );
+        let restored = apply_merge("material = \"glass\"\nliquid_look = \"clear\"\n", &backup);
+        let appearance = Settings::read(&restored).appearance;
+        assert_eq!(appearance.liquid_look(), LiquidLook::Vivid);
+        assert_eq!(appearance.material(), Material::Glass);
+    }
+
+    #[test]
+    fn liquid_material_survives_backup_roundtrip() {
+        let backup = parse_and_verify(export_json("material = \"liquid\"\n").as_bytes()).unwrap();
+        assert_eq!(
+            backup.settings.get("material").map(String::as_str),
+            Some("liquid")
+        );
+        let restored = apply_merge("material = \"black\"\n", &backup);
+        assert_eq!(
+            config::read_material(&restored),
+            Some(crate::layout::Material::Liquid)
         );
     }
 

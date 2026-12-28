@@ -3,6 +3,7 @@
 Everything the [README](../README.md) leaves out. Names of buttons and pages are those of the English interface; Islora follows the Windows display language (Turkish, otherwise English), and you can change it under **Settings > General**.
 
 - [Check the download](#check-the-download)
+- [Install, move and remove](#install-move-and-remove)
 - [What it shows](#what-it-shows)
 - [Using it](#using-it)
 - [Updates](#updates)
@@ -13,20 +14,34 @@ Everything the [README](../README.md) leaves out. Names of buttons and pages are
 
 ## Check the download
 
-Each release has a `SHA256SUMS.txt`. Compare it with the result of this command, run where you saved the exe:
+Each release has a `SHA256SUMS.txt`. Compare it with the result of this command, run where you saved the file:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\islora.exe
+Get-FileHash -Algorithm SHA256 .\islora-setup.exe
 ```
+
+For the single exe, use `.\islora.exe` instead.
+
+## Install, move and remove
+
+`islora-setup.exe` installs Islora for your Windows account only, in `%LOCALAPPDATA%\Programs\Islora`, and adds it to the Start menu. It needs no administrator rights. It contains the same `islora.exe` that is offered on its own, and both update themselves the same way.
+
+**If Islora is running,** the setup asks it to close and waits. It never ends it by force; if it does not close, the setup tells you and changes nothing.
+
+**If you use the single exe,** your settings are kept, and if Islora starts with Windows, that entry now starts the installed copy. The setup shows where the old exe is when it is running or starts with Windows, and moves it to the Recycle Bin unless you clear the box. An exe it does not find stays where it is.
+
+**To remove Islora,** open **Windows Settings > Apps > Installed apps**. This removes the program, the Start menu entry and its startup entry. You are asked whether to delete your settings too; the answer is No unless you change it. To remove the single exe, turn off starting with Windows under **Settings > General**, quit Islora and delete the file.
+
+An older setup does not replace a newer installed version.
 
 ## What it shows
 
-- **Music and video:** cover, title, artist, progress and playback buttons for any player that reports to Windows. You can seek, shuffle and repeat when the player allows it. Where a player has no previous or next, as for a single video, the buttons beside play jump 10 seconds back and 30 forward. Songs are told from videos by what comes with them, such as an album, a square cover, the controls on offer and the title, not by which app or site plays them. So a new song is announced and the next video is not. With **Album artwork color** on, the sound wave and the progress bar take their colour from the cover.
+- **Music and video:** cover, title, artist, progress and playback buttons for any player that reports to Windows. You can seek, shuffle and repeat when the player allows it. Where a player has no previous or next, as for a single video, the buttons beside play jump 10 seconds back and 30 forward. Click the cover, the title or the artist in the open view to go to the player: its window comes to the front, and in Chrome the tab with that title is selected if there is one. Songs are told from videos by what comes with them, such as an album, a square cover, the controls on offer and the title, not by which app or site plays them. So a new song is announced and the next video is not. With **Album artwork color** on, the sound wave and the progress bar take their colour from the cover.
 - **Timers:** Islora's own countdown, Windows Focus sessions in both directions, and running timers from the Clock app. Clock timers are read-only, as Windows offers no public way to create them.
 - **Calendar:** events from a private iCal address, as a bubble 30 minutes before they start, in the pill 5 minutes before, and as an alert when they begin.
 - **Files:** drag files to the top of the screen and three places open.
   - **Shelf** keeps them at hand to drag somewhere else later.
-  - **Send to phone** shows a code that a phone camera scans to download them over your network. When the phone is on another network, **Connect directly** has the computer open a small Wi-Fi network of its own: the phone joins it with one code and downloads with a second. With Windows' Mobile Hotspot on, it serves the files there instead. If no phone has opened the page after 45 seconds, the code suggests this, as some networks keep their devices apart. With Wi-Fi off and nothing else connected, the send waits and makes its code once Wi-Fi is back.
+  - **Send to phone** shows a code that a phone camera scans to download files and folders over your network. Folders download as ZIPs. If you send multiple items, the page also offers **Download all (ZIP)**. A phone browser can resume an interrupted single-file download while the same code is active if the file is unchanged. Interrupted ZIP downloads start over. When the phone and the computer share no Wi-Fi, choose **No shared Wi-Fi**: the computer opens a small Wi-Fi network of its own, and needs no internet or router for it. The phone joins it with the first code (1/2) and downloads with the second (2/2). With Windows' Mobile Hotspot on, it serves the files there instead. If no phone has opened the page after 45 seconds, the code suggests this, as some networks keep their devices apart. If the computer's network address changes while the send is waiting, scan the new code to continue. If the connection is lost, the send waits for a network while the transfer is still active.
   - **Convert** saves pictures as JPG or PNG, or makes them smaller, next to the original.
 - **System changes:** volume, brightness, Caps Lock, Num Lock, charger, low battery, Energy Saver, Bluetooth, supported wireless earbuds (battery of each bud, and a pause when one is removed), sound output, microphone, camera, internet, Wi-Fi, VPN, airplane mode, USB drives, displays, screenshots and screen clips, copied items, keyboard language, and high CPU or RAM load.
 - **Windows notifications:** Windows asks once whether Islora may read them. If you allow it, Islora shows notifications from any app that posts them to the Windows Notification Center, with the app's icon and the text if there is any. Click one to open what it is about, such as the chat in an open WhatsApp Web tab. If the app cannot be told about the click, as with apps from the Microsoft Store, only the app opens. Right-click one to mute that app in Islora. They respect Do Not Disturb, Privacy Mode in Quick Controls and `private_apps`, and wait while the session is locked. Islora looks for new ones about every five seconds and does not save their text to disk.
@@ -71,7 +86,8 @@ Before replacing settings, Islora keeps the previous complete version in `config
 |---|---|---|
 | `language` | `en` or `tr`. | Windows display language |
 | `settings_theme` | Settings window theme: `system`, `dark` or `light`. High Contrast overrides it. | `system` |
-| `material` | `black`, or `glass` for a frosted view of what is behind the pill. Glass turns black in Energy Saver and with Windows transparency off. | `black` |
+| `material` | `liquid` for glass that clears towards the bottom and bends what is behind it at its rim, `glass` for a frosted view, or `black`. Both kinds of glass turn black in Battery Saver, with the high savings of Energy Saver and with Windows transparency off. Where the screen cannot be read, liquid looks like `glass`. | `black` |
+| `liquid_look` | `clear` or `vivid`, under Buttons in Appearance when Surface is Liquid. `vivid` colours the buttons, and while music plays the rim takes the colour of the cover; `clear` leaves them clear. | `clear` |
 | `island_style` | `island` floats below the top edge, `notch` is attached to it. | `island` |
 | `ui_density` | `minimal`, `balanced` or `detailed`. | `balanced` |
 | `reduced_motion` | `on` minimizes transitions and keeps the sound wave still. | `off` |
@@ -82,7 +98,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `notices_off` | Islora notices to hide, separated by commas, including `volume` and `brightness`. The file lists the names. | `cpu, memory` |
 | `media_layout` | Music view: `compact`, `standard` or `informative`. | `standard` |
 | `album_artwork_color` | `on` colours the sound wave and the progress bar like the album cover. Covers without a clear colour stay white. | `off` |
-| `sound_wave` | `off` removes the decorative music wave. Energy Saver hides it too. | `on` |
+| `sound_wave` | `off` removes the decorative music wave. Battery Saver and the high savings of Energy Saver hide it too. | `on` |
 | `wave_shape` | `classic_bars`, `fluid_wave`, `pulse_dots` or `micro_spectrum`. | `fluid_wave` |
 | `wave_pattern` | `breathe`, `drift` or `ripple`. | `drift` |
 | `wave_style` | The wave's pace and height: `calm`, `normal` or `lively`. | `normal` |
@@ -102,6 +118,18 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `autostart` | `on` starts Islora with Windows. | `on` |
 | `update_check` | `off` stops the daily look for a new version and its notice. Islora keeps the time of the last check and the newer version it found in the same file. | `on` |
 
+### Liquid glass
+
+![Liquid glass on a wallpaper, a white and a dark page: pill, bubble, notch and open view](../assets/screenshots/liquid_surfaces.png)
+
+A drop comes out of the edge of the screen, spreads into the island and goes back the same way:
+
+![The island dropping in, opening and leaving](../assets/screenshots/liquid_motion.png)
+
+For comparison, this is `glass`:
+
+![The island in glass](../assets/screenshots/glass.png)
+
 ## Privacy in detail
 
 On its own Islora makes two kinds of network request:
@@ -111,7 +139,7 @@ On its own Islora makes two kinds of network request:
 
 The new exe itself is downloaded only when you press **Update**.
 
-While you send files to a phone, and only then, Islora runs a small web server on your computer that only devices on the same network can reach. It answers only at an address with a one-time code in it, which the QR code carries, offers only the files you dropped, and stops once they are downloaded or after 5 minutes without a download. The files go straight from your computer to the phone and never through the internet. With **Connect directly**, Islora also opens a Wi-Fi network of its own for the same time, with a new random password each time that only the code carries. The computer's internet is not shared over it, and the computer stays on its own network meanwhile. To tell whether a phone can get through, Islora reads Windows' firewall settings and the rules that name it. It never changes the firewall.
+While you send files to a phone, and only then, Islora runs a small web server on your computer that only devices on the same network can reach. It answers only at an address with a one-time code in it, which the QR code carries, offers only the files you dropped, and stops once they are downloaded or after 5 minutes without a download. The files go straight from your computer to the phone and never through the internet. With **No shared Wi-Fi**, Islora also opens a Wi-Fi network of its own for the same time, with a new random password each time that only the code carries. The computer's internet is not shared over it, and the computer stays on its own network meanwhile. To tell whether a phone can get through, Islora reads Windows' firewall settings and the rules that name it. It never changes the firewall.
 
 These transfers use unencrypted HTTP. The temporary code limits access, but someone able to observe traffic on the network could see the code and the files. Use a trusted network for sensitive files.
 
@@ -120,6 +148,7 @@ To start with Windows, Islora adds itself to your account's startup list, the on
 The shelf keeps where your files are, never copies, and forgets them when Islora quits. Converted pictures are saved next to the original, which is left as it was.
 
 Islora never reads what you copy, only whether it was text, an image or a file, and it skips copies marked by password managers. Of the keyboard it notices only Caps Lock, Num Lock, the language shortcut and the screen clip shortcuts, and keeps nothing you type. From the Clock app's settings it reads the timers and nothing else. When you click a Windows notification on the island, Islora looks up what the click should open in the list of notifications Windows keeps on your computer. It reads that one entry, stores nothing and sends nothing.
+Liquid glass reads the part of the screen behind the island to draw it bent. It does so on your graphics card, only while the island is visible. The picture is never saved or sent.
 
 ## System load
 
@@ -127,7 +156,8 @@ Islora is written in Rust with no runtime or web view. Almost every source waits
 
 There are exceptions:
 
-- The **sound wave** is a decorative animation, not an analysis of the audio. Because it loops, the compositor (`dwm.exe`) redraws it on every frame, which costs about half a CPU core at 144 Hz. Turn it off under **Settings > Music Player**; it also disappears in Energy Saver.
+- The **sound wave** is a decorative animation, not an analysis of the audio. Because it loops, the compositor (`dwm.exe`) redraws it on every frame, which costs about half a CPU core at 144 Hz. Turn it off under **Settings > Music Player**; it also disappears in Battery Saver and with the high savings of Energy Saver.
+- **Liquid glass** is drawn again when something moves behind the visible island, which costs a few percent of one CPU core. Over a still page it draws nothing.
 - **CPU and RAM alerts** use one timer every 5 seconds, only while at least one of the two notices is on.
 - **Windows notifications**, when turned on, are looked for about every 5 seconds.
 
@@ -135,8 +165,8 @@ There are exceptions:
 
 - Moving between several displays, and reconnecting them, needs more testing on real hardware.
 - Windows shows volume and brightness in one shared window, so the two flyouts can only be hidden together.
-- The first time you send to a phone, Windows asks whether Islora may use the network. Allow it, or the phone cannot connect. The open code says so when the firewall turns phones away on the network you are on.
-- **Connect directly** needs a Wi-Fi card that supports Wi-Fi Direct, as most laptops have. The phone shows that its network has no internet while it is joined, which is expected. With Windows' Mobile Hotspot on, the phone has to be on the hotspot already, as Islora cannot read its password to offer a code for joining it.
+- The first time you send to a phone, Windows asks whether Islora may use the network. Allow it, or the phone cannot connect. If the firewall turns phones away on the network you are on, the open code says so. Click that line to open Windows' list of allowed apps and tick Islora for that kind of network. The line goes away by itself once it is allowed.
+- **No shared Wi-Fi** needs Wi-Fi turned on and a Wi-Fi card that supports Wi-Fi Direct, as most laptops have. The phone shows that its network has no internet while it is joined, which is expected. With Windows' Mobile Hotspot on, the phone has to be on the hotspot already, as Islora cannot read its password to offer a code for joining it.
 - Telling songs from videos rests on what each site sends. A page that sends nothing counts as a video, and an odd title can be misread.
 - A screen clip shows a preview only when the Snipping Tool saves it as a file. Otherwise the island says it was copied.
 - Converting HEIC pictures needs Microsoft's HEIF Image Extensions, and AVIF the AV1 Video Extension, both free in the Microsoft Store.

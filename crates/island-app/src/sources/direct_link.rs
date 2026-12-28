@@ -3,6 +3,7 @@
 //! act as a small access point that any phone joins like a normal network,
 //! while the computer stays on its own Wi-Fi. It lives only during a send.
 
+use crate::i18n::t;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -30,6 +31,10 @@ pub const MSG_DIRECT: u32 = WM_APP + 21;
 
 /// How long Windows may take to start the network.
 const START_WAIT: Duration = Duration::from_secs(10);
+/// Now and then Windows refuses without a reason, seen with the Wi-Fi card on
+/// no network, and starts the same network moments later.
+const START_TRIES: usize = 6;
+const START_AGAIN: Duration = Duration::from_millis(500);
 /// The network's address arrives a moment after it starts.
 const ADDRESS_WAIT: Duration = Duration::from_secs(8);
 const ADDRESS_STEP: Duration = Duration::from_millis(250);
@@ -48,8 +53,13 @@ pub enum DirectEvent {
     Failed(&'static str),
 }
 
-/// What Windows says when Wi-Fi is off.
-const RADIO_OFF: &str = "Wi-Fi kapalı";
+#[derive(Debug, PartialEq, Eq)]
+enum StartError {
+    RadioOff,
+    /// Windows gave up and named no reason, which may pass.
+    Unexplained,
+    Failed(&'static str),
+}
 
 pub struct DirectLink {
     stop: Sender<()>,
@@ -100,13 +110,26 @@ fn report(sender: &Sender<DirectEvent>, window: isize, event: DirectEvent) {
 fn run(network: &str, passphrase: &str, stopped: &Receiver<()>, report: &dyn Fn(DirectEvent)) {
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     let before = direct_adapters();
-    let publisher = match start(network, passphrase) {
+    let started = start_again(
+        || start(network, passphrase),
+        || {
+            matches!(
+                stopped.recv_timeout(START_AGAIN),
+                Err(RecvTimeoutError::Timeout)
+            )
+        },
+    );
+    let publisher = match started {
         Ok(publisher) => publisher,
-        Err(RADIO_OFF) => {
+        Err(StartError::RadioOff) => {
             report(DirectEvent::RadioOff);
             return;
         }
-        Err(reason) => {
+        Err(StartError::Unexplained) => {
+            report(DirectEvent::Failed(not_started()));
+            return;
+        }
+        Err(StartError::Failed(reason)) => {
             report(DirectEvent::Failed(reason));
             return;
         }
@@ -115,7 +138,10 @@ fn run(network: &str, passphrase: &str, stopped: &Receiver<()>, report: &dyn Fn(
     let Some((index, address)) = found else {
         let _ = publisher.Stop();
         if stopped.try_recv().is_err() {
-            report(DirectEvent::Failed("Ağın adresi alınamadı"));
+            report(DirectEvent::Failed(t(
+                "Couldn't get the network's address",
+                "Ağın adresi alınamadı",
+            )));
         }
         return;
     };
@@ -131,12 +157,30 @@ fn run(network: &str, passphrase: &str, stopped: &Receiver<()>, report: &dyn Fn(
     let _ = publisher.Stop();
 }
 
+/// Tries again while Windows names no reason. `wait` says whether to go on.
+fn start_again<T>(
+    mut start: impl FnMut() -> Result<T, StartError>,
+    mut wait: impl FnMut() -> bool,
+) -> Result<T, StartError> {
+    for _ in 1..START_TRIES {
+        match start() {
+            Err(StartError::Unexplained) if wait() => {}
+            result => return result,
+        }
+    }
+    start()
+}
+
+fn not_started() -> &'static str {
+    t(
+        "Windows couldn't start the direct connection",
+        "Windows doğrudan bağlantıyı başlatamadı",
+    )
+}
+
 /// Starts the network and waits until Windows says it is up.
-fn start(
-    network: &str,
-    passphrase: &str,
-) -> Result<WiFiDirectAdvertisementPublisher, &'static str> {
-    let failed = |_| "Windows doğrudan bağlantıyı başlatamadı";
+fn start(network: &str, passphrase: &str) -> Result<WiFiDirectAdvertisementPublisher, StartError> {
+    let failed = |_| StartError::Failed(not_started());
     let publisher = WiFiDirectAdvertisementPublisher::new().map_err(failed)?;
     let advertisement = publisher.Advertisement().map_err(failed)?;
     advertisement
@@ -176,19 +220,30 @@ fn start(
             Ok(_) => {}
             Err(_) => {
                 let _ = publisher.Stop();
-                return Err("Windows ağı zamanında başlatamadı");
+                return Err(StartError::Failed(t(
+                    "Windows didn't start the network in time",
+                    "Windows ağı zamanında başlatamadı",
+                )));
             }
         }
     }
 }
 
-fn reason(error: WiFiDirectError) -> &'static str {
-    match error {
-        WiFiDirectError::RadioNotAvailable => RADIO_OFF,
+fn reason(error: WiFiDirectError) -> StartError {
+    let reason = match error {
+        WiFiDirectError::RadioNotAvailable => return StartError::RadioOff,
+        WiFiDirectError::Success => return StartError::Unexplained,
         // The Mobile Hotspot, or another Wi-Fi Direct link, has the card.
-        WiFiDirectError::ResourceInUse => "Wi-Fi kartı meşgul, Mobil erişim noktası açık olabilir",
-        _ => "Bu Wi-Fi kartı kendi ağını kuramıyor",
-    }
+        WiFiDirectError::ResourceInUse => t(
+            "The Wi-Fi adapter is busy, Mobile hotspot may be on",
+            "Wi-Fi kartı meşgul, Mobil erişim noktası açık olabilir",
+        ),
+        _ => t(
+            "This Wi-Fi adapter can't set up its own network",
+            "Bu Wi-Fi kartı kendi ağını kuramıyor",
+        ),
+    };
+    StartError::Failed(reason)
 }
 
 /// The computer's address on Windows' Mobile Hotspot, which runs on a Wi-Fi
@@ -296,4 +351,47 @@ fn has_neighbour(index: u32, own: Ipv4Addr) -> bool {
     });
     unsafe { FreeMibTable(table.cast()) };
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_without_a_reason_is_tried_again() {
+        assert_eq!(reason(WiFiDirectError::Success), StartError::Unexplained);
+        let mut tries = 0;
+        let started = start_again(
+            || {
+                tries += 1;
+                if tries < 3 {
+                    Err(StartError::Unexplained)
+                } else {
+                    Ok("up")
+                }
+            },
+            || true,
+        );
+        assert_eq!((started, tries), (Ok("up"), 3));
+    }
+
+    #[test]
+    fn trying_again_ends_at_the_limit_a_known_reason_and_a_stop() {
+        let count = |error: fn() -> StartError, go_on: bool| {
+            let mut tries = 0;
+            let result = start_again::<()>(
+                || {
+                    tries += 1;
+                    Err(error())
+                },
+                || go_on,
+            );
+            assert_eq!(result, Err(error()));
+            tries
+        };
+        assert_eq!(count(|| StartError::Unexplained, true), START_TRIES);
+        assert_eq!(count(|| StartError::Unexplained, false), 1);
+        assert_eq!(count(|| StartError::RadioOff, true), 1);
+        assert_eq!(count(|| StartError::Failed("busy"), true), 1);
+    }
 }

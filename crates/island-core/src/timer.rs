@@ -1,4 +1,5 @@
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
+use crate::i18n::t;
 
 /// In its last minute a timer takes the pill, whatever else is going on.
 pub const TIMER_URGENT_MS: Millis = 60_000;
@@ -86,13 +87,13 @@ impl Timer {
         let left =
             (u128::from(remaining.min(self.total)) * 1000 / u128::from(self.total.max(1))) as u16;
         Activity {
-            leading: "Zamanlayıcı".into(),
+            leading: t("Timer", "Zamanlayıcı").into(),
             trailing: shown.clone(),
             title: shown,
             detail: if running {
-                "Zamanlayıcı".into()
+                t("Timer", "Zamanlayıcı").into()
             } else {
-                "Duraklatıldı".into()
+                t("Paused", "Duraklatıldı").into()
             },
             urgent_at: self
                 .ends_at()
@@ -116,14 +117,18 @@ impl Timer {
     pub fn focus_activity(&self, now: Millis, on_break: bool) -> Activity {
         let activity = self.activity(now);
         let running = self.ends_at().is_some();
-        let name = if on_break { "Mola" } else { "Odak" };
+        let name = if on_break {
+            t("Break", "Mola")
+        } else {
+            t("Focus", "Odak")
+        };
         Activity {
             kind: Kind::Focus,
             leading: name.into(),
             detail: if running {
-                format!("{name} oturumu")
+                format!("{name} {}", t("session", "oturumu"))
             } else {
-                "Duraklatıldı".into()
+                t("Paused", "Duraklatıldı").into()
             },
             icon: Some(Icon::Focus),
             ..activity
@@ -138,9 +143,9 @@ impl Timer {
         Activity {
             kind: Kind::ClockTimer,
             detail: if running {
-                format!("Saat · {name}")
+                format!("{} · {name}", t("Clock", "Saat"))
             } else {
-                "Duraklatıldı".into()
+                t("Paused", "Duraklatıldı").into()
             },
             timer: activity.timer.map(|timer| TimerView {
                 has_controls: false,

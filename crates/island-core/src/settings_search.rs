@@ -90,8 +90,26 @@ pub const ENTRIES: &[SearchEntry] = &[
         key: "material",
         section: Section::Appearance,
         name: "Tasarım",
-        aliases: &["material", "siyah", "cam", "glass", "black", "yüzey"],
-        description: "Adanın siyah veya buzlu cam yüzey malzemesi",
+        aliases: &[
+            "material", "siyah", "cam", "glass", "black", "yüzey", "liquid", "sıvı",
+        ],
+        description: "Adanın siyah, buzlu cam veya sıvı cam yüzey malzemesi",
+    },
+    SearchEntry {
+        key: "liquid_look",
+        section: Section::Appearance,
+        name: "D\u{fc}\u{11f}meler",
+        aliases: &[
+            "buttons",
+            "colour",
+            "vivid",
+            "clear",
+            "d\u{fc}\u{11f}me",
+            "renk",
+            "canl\u{131}",
+            "berrak",
+        ],
+        description: "S\u{131}v\u{131} camda d\u{fc}\u{11f}melerin berrak veya canl\u{131} g\u{f6}r\u{fc}n\u{fc}m\u{fc}",
     },
     SearchEntry {
         key: "island_style",
@@ -486,6 +504,34 @@ mod tests {
         let alias_hits = search("json");
         assert_eq!(alias_hits[0].entry.key, "backup_restore");
         assert_eq!(alias_hits[0].rank, MatchRank::Alias);
+    }
+
+    #[test]
+    fn search_finds_liquid_look_in_both_languages() {
+        for query in [
+            "buttons",
+            "colour",
+            "vivid",
+            "clear",
+            "d\u{fc}\u{11f}me",
+            "renk",
+            "canl\u{131}",
+            "berrak",
+        ] {
+            assert!(
+                search(query).iter().any(|hit| {
+                    hit.entry.key == "liquid_look" && hit.entry.section == Section::Appearance
+                }),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_finds_liquid_material_in_both_languages() {
+        for query in ["liquid", "s\u{131}v\u{131}"] {
+            assert!(search(query).iter().any(|hit| hit.entry.key == "material"));
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! System indicators, and the logic for which events deserve one.
 
+use crate::i18n::{self, t};
+use crate::settings::Language;
 use std::sync::Arc;
 
 use crate::activity::{Activity, Icon, IndicatorContext, Kind, Millis};
@@ -183,27 +185,34 @@ impl Indicator {
         let context = match &self {
             Indicator::Volume { muted, .. } => Some(IndicatorContext {
                 subtitle: None,
-                chips: vec![if *muted { "Sessiz" } else { "Ses açık" }.into()],
+                chips: vec![
+                    if *muted {
+                        t("Muted", "Sessiz")
+                    } else {
+                        t("Sound on", "Ses açık")
+                    }
+                    .into(),
+                ],
             }),
             Indicator::PluggedIn { .. } => Some(IndicatorContext {
-                subtitle: Some("Harici güç".into()),
-                chips: vec!["Güç bağlı".into()],
+                subtitle: Some(t("External power", "Harici güç").into()),
+                chips: vec![t("Plugged in", "Güç bağlı").into()],
             }),
             Indicator::Unplugged { .. } => Some(IndicatorContext {
-                subtitle: Some("Pil gücü".into()),
-                chips: vec!["Pilde".into()],
+                subtitle: Some(t("Battery power", "Pil gücü").into()),
+                chips: vec![t("On battery", "Pilde").into()],
             }),
             Indicator::LowBattery { .. } => Some(IndicatorContext {
-                subtitle: Some("Pil seviyesi düşük".into()),
+                subtitle: Some(t("Low battery level", "Pil seviyesi düşük").into()),
                 chips: Vec::new(),
             }),
             Indicator::Cpu { .. } => Some(IndicatorContext {
-                subtitle: Some("Yüksek kullanım".into()),
-                chips: vec!["İşlemci".into()],
+                subtitle: Some(t("High usage", "Yüksek kullanım").into()),
+                chips: vec![t("CPU", "İşlemci").into()],
             }),
             Indicator::Memory { .. } => Some(IndicatorContext {
-                subtitle: Some("Yüksek kullanım".into()),
-                chips: vec!["Bellek".into()],
+                subtitle: Some(t("High usage", "Yüksek kullanım").into()),
+                chips: vec![t("Memory", "Bellek").into()],
             }),
             _ => None,
         };
@@ -212,21 +221,38 @@ impl Indicator {
                 preview: image,
                 file: Some(path),
                 expires_at: Some(now + SCREENSHOT_MS),
-                ..notice(Icon::Camera, "Ekran görüntüsü", "Açmak için tıkla", now)
+                ..notice(
+                    Icon::Camera,
+                    t("Screenshot", "Ekran görüntüsü"),
+                    t("Click to open", "Açmak için tıkla"),
+                    now,
+                )
             },
             Indicator::ScreenClip => Activity {
                 expires_at: Some(now + SCREENSHOT_MS),
-                ..notice(Icon::Camera, "Ekran alıntısı", "Panoya kopyalandı", now)
+                ..notice(
+                    Icon::Camera,
+                    t("Screen clip", "Ekran alıntısı"),
+                    t("Copied to clipboard", "Panoya kopyalandı"),
+                    now,
+                )
             },
-            Indicator::Copied { what } => brief(Icon::Clipboard, "Kopyalandı", what, now),
-            Indicator::BatterySaver { on } => {
-                notice(Icon::Battery, "Enerji tasarrufu", switch_text(on), now)
+            Indicator::Copied { what } => {
+                brief(Icon::Clipboard, t("Copied", "Kopyalandı"), what, now)
             }
-            Indicator::KeyboardLanguage { code } => brief(Icon::Keyboard, "Klavye", code, now),
+            Indicator::BatterySaver { on } => notice(
+                Icon::Battery,
+                t("Energy saver", "Enerji tasarrufu"),
+                switch_text(on),
+                now,
+            ),
+            Indicator::KeyboardLanguage { code } => {
+                brief(Icon::Keyboard, t("Keyboard", "Klavye"), code, now)
+            }
             Indicator::BluetoothBattery { name, percent } => notice(
                 Icon::Bluetooth,
-                "Bağlandı",
-                format!("{name} · %{percent}"),
+                t("Connected", "Bağlandı"),
+                format!("{name} · {}", i18n::percent(percent)),
                 now,
             ),
             Indicator::AirPods {
@@ -237,71 +263,113 @@ impl Indicator {
             } => notice(
                 Icon::Bluetooth,
                 &name,
-                airpods_levels([("Sol", left), ("Sağ", right), ("Kutu", case)]),
+                airpods_levels([
+                    (t("Left", "Sol"), left),
+                    (t("Right", "Sağ"), right),
+                    (t("Case", "Kutu"), case),
+                ]),
                 now,
             ),
             Indicator::AirPodsLow { left, right } => notice(
                 Icon::BatteryLow,
-                "AirPods pili azaldı",
-                airpods_levels([("Sol", left), ("Sağ", right)]),
+                t("AirPods battery low", "AirPods pili azaldı"),
+                airpods_levels([(t("Left", "Sol"), left), (t("Right", "Sağ"), right)]),
                 now,
             ),
-            Indicator::AudioOutput { name } => notice(Icon::Speaker, "Ses çıkışı", name, now),
-            Indicator::Microphone { muted: true } => {
-                notice(Icon::MicrophoneOff, "Mikrofon", "Sessize alındı", now)
+            Indicator::AudioOutput { name } => {
+                notice(Icon::Speaker, t("Audio output", "Ses çıkışı"), name, now)
             }
-            Indicator::Microphone { muted: false } => {
-                notice(Icon::Microphone, "Mikrofon", "Açıldı", now)
-            }
-            Indicator::MicrophoneInUse { app } => {
-                notice(Icon::Microphone, "Mikrofon kullanımda", app, now)
-            }
-            Indicator::Internet { online: false, .. } => {
-                notice(Icon::InternetOff, "İnternet kesildi", "Bağlantı yok", now)
-            }
+            Indicator::Microphone { muted: true } => notice(
+                Icon::MicrophoneOff,
+                t("Microphone", "Mikrofon"),
+                t("Muted", "Sessize alındı"),
+                now,
+            ),
+            Indicator::Microphone { muted: false } => notice(
+                Icon::Microphone,
+                t("Microphone", "Mikrofon"),
+                t("Unmuted", "Açıldı"),
+                now,
+            ),
+            Indicator::MicrophoneInUse { app } => notice(
+                Icon::Microphone,
+                t("Microphone in use", "Mikrofon kullanımda"),
+                app,
+                now,
+            ),
+            Indicator::Internet { online: false, .. } => notice(
+                Icon::InternetOff,
+                t("Internet disconnected", "İnternet kesildi"),
+                t("No connection", "Bağlantı yok"),
+                now,
+            ),
             Indicator::Internet {
                 online: true,
                 network,
             } => {
-                let detail = network.unwrap_or_else(|| "Bağlantı kuruldu".to_owned());
-                notice(Icon::Internet, "İnternet geldi", detail, now)
+                let detail =
+                    network.unwrap_or_else(|| t("Connected", "Bağlantı kuruldu").to_owned());
+                notice(
+                    Icon::Internet,
+                    t("Internet connected", "İnternet geldi"),
+                    detail,
+                    now,
+                )
             }
             Indicator::Wifi { name } => notice(Icon::Wifi, "Wi-Fi", name, now),
             Indicator::Vpn {
                 connected: true,
                 name,
-            } => notice(Icon::Vpn, "VPN bağlandı", name, now),
+            } => notice(Icon::Vpn, t("VPN connected", "VPN bağlandı"), name, now),
             Indicator::Vpn {
                 connected: false,
                 name,
-            } => notice(Icon::Vpn, "VPN kesildi", name, now),
-            Indicator::AirplaneMode { on } => {
-                notice(Icon::Airplane, "Uçak modu", switch_text(on), now)
+            } => notice(Icon::Vpn, t("VPN disconnected", "VPN kesildi"), name, now),
+            Indicator::AirplaneMode { on } => notice(
+                Icon::Airplane,
+                t("Airplane mode", "Uçak modu"),
+                switch_text(on),
+                now,
+            ),
+            Indicator::Usb { added: true, name } => {
+                notice(Icon::Usb, t("USB connected", "USB takıldı"), name, now)
             }
-            Indicator::Usb { added: true, name } => notice(Icon::Usb, "USB takıldı", name, now),
-            Indicator::Usb { added: false, name } => notice(Icon::Usb, "USB çıkarıldı", name, now),
+            Indicator::Usb { added: false, name } => {
+                notice(Icon::Usb, t("USB removed", "USB çıkarıldı"), name, now)
+            }
             Indicator::Display { added, count } => {
                 let title = if added {
-                    "Ekran bağlandı"
+                    t("Display connected", "Ekran bağlandı")
                 } else {
-                    "Ekran çıkarıldı"
+                    t("Display removed", "Ekran çıkarıldı")
                 };
-                notice(Icon::Monitor, title, format!("{count} ekran"), now)
+                notice(
+                    Icon::Monitor,
+                    title,
+                    match i18n::current() {
+                        Language::English if count == 1 => "1 display".to_owned(),
+                        Language::English => format!("{count} displays"),
+                        Language::Turkish => format!("{count} ekran"),
+                    },
+                    now,
+                )
             }
             Indicator::Volume { percent, muted } => {
                 let icon = if muted { Icon::Muted } else { Icon::Volume };
                 let shown = if muted { 0 } else { percent };
-                level(icon, "Ses", shown, now)
+                level(icon, t("Volume", "Ses"), shown, now)
             }
-            Indicator::Brightness { percent } => level(Icon::Brightness, "Parlaklık", percent, now),
+            Indicator::Brightness { percent } => {
+                level(Icon::Brightness, t("Brightness", "Parlaklık"), percent, now)
+            }
             Indicator::CapsLock { on } => notice(Icon::Keyboard, "Caps Lock", switch_text(on), now),
             Indicator::NumLock { on } => notice(Icon::Keyboard, "Num Lock", switch_text(on), now),
             Indicator::PluggedIn { percent } => Activity {
                 indicator_percent: Some(percent.min(100)),
                 ..notice(
                     Icon::Charging,
-                    "Güç bağlı",
-                    format!("%{}", percent.min(100)),
+                    t("Plugged in", "Güç bağlı"),
+                    i18n::percent(percent.min(100)),
                     now,
                 )
             },
@@ -309,16 +377,16 @@ impl Indicator {
                 indicator_percent: Some(percent.min(100)),
                 ..notice(
                     Icon::Battery,
-                    "Pille çalışıyor",
-                    format!("%{}", percent.min(100)),
+                    t("On battery", "Pille çalışıyor"),
+                    i18n::percent(percent.min(100)),
                     now,
                 )
             },
             Indicator::PowerSource { on_battery } => {
                 if on_battery {
-                    notice(Icon::Battery, "Pille çalışıyor", "", now)
+                    notice(Icon::Battery, t("On battery", "Pille çalışıyor"), "", now)
                 } else {
-                    notice(Icon::Charging, "Güç bağlı", "", now)
+                    notice(Icon::Charging, t("Plugged in", "Güç bağlı"), "", now)
                 }
             }
             Indicator::LowBattery { percent } => Activity {
@@ -327,29 +395,37 @@ impl Indicator {
                 indicator_percent: Some(percent.min(100)),
                 ..notice(
                     Icon::BatteryLow,
-                    "Pil azaldı",
-                    format!("%{} kaldı", percent.min(100)),
+                    t("Low battery", "Pil azaldı"),
+                    format!("{} {}", i18n::percent(percent.min(100)), t("left", "kaldı")),
                     now,
                 )
             },
             Indicator::BluetoothConnected { name } => {
-                notice(Icon::Bluetooth, "Bağlandı", name, now)
+                notice(Icon::Bluetooth, t("Connected", "Bağlandı"), name, now)
             }
-            Indicator::BluetoothDisconnected { name } => {
-                notice(Icon::Bluetooth, "Bağlantı kesildi", name, now)
-            }
+            Indicator::BluetoothDisconnected { name } => notice(
+                Icon::Bluetooth,
+                t("Disconnected", "Bağlantı kesildi"),
+                name,
+                now,
+            ),
             Indicator::Cpu { percent } => {
                 let percent = percent.min(100);
                 Activity {
                     indicator_percent: Some(percent),
-                    ..notice(Icon::Cpu, "İşlemci", format!("%{percent}"), now)
+                    ..notice(Icon::Cpu, t("CPU", "İşlemci"), i18n::percent(percent), now)
                 }
             }
             Indicator::Memory { percent } => {
                 let percent = percent.min(100);
                 Activity {
                     indicator_percent: Some(percent),
-                    ..notice(Icon::Memory, "Bellek", format!("%{percent}"), now)
+                    ..notice(
+                        Icon::Memory,
+                        t("Memory", "Bellek"),
+                        i18n::percent(percent),
+                        now,
+                    )
                 }
             }
         };
@@ -359,7 +435,11 @@ impl Indicator {
 }
 
 fn switch_text(on: bool) -> &'static str {
-    if on { "Açık" } else { "Kapalı" }
+    if on {
+        t("On", "Açık")
+    } else {
+        t("Off", "Kapalı")
+    }
 }
 
 /// The levels that are known, like `Sol %80 · Sağ %90`. Empty when none is.
@@ -367,7 +447,7 @@ fn airpods_levels<const N: usize>(levels: [(&str, Option<u8>); N]) -> String {
     let known: Vec<String> = levels
         .into_iter()
         .filter_map(|(part, percent)| {
-            percent.map(|percent| format!("{part} %{}", percent.min(100)))
+            percent.map(|percent| format!("{part} {}", i18n::percent(percent.min(100))))
         })
         .collect();
     known.join(" · ")
@@ -378,7 +458,7 @@ fn level(icon: Icon, title: &str, percent: u8, now: Millis) -> Activity {
     Activity {
         level: Some(percent),
         expires_at: Some(now + LEVEL_MS),
-        ..notice(icon, title, format!("%{percent}"), now)
+        ..notice(icon, title, i18n::percent(percent), now)
     }
 }
 
@@ -416,6 +496,8 @@ pub struct SystemTracker {
     monitors: Option<u32>,
     /// What each source last said, in the order of [`SaverSource`].
     savers: [Option<bool>; 2],
+    /// Which sources ask for more than standard savings.
+    strict_savers: [bool; 2],
     language: Option<String>,
     /// Until when a brightness change is Energy Saver's doing.
     brightness_quiet_until: Millis,
@@ -429,7 +511,7 @@ impl SystemTracker {
     }
 
     pub fn battery_saver_changed(&mut self, on: bool, now: Millis) -> Option<Indicator> {
-        self.saver_changed(SaverSource::Battery, on, now)
+        self.saver_changed(SaverSource::Battery, on, on, now)
     }
 
     /// Saving counts as on while either source says so. The first report of
@@ -439,8 +521,10 @@ impl SystemTracker {
         &mut self,
         source: SaverSource,
         on: bool,
+        strict: bool,
         now: Millis,
     ) -> Option<Indicator> {
+        self.strict_savers[source as usize] = on && strict;
         let before = self.saver_on();
         let first = self.savers[source as usize].replace(on).is_none();
         let after = self.saver_on();
@@ -455,6 +539,10 @@ impl SystemTracker {
 
     pub fn saver_on(&self) -> bool {
         self.savers.contains(&Some(true))
+    }
+
+    pub fn strict_saver_on(&self) -> bool {
+        self.strict_savers.contains(&true)
     }
 
     pub fn keyboard_language_changed(&mut self, code: String) -> Option<Indicator> {
@@ -944,32 +1032,87 @@ mod tests {
         // dims 9 ms later.
         let mut tracker = SystemTracker::new();
         tracker.brightness_changed(90, 0);
-        assert_eq!(tracker.saver_changed(SaverSource::Energy, false, 0), None);
-        assert_eq!(tracker.saver_changed(SaverSource::Battery, false, 0), None);
         assert_eq!(
-            tracker.saver_changed(SaverSource::Energy, true, 39_933),
+            tracker.saver_changed(SaverSource::Energy, false, false, 0),
+            None
+        );
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Battery, false, false, 0),
+            None
+        );
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 39_933),
             Some(Indicator::BatterySaver { on: true })
         );
         assert_eq!(tracker.brightness_changed(63, 39_942), None);
         assert_eq!(
-            tracker.saver_changed(SaverSource::Energy, false, 57_793),
+            tracker.saver_changed(SaverSource::Energy, false, false, 57_793),
             Some(Indicator::BatterySaver { on: false })
         );
         assert_eq!(tracker.brightness_changed(90, 57_808), None);
     }
 
     #[test]
+    fn standard_savings_tell_but_do_not_restrain() {
+        let mut tracker = SystemTracker::new();
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, false, false, 0),
+            None
+        );
+        assert_eq!(tracker.battery_saver_changed(false, 0), None);
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, false, 1_000),
+            Some(Indicator::BatterySaver { on: true })
+        );
+        assert!(!tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 2_000),
+            None
+        );
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, false, 3_000),
+            None
+        );
+        assert!(!tracker.strict_saver_on());
+
+        assert_eq!(tracker.battery_saver_changed(true, 4_000), None);
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, false, false, 5_000),
+            None
+        );
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 6_000),
+            None
+        );
+        assert_eq!(tracker.battery_saver_changed(false, 7_000), None);
+        assert!(tracker.strict_saver_on());
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, false, false, 8_000),
+            Some(Indicator::BatterySaver { on: false })
+        );
+        assert!(!tracker.strict_saver_on());
+        assert_eq!(
+            tracker.battery_saver_changed(true, 9_000),
+            Some(Indicator::BatterySaver { on: true })
+        );
+        assert!(tracker.strict_saver_on());
+    }
+
+    #[test]
     fn one_change_told_by_both_sources_is_told_once() {
         let mut tracker = SystemTracker::new();
-        tracker.saver_changed(SaverSource::Battery, false, 0);
-        tracker.saver_changed(SaverSource::Energy, false, 0);
+        tracker.saver_changed(SaverSource::Battery, false, false, 0);
+        tracker.saver_changed(SaverSource::Energy, false, false, 0);
         assert!(
             tracker
-                .saver_changed(SaverSource::Energy, true, 1_000)
+                .saver_changed(SaverSource::Energy, true, true, 1_000)
                 .is_some()
         );
         assert_eq!(
-            tracker.saver_changed(SaverSource::Battery, true, 1_010),
+            tracker.saver_changed(SaverSource::Battery, true, true, 1_010),
             None
         );
         assert!(tracker.saver_on());
@@ -979,8 +1122,14 @@ mod tests {
     fn sources_that_disagree_at_first_say_nothing() {
         // Energy Saver already on while plugged in, which Battery Saver does not reflect.
         let mut tracker = SystemTracker::new();
-        assert_eq!(tracker.saver_changed(SaverSource::Battery, false, 0), None);
-        assert_eq!(tracker.saver_changed(SaverSource::Energy, true, 0), None);
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Battery, false, false, 0),
+            None
+        );
+        assert_eq!(
+            tracker.saver_changed(SaverSource::Energy, true, true, 0),
+            None
+        );
         assert!(tracker.saver_on());
     }
 

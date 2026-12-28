@@ -45,7 +45,8 @@ pub enum Reach {
     Open,
     /// No rule yet, so Windows asks the first time the app listens.
     Asks,
-    /// The firewall turns phones away on this network.
+    /// The firewall turns phones away on this network. Windows also says so
+    /// while its question whether to allow the app is still open.
     Blocked,
 }
 
@@ -56,12 +57,8 @@ impl Reach {
             (Reach::Open, _) => None,
             (Reach::Asks, Language::English) => Some("Allow access if Windows asks"),
             (Reach::Asks, Language::Turkish) => Some("Windows izin sorarsa izin ver"),
-            (Reach::Blocked, Language::English) => {
-                Some("The firewall blocks access on this network")
-            }
-            (Reach::Blocked, Language::Turkish) => {
-                Some("G\u{fc}venlik duvar\u{131} bu a\u{11f}da engelliyor")
-            }
+            (Reach::Blocked, Language::English) => Some("Windows blocks it, click to allow"),
+            (Reach::Blocked, Language::Turkish) => Some("Windows engelliyor, t\u{131}kla izin ver"),
         }
     }
 }
@@ -106,12 +103,12 @@ mod tests {
             (
                 Language::English,
                 "Allow access if Windows asks",
-                "The firewall blocks access on this network",
+                "Windows blocks it, click to allow",
             ),
             (
                 Language::Turkish,
                 "Windows izin sorarsa izin ver",
-                "G\u{fc}venlik duvar\u{131} bu a\u{11f}da engelliyor",
+                "Windows engelliyor, t\u{131}kla izin ver",
             ),
         ] {
             assert_eq!(Reach::Open.warning(lang), None);

@@ -1,5 +1,5 @@
-//! Finds the Chrome window or the WhatsApp Web tab that is already open, for a
-//! Chrome notification that cannot be clicked itself.
+//! Finds the Chrome window or the tab that is already open, for a Chrome
+//! notification that cannot be clicked itself and for what plays in a tab.
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -45,7 +45,25 @@ fn is_whatsapp_tab(title: &str) -> bool {
 
 /// Called on the shell worker's COM thread. Returns false if no tab can be selected.
 pub fn open_whatsapp_tab() -> bool {
-    unsafe { find_and_select().unwrap_or(false) }
+    unsafe { find_and_select(is_whatsapp_tab).unwrap_or(false) }
+}
+
+/// Selects the tab that plays `title`, which sites put in the name of the tab. Same
+/// thread and result as above.
+pub fn open_playing_tab(title: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    !title.is_empty()
+        && unsafe { find_and_select(|tab| tab.to_lowercase().contains(&title)).unwrap_or(false) }
+}
+
+/// Comes back from the taskbar if need be, and to the front.
+pub fn raise(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
 }
 
 /// Brings the Chrome window used last to the front. Returns false if none is open.
@@ -56,12 +74,7 @@ pub fn show_open_window() -> bool {
     let Some(&hwnd) = windows.iter().find(titled).or(windows.first()) else {
         return false;
     };
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
-    }
+    raise(hwnd);
     true
 }
 
@@ -83,7 +96,7 @@ unsafe fn chrome_windows() -> Vec<HWND> {
     windows
 }
 
-unsafe fn find_and_select() -> Result<bool> {
+unsafe fn find_and_select(wanted: impl Fn(&str) -> bool) -> Result<bool> {
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
     let mut value = VARIANT::default();
@@ -111,7 +124,7 @@ unsafe fn find_and_select() -> Result<bool> {
             let Ok(name) = (unsafe { tab.CurrentName() }) else {
                 continue;
             };
-            if !is_whatsapp_tab(&name.to_string()) {
+            if !wanted(&name.to_string()) {
                 continue;
             }
             let Ok(selection) = (unsafe {
@@ -134,30 +147,34 @@ unsafe fn find_and_select() -> Result<bool> {
 }
 
 unsafe fn is_chrome(hwnd: HWND) -> bool {
-    let mut pid = 0;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return false;
-    };
+    program_of(hwnd).is_some_and(|path| is_program(&path, "chrome.exe"))
+}
+
+/// Whether `path` leads to a program with this file name.
+pub fn is_program(path: &str, name: &str) -> bool {
+    path.rsplit('\\')
+        .next()
+        .is_some_and(|file| file.eq_ignore_ascii_case(name))
+}
+
+/// The full path of the program a window belongs to.
+pub fn program_of(hwnd: HWND) -> Option<String> {
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_FORMAT(0),
             PWSTR(path.as_mut_ptr()),
             &mut len,
-        )
-    };
-    let _ = unsafe { CloseHandle(process) };
-    result.is_ok()
-        && String::from_utf16_lossy(&path[..len as usize])
-            .rsplit('\\')
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("chrome.exe"))
+        );
+        let _ = CloseHandle(process);
+        result.ok()?;
+    }
+    Some(String::from_utf16_lossy(&path[..len as usize]))
 }
 
 #[cfg(test)]

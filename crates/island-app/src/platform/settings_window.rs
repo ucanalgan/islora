@@ -10,6 +10,7 @@ use crate::settings_view::{
     Action, Control, DISABLED_OPACITY, Focus, Look, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, Page,
     Rect, SettingsState, View, WINDOW_HEIGHT, WINDOW_WIDTH, view_scrolled,
 };
+use island_core::layout::LiquidLook;
 use island_core::presentation::MediaLayout;
 use island_core::settings::{SettingsTheme, WindowBounds};
 use island_core::{IslandStyle, Material, ProgressStyle, TaskLayout};
@@ -1964,12 +1965,24 @@ impl Canvas<'_> {
         if body > 0.0 {
             let fade = |color: [f32; 4]| [color[0], color[1], color[2], color[3] * body];
             let border = (outline.border[3] > 0.0).then(|| (fade(outline.border), scale));
+            let [red, green, blue, cover] = outline.fill;
             painting.shapes.push(ShapeRun {
                 bounds: shape_bounds,
                 radius,
-                fill: fade(outline.fill),
-                border,
+                fill: fade([red, green, blue, cover * (1.0 - outline.liquid)]),
+                border: None,
             });
+            if outline.liquid > 0.0 {
+                liquid_rows(painting, shape_bounds, radius, outline.liquid * body);
+            }
+            if border.is_some() {
+                painting.shapes.push(ShapeRun {
+                    bounds: shape_bounds,
+                    radius,
+                    fill: [0.0; 4],
+                    border,
+                });
+            }
         }
         if opacity <= 0.0 {
             return;
@@ -2220,6 +2233,8 @@ struct Outline {
     radius: f32,
     fill: [f32; 4],
     border: [f32; 4],
+    /// How much it is liquid glass: black at the top, clearing towards the bottom.
+    liquid: f32,
 }
 
 impl Outline {
@@ -2235,6 +2250,7 @@ impl Outline {
             radius: lerp(self.radius, other.radius, t),
             fill: lerp_color(self.fill, other.fill, t),
             border: lerp_color(self.border, other.border, t),
+            liquid: lerp(self.liquid, other.liquid, t),
         }
     }
 
@@ -2268,6 +2284,38 @@ impl Shape {
     }
 }
 
+/// Liquid glass as a picture of it: rows of ink that thin towards the bottom, where
+/// light gathers.
+fn liquid_rows(painting: &mut Painting<'_>, shape: Bounds, radius: f32, opacity: f32) {
+    let radius = radius.min(shape.height / 2.0);
+    let rows = shape.height.floor().max(1.0) as usize;
+    for row in 0..rows {
+        let y = row as f32 + 0.5;
+        // How far the round corners reach in at this height.
+        let up = (radius - y.min(shape.height - y)).max(0.0);
+        let inset = radius - (radius * radius - up * up).max(0.0).sqrt();
+        let deep = y / shape.height;
+        let clear = ((deep - 0.1) / 0.8).clamp(0.0, 1.0);
+        let ink = lerp(0.98, 0.12, clear * clear * (3.0 - 2.0 * clear));
+        let light = ((deep - 0.8) / 0.2).clamp(0.0, 1.0).powi(2);
+        for (tone, cover) in [(0.035, ink), (1.0, 0.3 * light)] {
+            if cover > 0.0 {
+                painting.shapes.push(ShapeRun {
+                    bounds: Bounds {
+                        x: shape.x + inset,
+                        y: shape.y + row as f32,
+                        width: shape.width - 2.0 * inset,
+                        height: 1.0,
+                    },
+                    radius: 0.0,
+                    fill: [tone, tone, tone, cover * opacity],
+                    border: None,
+                });
+            }
+        }
+    }
+}
+
 /// What the chosen look makes of every shape.
 struct Dress {
     top: f32,
@@ -2275,12 +2323,14 @@ struct Dress {
     notch: bool,
     fill: [f32; 4],
     border: [f32; 4],
+    liquid: f32,
 }
 
 impl Dress {
     fn new(state: &SettingsState) -> Self {
         let notch = state.style == IslandStyle::Notch;
-        let glass = state.material == Material::Glass;
+        let material = state.preview_material.unwrap_or(state.material);
+        let glass = material != Material::Black;
         Self {
             top: if notch { 0.0 } else { 12.0 },
             above: if notch { NOTCH_REACH } else { 0.0 },
@@ -2290,10 +2340,25 @@ impl Dress {
             } else {
                 [0.0, 0.0, 0.0, 1.0]
             },
-            border: if glass {
-                [1.0, 1.0, 1.0, 0.3]
+            border: match material {
+                Material::Black => [1.0, 1.0, 1.0, 0.0],
+                Material::Glass => [1.0, 1.0, 1.0, 0.3],
+                // A sample colour stands in until a cover brings its own.
+                Material::Liquid
+                    if state.liquid_look == LiquidLook::Vivid && state.album_artwork_color =>
+                {
+                    let [red, green, blue] = state
+                        .artwork_accent
+                        .unwrap_or([255, 159, 10])
+                        .map(|channel| f32::from(channel) / 255.0);
+                    [red, green, blue, 0.9]
+                }
+                Material::Liquid => [1.0, 1.0, 1.0, 0.6],
+            },
+            liquid: if material == Material::Liquid {
+                1.0
             } else {
-                [1.0, 1.0, 1.0, 0.0]
+                0.0
             },
         }
     }
@@ -2320,6 +2385,7 @@ impl Dress {
             radius,
             fill: self.fill,
             border: self.border,
+            liquid: self.liquid,
         };
         Shape {
             part,
@@ -2733,18 +2799,26 @@ mod screenshot_tests {
         assert_eq!((placed.width, placed.height), (1696, 984));
     }
 
+    /// Run it alone, as it changes the language of the whole process.
     #[test]
-    #[ignore]
+    #[ignore = "writes pictures"]
     fn render_readme_settings_screenshot() {
-        render_page_png(Page::Appearance, "settings.png");
-        render_page_png(Page::MusicPlayer, "settings_music.png");
+        use island_core::settings::Language;
+        for (language, folder) in [(Language::English, ""), (Language::Turkish, "tr/")] {
+            crate::i18n::set(language);
+            render_page_png(Page::Appearance, language, &format!("{folder}settings.png"));
+        }
+        crate::i18n::set(Language::English);
+        render_page_png(Page::MusicPlayer, Language::English, "settings_music.png");
     }
 
-    fn render_page_png(page: Page, filename: &str) {
+    fn render_page_png(page: Page, language: island_core::settings::Language, filename: &str) {
         let state = SettingsState {
             page,
             settings_theme: SettingsTheme::Dark,
-            material: Material::Glass,
+            material: Material::Liquid,
+            preview_material: None,
+            liquid_look: LiquidLook::Clear,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,
@@ -2768,9 +2842,9 @@ mod screenshot_tests {
             visible_idle: false,
             quick_timeout: 8,
             autostart: true,
-            language: island_core::settings::Language::English,
+            language,
             battery_saver: false,
-            monitor_label: "Primary Display".into(),
+            monitor_label: crate::i18n::tf(language, "Primary Display", "Ana ekran").into(),
             suppress_native_osd: false,
             native_osd_status: None,
             demo_running: false,
@@ -2837,12 +2911,13 @@ mod screenshot_tests {
         .expect("render settings screenshot");
     }
 
-    #[test]
-    fn music_preview_uses_effective_accent_or_white() {
-        let mut state = SettingsState {
+    fn music_state() -> SettingsState {
+        SettingsState {
             page: Page::MusicPlayer,
             settings_theme: SettingsTheme::Dark,
             material: Material::Black,
+            preview_material: None,
+            liquid_look: LiquidLook::Clear,
             preferences: PresentationPreferences::default(),
             style: IslandStyle::Island,
             layout: TaskLayout::Bubble,
@@ -2882,7 +2957,12 @@ mod screenshot_tests {
             config_status: None,
             update_check: true,
             update: island_core::update::UpdateStatus::Idle,
-        };
+        }
+    }
+
+    #[test]
+    fn music_preview_uses_effective_accent_or_white() {
+        let mut state = music_state();
 
         let white_bars: Vec<_> = music_marks(&state, false)
             .into_iter()
@@ -2909,5 +2989,28 @@ mod screenshot_tests {
             accented_bars,
             vec![Some([220, 60, 40]); WaveShape::FluidWave.geometry().count]
         );
+    }
+
+    #[test]
+    fn the_preview_shows_the_vivid_rim_only_where_the_island_has_one() {
+        let mut state = music_state();
+        let white = [1.0, 1.0, 1.0, 0.6];
+        state.material = Material::Liquid;
+        state.album_artwork_color = true;
+        assert_eq!(Dress::new(&state).border, white);
+        state.liquid_look = LiquidLook::Vivid;
+        assert_ne!(Dress::new(&state).border, white);
+        state.artwork_accent = Some([255, 0, 51]);
+        assert_eq!(Dress::new(&state).border, [1.0, 0.0, 0.2, 0.9]);
+        state.album_artwork_color = false;
+        assert_eq!(Dress::new(&state).border, white);
+        state.album_artwork_color = true;
+        for material in [Material::Black, Material::Glass] {
+            state.material = material;
+            let vivid = Dress::new(&state).border;
+            state.liquid_look = LiquidLook::Clear;
+            assert_eq!(Dress::new(&state).border, vivid);
+            state.liquid_look = LiquidLook::Vivid;
+        }
     }
 }

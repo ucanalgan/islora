@@ -1,13 +1,14 @@
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
 use crate::drop::DropView;
+use crate::i18n::t;
 use crate::layout::{ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout};
-use crate::media::{MediaSnapshot, PAUSED_LINGER_MS, TRACK_NOTICE_MS};
+use crate::media::{MediaSnapshot, PAUSED_LINGER_MS, TRACK_NOTICE_MS, TRACK_SETTLE_MS};
 use crate::qr::QrMatrix;
 use crate::quick_controls::QuickControls;
 use crate::schedule::{EVENT_LEAD_MS, Upcoming};
 use crate::shelf::{Shelf, ShelfView};
 use crate::timer::Timer;
-use crate::transfer::{DONE_MS, Direct, Stage, Transfer, WAIT_MS};
+use crate::transfer::{DONE_MS, Direct, NUDGE_MS, Stage, Transfer, WAIT_MS};
 
 /// How long the clock stays up after a peek with nothing else to show.
 pub const PEEK_MS: Millis = 3_000;
@@ -207,6 +208,9 @@ pub struct Island {
     presets: [u64; TIMER_PRESETS.len()],
     /// Whether a new track is announced, which the user can turn off.
     announces_tracks: bool,
+    last_track: Option<LastTrack>,
+    /// When the player had nothing to show any more.
+    media_left_at: Option<Millis>,
     /// Whether the compact clock pill stays visible when nothing else is active.
     visible_idle: bool,
     /// Files being dragged over the island right now.
@@ -214,12 +218,23 @@ pub struct Island {
     panel: Option<Panel>,
     shelf: Shelf,
     transfer: Option<Transfer>,
+    transfer_timed_out: bool,
     progress_style: ProgressStyle,
     task_layout: TaskLayout,
     /// What the last frame put in the bubble and beside the activity in the
     /// pill, which a click there opens.
     bubble_kind: Option<Kind>,
     companion_kind: Option<Kind>,
+}
+
+/// The track the player reported last. It outlives the media activity, as some
+/// players report nothing at all for a moment between two tracks.
+#[derive(Clone, Debug)]
+struct LastTrack {
+    title: String,
+    artist: String,
+    /// When it took over from another one, until that has been dealt with.
+    new_since: Option<Millis>,
 }
 
 /// Volume or brightness as a ring in the bubble, while a view stays open.
@@ -447,15 +462,63 @@ impl Island {
         self.panel = None;
         self.home = false;
         self.transfer = Some(transfer);
+        self.transfer_timed_out = false;
         self.expanded = true;
         self.focused = Some(Kind::Transfer);
         self.collapse_at = None;
     }
 
+    pub fn transfer_listed(
+        &mut self,
+        now: Millis,
+        name: String,
+        summary: String,
+        total: u64,
+        count: usize,
+    ) {
+        if let Some(transfer) = &mut self.transfer {
+            transfer.name = name;
+            transfer.summary = summary;
+            transfer.total = total;
+            transfer.count = count;
+            if transfer.stage == Stage::Preparing {
+                transfer.stage = Stage::Waiting {
+                    until: now + WAIT_MS,
+                };
+                transfer.nudge_at = Some(now + NUDGE_MS);
+            }
+        }
+    }
+
+    pub fn transfer_new_code(&mut self, now: Millis, code: QrMatrix, network: String) {
+        if let Some(transfer) = &mut self.transfer
+            && matches!(transfer.stage, Stage::Waiting { .. })
+        {
+            transfer.code = std::sync::Arc::new(code);
+            transfer.network = network;
+            transfer.direct = None;
+            transfer.offline = false;
+            transfer.warning = None;
+            transfer.stage = Stage::Waiting {
+                until: now + WAIT_MS,
+            };
+            transfer.nudge_at = Some(now + NUDGE_MS);
+        }
+    }
+
+    pub fn transfer_total(&mut self, total: u64) {
+        if let Some(transfer) = &mut self.transfer {
+            transfer.total = total;
+        }
+    }
+
     /// How much has gone so far, in bytes.
     pub fn transfer_progress(&mut self, sent: u64) {
         if let Some(transfer) = &mut self.transfer
-            && !matches!(transfer.stage, Stage::Done { .. })
+            && matches!(
+                transfer.stage,
+                Stage::Waiting { .. } | Stage::Sending { .. }
+            )
         {
             transfer.stage = Stage::Sending { sent };
         }
@@ -471,7 +534,13 @@ impl Island {
 
     /// The network is up: a code to join it, and the download code that
     /// works on it once the phone is there.
-    pub fn transfer_direct_ready(&mut self, join: QrMatrix, network: String, download: QrMatrix) {
+    pub fn transfer_direct_ready(
+        &mut self,
+        now: Millis,
+        join: QrMatrix,
+        network: String,
+        download: QrMatrix,
+    ) {
         if let Some(transfer) = &mut self.transfer {
             transfer.direct = Some(Direct::Ready {
                 code: std::sync::Arc::new(join),
@@ -479,6 +548,12 @@ impl Island {
             });
             transfer.code = std::sync::Arc::new(download);
             transfer.network = network;
+            // The first code may be about to expire.
+            if matches!(transfer.stage, Stage::Waiting { .. }) {
+                transfer.stage = Stage::Waiting {
+                    until: now + WAIT_MS,
+                };
+            }
         }
     }
 
@@ -520,6 +595,16 @@ impl Island {
         }
     }
 
+    /// Whether the open view shows the warning, and not something in its place.
+    pub fn transfer_warns(&self) -> bool {
+        self.transfer.as_ref().is_some_and(|transfer| {
+            transfer.warning.is_some()
+                && matches!(transfer.stage, Stage::Waiting { .. })
+                && !transfer.offline
+                && transfer.direct != Some(Direct::Preparing)
+        })
+    }
+
     /// Windows' Mobile Hotspot is on: the files are served there instead, for
     /// a phone that is already on it.
     pub fn transfer_hotspot(&mut self, download: QrMatrix, network: String) {
@@ -539,11 +624,14 @@ impl Island {
             .is_some_and(|transfer| transfer.direct.is_some())
     }
 
-    /// The phone stopped before it had everything. The code waits again.
-    pub fn transfer_broke_off(&mut self, now: Millis) {
+    pub fn transfer_paused(&mut self, now: Millis, finished: usize) {
         if let Some(transfer) = &mut self.transfer
-            && matches!(transfer.stage, Stage::Sending { .. })
+            && matches!(
+                transfer.stage,
+                Stage::Waiting { .. } | Stage::Sending { .. }
+            )
         {
+            transfer.finished = transfer.finished.max(finished).min(transfer.count);
             transfer.stage = Stage::Waiting {
                 until: now + WAIT_MS,
             };
@@ -551,18 +639,24 @@ impl Island {
     }
 
     pub fn transfer_done(&mut self, now: Millis) {
+        self.transfer_timed_out = false;
         if let Some(transfer) = &mut self.transfer {
             transfer.stage = Stage::Done { at: now };
         }
     }
 
     pub fn cancel_transfer(&mut self) {
+        self.transfer_timed_out = false;
         if self.transfer.take().is_some() {
             self.remove(Kind::Transfer);
             if self.focused == Some(Kind::Transfer) {
                 self.close_expanded();
             }
         }
+    }
+
+    pub fn take_transfer_timeout(&mut self) -> bool {
+        std::mem::take(&mut self.transfer_timed_out)
     }
 
     pub fn transfer_stage(&self) -> Option<Stage> {
@@ -691,7 +785,19 @@ impl Island {
         self.activities.iter().any(|activity| activity.kind == kind)
     }
 
+    /// The player shows nothing. That may only be the gap between two tracks, so
+    /// unlike `remove` this keeps in mind what played.
+    pub fn remove_media(&mut self, now: Millis) {
+        let last_track = self.last_track.take();
+        self.remove(Kind::Media);
+        self.last_track = last_track;
+        self.media_left_at.get_or_insert(now);
+    }
+
     pub fn remove(&mut self, kind: Kind) {
+        if kind == Kind::Media {
+            self.last_track = None;
+        }
         self.activities.retain(|a| a.kind != kind);
         self.held.retain(|(held, _)| *held != kind);
         self.pending_chimes.retain(|pending| *pending != kind);
@@ -721,13 +827,40 @@ impl Island {
 
     /// Announces a new track for a moment. Players often report the text first
     /// and the image a little later, which then joins the notice already up.
+    /// Some also report the new track as paused or without its details at first,
+    /// so it can still become news for a while after it came.
     fn announce_track(&mut self, snapshot: &MediaSnapshot, now: Millis) {
-        let before = self
-            .activities
-            .iter()
-            .find(|a| a.kind == Kind::Media)
-            .and_then(|a| a.media.as_ref());
-        let new_track = before.is_some_and(|before| !before.is_same_track(snapshot));
+        let left_at = self.media_left_at.take();
+        if left_at.is_some_and(|at| now.saturating_sub(at) > TRACK_SETTLE_MS) {
+            self.last_track = None;
+        }
+        let known = self.last_track.as_mut().is_some_and(|last| {
+            // An artist that was still missing makes no other track of it.
+            if last.title == snapshot.title && last.artist.is_empty() {
+                last.artist = snapshot.artist.clone();
+            }
+            last.title == snapshot.title && last.artist == snapshot.artist
+        });
+        if !known {
+            // The first track is what the user just started, and no news. In an
+            // open view the user sees the new one come.
+            let news = self.last_track.is_some() && self.announces_tracks && !self.is_open();
+            let new_since = news.then_some(now);
+            self.last_track = Some(LastTrack {
+                title: snapshot.title.clone(),
+                artist: snapshot.artist.clone(),
+                new_since,
+            });
+        }
+        // Only songs: the next video in a browser is no news.
+        if !snapshot.playing || !snapshot.is_music {
+            return;
+        }
+        let new_track = self
+            .last_track
+            .as_mut()
+            .and_then(|last| last.new_since.take())
+            .is_some_and(|since| now.saturating_sub(since) <= TRACK_SETTLE_MS);
         let up = self
             .activities
             .iter()
@@ -735,9 +868,7 @@ impl Island {
         let expires_at = up
             .and_then(|notice| notice.expires_at)
             .unwrap_or(now + TRACK_NOTICE_MS);
-        // Only songs: the next video in a browser is no news.
-        let news = (new_track || up.is_some()) && snapshot.playing && snapshot.is_music;
-        if news && self.announces_tracks && !self.is_open() {
+        if (new_track || up.is_some()) && self.announces_tracks && !self.is_open() {
             self.upsert(snapshot.track_notice(expires_at));
         }
     }
@@ -1288,10 +1419,11 @@ impl Island {
             let (over, finished) = match transfer.stage {
                 Stage::Waiting { until } => (until <= now, false),
                 Stage::Done { at } => (at + DONE_MS <= now, true),
-                Stage::Sending { .. } => (false, false),
+                Stage::Preparing | Stage::Sending { .. } => (false, false),
             };
             if over {
                 self.transfer = None;
+                self.transfer_timed_out = !finished;
                 if finished || self.focused == Some(Kind::Transfer) {
                     self.close_expanded();
                 }
@@ -1305,8 +1437,8 @@ impl Island {
         if self.timer.is_some_and(|timer| timer.is_finished(now)) {
             self.timer = None;
             self.upsert(Activity {
-                title: "Süre doldu".into(),
-                detail: "Zamanlayıcı bitti".into(),
+                title: t("Time's up", "Süre doldu").into(),
+                detail: t("The timer has ended", "Zamanlayıcı bitti").into(),
                 expires_at: Some(now + TIMER_DONE_MS),
                 icon: Some(Icon::Timer),
                 ..Activity::new(Kind::TimerFinished)
@@ -1330,8 +1462,8 @@ impl Island {
                 .unwrap_or_default();
             // No sound here, as the Clock app rings by itself.
             self.upsert(Activity {
-                title: "Süre doldu".into(),
-                detail: format!("Saat uygulaması · {name}"),
+                title: t("Time's up", "Süre doldu").into(),
+                detail: format!("{} · {name}", t("Clock app", "Saat uygulaması")),
                 expires_at: Some(now + CLOCK_TIMER_DONE_MS),
                 icon: Some(Icon::Timer),
                 ..Activity::new(Kind::ClockTimerFinished)
@@ -1350,9 +1482,9 @@ impl Island {
 
         match self.camera.clone() {
             Some(app) => self.upsert(Activity {
-                leading: "Kamera".into(),
+                leading: t("Camera", "Kamera").into(),
                 trailing: app.clone(),
-                title: "Kamera açık".into(),
+                title: t("Camera on", "Kamera açık").into(),
                 detail: app,
                 icon: Some(Icon::Camera),
                 badge: Some(Bubble::Symbol(Icon::Camera)),
@@ -1364,8 +1496,8 @@ impl Island {
         if self.focus.is_some_and(|focus| focus.is_finished(now)) {
             self.focus = None;
             self.upsert(Activity {
-                title: "Odak bitti".into(),
-                detail: "Odak oturumu tamamlandı".into(),
+                title: t("Focus ended", "Odak bitti").into(),
+                detail: t("Focus session completed", "Odak oturumu tamamlandı").into(),
                 expires_at: Some(now + TIMER_DONE_MS),
                 icon: Some(Icon::Focus),
                 ..Activity::new(Kind::FocusFinished)
@@ -1375,10 +1507,10 @@ impl Island {
         match self.focus {
             Some(focus) => self.upsert(focus.focus_activity(now, self.focus_break)),
             None if self.focus_open => self.upsert(Activity {
-                leading: "Odak".into(),
-                trailing: "Açık".into(),
-                title: "Odak".into(),
-                detail: "Açık".into(),
+                leading: t("Focus", "Odak").into(),
+                trailing: t("On", "Açık").into(),
+                title: t("Focus", "Odak").into(),
+                detail: t("On", "Açık").into(),
                 icon: Some(Icon::Focus),
                 timer: Some(TimerView {
                     running: true,
@@ -3287,6 +3419,85 @@ mod tests {
         );
     }
 
+    /// Steps after a first song: a report, or `None` while there is no media.
+    fn announced_after(steps: &[(Millis, Option<MediaSnapshot>)]) -> bool {
+        let mut island = Island::new();
+        island.upsert_media(track("Bir", true), 0);
+        island.frame(0);
+        steps.iter().any(|(at, step)| {
+            match step {
+                Some(snapshot) => island.upsert_media(snapshot.clone(), *at),
+                None => island.remove_media(*at),
+            }
+            shown(&island.frame(*at)) == Some(Kind::NowPlaying)
+        })
+    }
+
+    #[test]
+    fn a_track_that_starts_paused_is_announced_once_it_plays() {
+        let steps = |plays_at| {
+            [
+                (1_000, Some(track("İki", false))),
+                (plays_at, Some(track("İki", true))),
+            ]
+        };
+        assert!(announced_after(&steps(1_300)));
+        // Resumed by the user much later, who knows what is playing.
+        assert!(!announced_after(&steps(1_001 + TRACK_SETTLE_MS)));
+    }
+
+    #[test]
+    fn a_track_after_a_moment_without_media_is_announced() {
+        let steps = |title, back_at| {
+            [
+                (1_000, None),
+                (1_100, None),
+                (back_at, Some(track(title, true))),
+            ]
+        };
+        assert!(announced_after(&steps("İki", 1_300)));
+        assert!(!announced_after(&steps("Bir", 1_300)));
+        assert!(!announced_after(&steps("İki", 1_001 + TRACK_SETTLE_MS)));
+    }
+
+    #[test]
+    fn a_track_known_as_a_song_only_later_is_announced() {
+        let unclear = MediaSnapshot {
+            is_music: false,
+            ..track("İki", true)
+        };
+        assert!(announced_after(&[
+            (1_000, Some(unclear)),
+            (1_300, Some(track("İki", true))),
+        ]));
+    }
+
+    #[test]
+    fn a_track_that_came_with_the_view_open_is_not_announced_after_it() {
+        for playing in [true, false] {
+            let mut island = Island::new();
+            island.upsert_media(track("Bir", true), 0);
+            island.click(0);
+            island.upsert_media(track("İki", playing), 500);
+            island.click(600);
+            island.upsert_media(track("İki", true), 700);
+            assert_eq!(shown(&island.frame(700)), Some(Kind::Media));
+        }
+    }
+
+    #[test]
+    fn a_late_artist_does_not_make_the_first_track_news() {
+        let mut island = Island::new();
+        let unnamed = MediaSnapshot {
+            artist: String::new(),
+            is_music: false,
+            ..track("Bir", true)
+        };
+        island.upsert_media(unnamed, 0);
+        island.upsert_media(track("Bir", true), 300);
+        assert_eq!(shown(&island.frame(300)), Some(Kind::Media));
+    }
+
     #[test]
     fn track_notices_can_be_turned_off() {
         let mut island = Island::new();
@@ -3391,16 +3602,18 @@ mod tests {
         DropView {
             header: "a.jpg · 1 KB".into(),
             hovered: None,
-            phone_refusal: None,
             convert_refusal: None,
         }
     }
 
     fn transfer() -> Transfer {
         Transfer {
+            lang: crate::settings::Language::Turkish,
             name: "a.jpg".into(),
             summary: "a.jpg · 1 KB".into(),
             total: 1000,
+            count: 1,
+            finished: 0,
             code: std::sync::Arc::new(
                 crate::qr::QrMatrix::encode("http://10.0.0.2:5000/x").expect("fits"),
             ),
@@ -3489,6 +3702,7 @@ mod tests {
         };
         assert_eq!(view(&mut island), Some(Direct::Preparing));
         island.transfer_direct_ready(
+            0,
             code("WIFI:T:WPA;S:Islora-K4FX;P:x;;"),
             "Islora-K4FX".into(),
             code("http://192.168.137.1:5000/t"),
@@ -3645,6 +3859,38 @@ mod tests {
     }
 
     #[test]
+    fn a_warning_counts_as_shown_only_where_it_is_drawn() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        assert!(!island.transfer_warns());
+        island.transfer_warning(Some("blocked".into()));
+        assert!(island.transfer_warns());
+        island.transfer_offline(true);
+        assert!(!island.transfer_warns());
+        island.transfer_offline(false);
+        island.transfer_direct_preparing();
+        island.transfer_warning(Some("blocked".into()));
+        assert!(!island.transfer_warns());
+        island.transfer_direct_failed();
+        assert!(island.transfer_warns());
+        island.transfer_progress(1);
+        assert!(!island.transfer_warns());
+    }
+
+    #[test]
+    fn the_transfer_uses_the_total_after_opening_the_files() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        island.transfer_total(2000);
+        island.transfer_progress(500);
+        let view = island.frame(0).activity.unwrap().transfer.unwrap();
+        assert!(matches!(
+            view.shown,
+            crate::transfer::Shown::Sending { permille: 250, .. }
+        ));
+    }
+
+    #[test]
     fn an_unanswered_code_gives_up() {
         let mut island = Island::new();
         island.start_transfer(transfer());
@@ -3657,13 +3903,194 @@ mod tests {
         let mut island = Island::new();
         island.start_transfer(transfer());
         island.transfer_progress(100);
-        island.transfer_broke_off(60_000);
+        island.transfer_paused(60_000, 0);
         assert_eq!(
             island.transfer_stage(),
             Some(Stage::Waiting {
                 until: 60_000 + WAIT_MS
             })
         );
+    }
+
+    #[test]
+    fn preparing_keeps_the_view_open_and_never_expires() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            stage: Stage::Preparing,
+            ..transfer()
+        });
+        island.transfer_progress(100);
+        island.transfer_paused(0, 1);
+        island.set_hovered(true, 0);
+        island.set_hovered(false, 100);
+        let frame = island.frame(WAIT_MS * 2);
+        assert_eq!(frame.presentation, Presentation::Expanded);
+        assert_eq!(shown(&frame), Some(Kind::Transfer));
+        assert_eq!(frame.wake_at, None);
+        assert_eq!(island.transfer_stage(), Some(Stage::Preparing));
+        assert!(!island.take_transfer_timeout());
+
+        island.click(WAIT_MS * 2);
+        let frame = island.frame(WAIT_MS * 2);
+        assert_eq!(frame.presentation, Presentation::Compact);
+        assert_eq!(shown(&frame), Some(Kind::Transfer));
+    }
+
+    #[test]
+    fn listed_files_start_the_wait_and_the_suggestion_clock() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            stage: Stage::Preparing,
+            ..transfer()
+        });
+        let now = WAIT_MS * 2;
+        island.transfer_listed(now, "3 files".into(), "3 files, 2 KB".into(), 2000, 3);
+        let listed = island.transfer.as_ref().expect("transfer");
+        assert_eq!(listed.name, "3 files");
+        assert_eq!(listed.summary, "3 files, 2 KB");
+        assert_eq!(listed.total, 2000);
+        assert_eq!(listed.count, 3);
+        assert_eq!(
+            listed.stage,
+            Stage::Waiting {
+                until: now + WAIT_MS
+            }
+        );
+        assert_eq!(listed.nudge_at, Some(now + NUDGE_MS));
+    }
+
+    #[test]
+    fn pausing_between_files_keeps_the_highest_finished_count() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            count: 3,
+            ..transfer()
+        });
+        island.transfer_progress(100);
+        for (now, reported, expected) in [(10, 2, 2), (20, 1, 2), (30, 8, 3)] {
+            island.transfer_paused(now, reported);
+            let paused = island.transfer.as_ref().expect("transfer");
+            assert_eq!(paused.count, 3);
+            assert_eq!(paused.finished, expected);
+            assert_eq!(
+                paused.stage,
+                Stage::Waiting {
+                    until: now + WAIT_MS
+                }
+            );
+        }
+        island.transfer_done(40);
+        island.transfer_progress(50);
+        island.transfer_paused(50, 0);
+        assert_eq!(island.transfer_stage(), Some(Stage::Done { at: 40 }));
+    }
+
+    #[test]
+    fn a_new_code_keeps_a_closed_view_closed() {
+        let mut island = Island::new();
+        island.start_transfer(Transfer {
+            count: 3,
+            finished: 1,
+            direct: Some(Direct::Preparing),
+            offline: true,
+            warning: Some("A warning".into()),
+            ..transfer()
+        });
+        island.click(0);
+        let download = QrMatrix::encode("http://10.0.1.2:5000/x").expect("fits");
+        island.transfer_new_code(100, download.clone(), "New network".into());
+        let frame = island.frame(100);
+        assert_eq!(frame.presentation, Presentation::Compact);
+        let view = frame.activity.and_then(|a| a.transfer).expect("view");
+        assert_eq!(view.code.as_ref(), &download);
+        assert_eq!(view.network, "New network");
+        assert_eq!(view.direct, None);
+        assert_eq!(view.warning, None);
+        assert!(!view.offline);
+        assert_eq!(
+            island.transfer_stage(),
+            Some(Stage::Waiting {
+                until: 100 + WAIT_MS
+            })
+        );
+        let waiting = island.transfer.as_ref().expect("transfer");
+        assert_eq!(waiting.nudge_at, Some(100 + NUDGE_MS));
+        assert_eq!(waiting.finished, 1);
+    }
+
+    #[test]
+    fn a_new_code_only_changes_a_waiting_send() {
+        for stage in [
+            Stage::Preparing,
+            Stage::Sending { sent: 100 },
+            Stage::Done { at: 0 },
+        ] {
+            let mut island = Island::new();
+            let original = Transfer {
+                stage,
+                ..transfer()
+            };
+            island.start_transfer(original.clone());
+            island.transfer_new_code(
+                100,
+                QrMatrix::encode("http://10.0.1.2:5000/x").expect("fits"),
+                "New network".into(),
+            );
+            assert_eq!(island.transfer.as_ref(), Some(&original));
+        }
+    }
+
+    #[test]
+    fn the_own_network_gets_a_full_wait_when_ready() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        island.transfer_direct_preparing();
+        let now = WAIT_MS - 1;
+        island.transfer_direct_ready(
+            now,
+            QrMatrix::encode("WIFI:T:WPA;S:Islora-K4FX;P:x;;").expect("fits"),
+            "Islora-K4FX".into(),
+            QrMatrix::encode("http://192.168.137.1:5000/t").expect("fits"),
+        );
+        assert_eq!(island.frame(WAIT_MS).presentation, Presentation::Expanded);
+        assert_eq!(
+            island.transfer_stage(),
+            Some(Stage::Waiting {
+                until: now + WAIT_MS
+            })
+        );
+    }
+
+    #[test]
+    fn a_waiting_timeout_is_reported_once() {
+        let mut island = Island::new();
+        island.start_transfer(transfer());
+        island.frame(WAIT_MS - 1);
+        assert!(!island.take_transfer_timeout());
+        island.frame(WAIT_MS);
+        assert!(island.take_transfer_timeout());
+        island.frame(WAIT_MS + 1);
+        assert!(!island.take_transfer_timeout());
+    }
+
+    #[test]
+    fn stopping_finishing_or_starting_clears_a_pending_timeout() {
+        let mut island = Island::new();
+        for clear in [
+            Island::cancel_transfer,
+            |island: &mut Island| island.transfer_done(WAIT_MS),
+            |island: &mut Island| island.start_transfer(transfer()),
+        ] {
+            island.start_transfer(transfer());
+            island.frame(WAIT_MS);
+            clear(&mut island);
+            assert!(!island.take_transfer_timeout());
+        }
+
+        island.start_transfer(transfer());
+        island.transfer_done(0);
+        island.frame(DONE_MS);
+        assert!(!island.take_transfer_timeout());
     }
 
     #[test]

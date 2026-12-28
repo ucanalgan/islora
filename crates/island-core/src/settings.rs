@@ -1,8 +1,8 @@
 //! Typed feature preferences. `None` means no valid explicit override.
 use crate::config;
 use crate::layout::{
-    IslandStyle, Material, ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout, WavePattern,
-    WaveShape, WaveStyle,
+    IslandStyle, LiquidLook, Material, ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout,
+    WavePattern, WaveShape, WaveStyle,
 };
 use crate::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 use crate::update::Version;
@@ -174,6 +174,7 @@ impl Language {
 pub struct Appearance {
     pub island_style: Option<IslandStyle>,
     pub material: Option<Material>,
+    pub liquid_look: Option<LiquidLook>,
     pub reduced_motion: Option<bool>,
     pub visible_idle: Option<bool>,
     pub settings_theme: Option<SettingsTheme>,
@@ -258,6 +259,7 @@ fn list(text: &str, key: &str) -> Option<Vec<String>> {
 }
 impl Settings {
     pub fn read(text: &str) -> Self {
+        let liquid_look = config::read_value(text, "liquid_look");
         let settings_theme = config::read_value(text, "settings_theme");
         let indicator = config::read_value(text, "indicator_style");
         let media = config::read_value(text, "media_layout");
@@ -270,6 +272,9 @@ impl Settings {
             appearance: Appearance {
                 island_style: config::read_island_style(text),
                 material: config::read_material(text),
+                liquid_look: LiquidLook::ALL
+                    .into_iter()
+                    .find(|v| liquid_look.as_deref() == Some(v.setting())),
                 reduced_motion: boolean(text, "reduced_motion"),
                 visible_idle: boolean(text, "visible_idle"),
                 settings_theme: SettingsTheme::ALL
@@ -359,6 +364,9 @@ impl Settings {
 impl Appearance {
     pub fn island_style(&self) -> IslandStyle {
         self.island_style.unwrap_or_default()
+    }
+    pub fn liquid_look(&self) -> LiquidLook {
+        self.liquid_look.unwrap_or_default()
     }
     pub fn material(&self) -> Material {
         self.material.unwrap_or_default()
@@ -518,7 +526,7 @@ impl Settings {
     }
     pub fn material(&self, context: RuntimeContext) -> Effective<Material> {
         let chosen = self.appearance.material.unwrap_or_default();
-        let constraint = if chosen != Material::Glass {
+        let constraint = if chosen == Material::Black {
             None
         } else if context.energy_saver {
             Some(Constraint::EnergySaver)
@@ -560,7 +568,13 @@ impl Feature {
     ];
     pub fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Appearance => &["island_style", "material", "reduced_motion", "visible_idle"],
+            Self::Appearance => &[
+                "island_style",
+                "material",
+                "liquid_look",
+                "reduced_motion",
+                "visible_idle",
+            ],
             Self::SystemIndicators => &["indicator_style", "suppress_native_osd", "notices_off"],
             Self::MusicPlayer => &[
                 "media_layout",
@@ -825,6 +839,87 @@ unknown = \"keep\"
             PresentationPreferences::default()
         );
     }
+    #[test]
+    fn black_is_the_default_material() {
+        assert_eq!(Material::default(), Material::Black);
+        let settings = Settings::read("");
+        assert_eq!(
+            settings.material(RuntimeContext::default()),
+            Effective {
+                value: Material::Black,
+                constraint: None,
+            }
+        );
+    }
+
+    #[test]
+    fn liquid_material_is_temporarily_constrained() {
+        let settings = Settings::read("material = \"liquid\"");
+        for (context, value, constraint) in [
+            (RuntimeContext::default(), Material::Liquid, None),
+            (
+                RuntimeContext {
+                    energy_saver: true,
+                    ..Default::default()
+                },
+                Material::Black,
+                Some(Constraint::EnergySaver),
+            ),
+            (
+                RuntimeContext {
+                    transparency_disabled: true,
+                    ..Default::default()
+                },
+                Material::Black,
+                Some(Constraint::TransparencyDisabled),
+            ),
+        ] {
+            assert_eq!(settings.material(context), Effective { value, constraint });
+            assert_eq!(settings.appearance.material, Some(Material::Liquid));
+        }
+    }
+
+    #[test]
+    fn liquid_look_reads_choices_and_defaults_to_clear() {
+        for (line, stored) in [
+            ("", None),
+            ("liquid_look = \"future\"\n", None),
+            ("liquid_look = \"clear\"\n", Some(LiquidLook::Clear)),
+            ("liquid_look = \"vivid\"\n", Some(LiquidLook::Vivid)),
+        ] {
+            let text = format!("{line}material = \"liquid\"\nsound_wave = \"off\"\n");
+            let settings = Settings::read(&text);
+            assert_eq!(settings.appearance.liquid_look, stored);
+            assert_eq!(
+                settings.appearance.liquid_look(),
+                stored.unwrap_or(LiquidLook::Clear)
+            );
+            assert_eq!(settings.appearance.material(), Material::Liquid);
+            assert!(!settings.music.sound_wave());
+        }
+    }
+
+    #[test]
+    fn appearance_and_full_reset_clear_liquid_look() {
+        let text = "liquid_look = \"vivid\"\nmaterial = \"liquid\"\n";
+        for reset in [reset_feature(text, Feature::Appearance), reset_all(text)] {
+            assert!(!config::contains_setting(&reset, "liquid_look"));
+            assert_eq!(
+                Settings::read(&reset).appearance.liquid_look(),
+                LiquidLook::Clear
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_reset_restores_black() {
+        let text = reset_feature("material = \"liquid\"\n", Feature::Appearance);
+        assert!(!config::contains_setting(&text, "material"));
+        let settings = Settings::read(&text);
+        assert_eq!(settings.appearance.material, None);
+        assert_eq!(settings.appearance.material(), Material::Black);
+    }
+
     #[test]
     fn constraints_do_not_change_preferences() {
         let settings = Settings::read("sound_wave = \"on\"\nmaterial = \"glass\"");

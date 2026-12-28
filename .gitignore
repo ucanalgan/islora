@@ -14,3 +14,6 @@ docs/PLAN.md
 
 # Scratch files: review copies, specs, diffs, probe scripts, logs.
 scratchpad/
+
+# Design notes and plans stay outside the repository.
+docs/superpowers/

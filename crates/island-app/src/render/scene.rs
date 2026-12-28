@@ -4,6 +4,7 @@
 use island_core::presentation::{IndicatorStyle, MediaLayout, PresentationPreferences};
 use std::sync::Arc;
 
+use crate::app::DropButton;
 use crate::i18n::{self, t, tf};
 use island_core::MediaSnapshot;
 use island_core::convert::Target;
@@ -12,13 +13,15 @@ use island_core::drop::{
     TRANSFER_CODE, TRANSFER_DIRECT, TRANSFER_STOP, TRANSFER_TEXT_LEFT, Zone, remove_button,
     thumbnail, tile_name,
 };
+use island_core::layout::LiquidLook;
 use island_core::layout::{
-    COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, EVENT_HIDE_HEIGHT, EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE,
-    HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y, MODE_TAB_HEIGHT, MODE_TAB_Y, Material,
-    MediaButton, PRESET_HEIGHT, PRESET_WIDTH, PRESET_Y, PROGRESS_HEIGHT, PROGRESS_WIDTH,
-    PROGRESS_X, PROGRESS_Y, QUICK_SHORTCUT, SETTINGS_SHORTCUT_SIZE, SETTINGS_SHORTCUT_X,
-    SETTINGS_SHORTCUT_Y, STRIP_HEIGHT, StartMode, TIMER_BUTTON_SIZE, TIMER_PRESETS,
-    TIMER_RING_RADIUS, TIMER_RING_WIDTH, TIMER_RING_X, TIMER_RING_Y, TimerButton, preset_center_x,
+    COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, COVER_SIZE, COVER_X, COVER_Y, EVENT_HIDE_HEIGHT,
+    EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE, HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y,
+    MODE_TAB_HEIGHT, MODE_TAB_Y, Material, MediaButton, PRESET_HEIGHT, PRESET_WIDTH, PRESET_Y,
+    PROGRESS_HEIGHT, PROGRESS_WIDTH, PROGRESS_X, PROGRESS_Y, QUICK_SHORTCUT,
+    SETTINGS_SHORTCUT_SIZE, SETTINGS_SHORTCUT_X, SETTINGS_SHORTCUT_Y, STRIP_HEIGHT, StartMode,
+    TIMER_BUTTON_SIZE, TIMER_PRESETS, TIMER_RING_RADIUS, TIMER_RING_WIDTH, TIMER_RING_X,
+    TIMER_RING_Y, TimerButton, preset_center_x,
 };
 use island_core::media::{RepeatMode, Sides, format_time};
 use island_core::quick_controls::{
@@ -34,9 +37,10 @@ use island_core::{
     Presentation, ProgressStyle, TimerView,
 };
 
+use super::icons::Symbol;
 use super::text::{
-    Align, BarRun, Bounds, CodeRun, Font, ImageRun, OutlineRun, Painting, RingRun, ShapeRun,
-    TextRun,
+    Align, BarRun, Bounds, CodeRun, DropKind, DropRun, Font, ImageRun, OutlineRun, Painting,
+    RingRun, ShapeRun, SymbolRun, TextRun, liquid_line,
 };
 
 const ICON_NOTE: &str = "\u{E8D6}";
@@ -60,6 +64,15 @@ const ICON_FOLDER: &str = "\u{E8B7}";
 const ICON_CLOSE: &str = "\u{E8BB}";
 const ICON_BACK: &str = "\u{E76B}";
 const ICON_FORWARD: &str = "\u{E76C}";
+
+const TIMER_DROP_Y: f32 = 78.0;
+const PRESSED_SCALE: f32 = 0.9;
+
+const VIVID_BLUE: [u8; 3] = [64, 156, 255];
+const VIVID_VIOLET: [u8; 3] = [182, 120, 255];
+const VIVID_YELLOW: [u8; 3] = [255, 204, 64];
+const VIVID_RED: [u8; 3] = [255, 92, 86];
+const VIVID_AMBER: [u8; 3] = [255, 159, 10];
 
 const SHELF_COLOR: [f32; 3] = [0.33, 0.58, 1.0];
 const PHONE_COLOR: [f32; 3] = [0.25, 0.82, 0.48];
@@ -121,6 +134,61 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Cpu => "\u{E950}",
         Icon::Memory => "\u{E964}",
     }
+}
+
+fn symbol_for_glyph(glyph: &str) -> Option<Symbol> {
+    Some(match glyph {
+        ICON_PLAY => Symbol::Play,
+        ICON_PAUSE => Symbol::Pause,
+        ICON_PREVIOUS => Symbol::Previous,
+        ICON_NEXT => Symbol::Next,
+        ICON_SHUFFLE => Symbol::Shuffle,
+        ICON_REPEAT_ALL => Symbol::Repeat,
+        ICON_CANCEL | ICON_CLOSE => Symbol::Close,
+        "\u{E701}" => Symbol::Wifi,
+        "\u{E702}" => Symbol::Bluetooth,
+        "\u{E767}" => Symbol::Volume,
+        "\u{E74F}" => Symbol::Muted,
+        "\u{E706}" => Symbol::Brightness,
+        ICON_STOPWATCH => Symbol::Timer,
+        "\u{E787}" => Symbol::Calendar,
+        "\u{E72E}" => Symbol::Locked,
+        "\u{E785}" => Symbol::Unlocked,
+        ICON_SETTINGS => Symbol::Settings,
+        "\u{E722}" => Symbol::Camera,
+        "\u{E720}" => Symbol::Microphone,
+        "\u{E83F}" => Symbol::Battery,
+        ICON_NOTE => Symbol::Music,
+        _ => return None,
+    })
+}
+
+fn use_filled_icons(painting: &mut Painting<'_>) {
+    let symbols = &mut painting.symbols;
+    let mut keep = |run: &TextRun<'_>, color| {
+        if matches!(run.font, Font::Icons)
+            && let Some(symbol) = symbol_for_glyph(run.text)
+        {
+            // Leave room for the padding in the symbol's view box.
+            let size = run.size * 1.15;
+            symbols.push(SymbolRun {
+                symbol,
+                bounds: Bounds {
+                    x: run.bounds.x + (run.bounds.width - size) / 2.0,
+                    y: run.bounds.y + (run.bounds.height - size) / 2.0,
+                    width: size,
+                    height: size,
+                },
+                color: with_alpha(color, run.opacity),
+                dipped: None,
+            });
+            false
+        } else {
+            true
+        }
+    };
+    painting.texts.retain(|run| keep(run, [1.0; 3]));
+    painting.colored.retain(|(run, color)| keep(run, *color));
 }
 
 /// Right edge of the compact pill reserved for the sound wave, in DIPs.
@@ -219,6 +287,7 @@ pub enum Companion {
 #[derive(Clone, PartialEq)]
 pub struct Scene {
     pub preferences: PresentationPreferences,
+    pub liquid_look: LiquidLook,
     pub presentation: Presentation,
     pub wave_visible: bool,
     pub clock: Option<String>,
@@ -297,7 +366,7 @@ fn media_scene(media: &MediaSnapshot, timing: Option<Timing>) -> MediaScene {
 impl HomeScene {
     fn new(home: &HomeView, clock: &ClockText) -> Self {
         let events = home.coming.iter().map(|event| HomeEvent {
-            title: event.title.clone(),
+            title: event.name().to_owned(),
             when: event.when.clone(),
             detail: match &event.location {
                 Some(location) => format!("{} · {location}", event.when),
@@ -329,6 +398,7 @@ impl Scene {
             let home = frame.home.as_ref().map(|home| HomeScene::new(home, clock));
             return Self {
                 preferences: PresentationPreferences::default(),
+                liquid_look: LiquidLook::default(),
                 presentation,
                 wave_visible,
                 clock: (home.is_none() && frame.panel.is_none()).then(|| clock.time.clone()),
@@ -396,6 +466,7 @@ impl Scene {
             });
         Self {
             preferences: PresentationPreferences::default(),
+            liquid_look: LiquidLook::default(),
             presentation,
             wave_visible,
             clock: None,
@@ -412,7 +483,7 @@ impl Scene {
             },
             detail: activity.indicator_percent.map_or_else(
                 || activity.detail.clone(),
-                |value| format!("%{}", value.min(100)),
+                |value| i18n::percent(value.min(100)),
             ),
             media,
             icon: activity.icon,
@@ -448,6 +519,23 @@ impl Scene {
             .as_ref()
             .filter(|media| media.is_music)?
             .artwork_accent
+    }
+
+    pub fn vivid_artwork_accent(&self, look: LiquidLook) -> Option<[u8; 3]> {
+        if look != LiquidLook::Vivid
+            || !matches!(
+                self.presentation,
+                Presentation::Compact | Presentation::Expanded
+            )
+            || self.panel.is_some()
+            || self.home.is_some()
+            || (self.presentation == Presentation::Expanded
+                && (self.timer.is_some() || self.transfer.is_some()))
+        {
+            return None;
+        }
+        self.media.as_ref()?.artwork.as_ref()?;
+        self.artwork_accent()
     }
 
     /// Music along the bottom of the open code, which makes the pill taller.
@@ -558,6 +646,7 @@ impl Scene {
                 home.mode = StartMode::default();
             }
             let without_progress = |shown: &Shown| match shown {
+                Shown::Preparing => Shown::Preparing,
                 Shown::Waiting { .. } => Shown::Waiting {
                     left: String::new(),
                 },
@@ -595,6 +684,8 @@ impl Scene {
                 }
                 None => {}
             }
+            // Changing the button look keeps the open view in place.
+            scene.liquid_look = LiquidLook::default();
             scene.trailing.clear();
             scene
         };
@@ -619,13 +710,68 @@ impl Scene {
         notch: bool,
         material: Material,
     ) -> Painting<'_> {
-        let glass = material == Material::Glass;
+        let mut painting = self.paint_scene(pill, scale, corner, notch, material);
+        if material == Material::Liquid {
+            use_filled_icons(&mut painting);
+        }
+        painting
+    }
+
+    pub fn shows_drop_view(&self, button: DropButton) -> bool {
+        if self.presentation != Presentation::Expanded || self.home.is_some() {
+            return false;
+        }
+        if let Some(panel) = &self.panel {
+            return matches!(button, DropButton::Quick(_))
+                && matches!(panel, PanelView::QuickControls(view) if view.page == QuickPage::Main);
+        }
+        if self.transfer.is_some() {
+            return false;
+        }
+        match button {
+            DropButton::Media(_) | DropButton::MediaShortcut => self.media.is_some(),
+            DropButton::Timer(_) | DropButton::TimerShortcut => {
+                self.timer.is_some_and(|timer| timer.has_controls)
+            }
+            DropButton::Quick(_) => false,
+        }
+    }
+
+    pub fn painting_with_press(
+        &self,
+        pill: Pill,
+        scale: f32,
+        corner: f32,
+        notch: bool,
+        material: Material,
+        pressed: Option<DropButton>,
+    ) -> Painting<'_> {
+        let mut painting = self.painting(pill, scale, corner, notch, material);
+        if material == Material::Liquid
+            && let Some(button) = pressed.filter(|&button| self.shows_drop_view(button))
+        {
+            press_drop(&mut painting, button, scale);
+        }
+        painting
+    }
+
+    fn paint_scene(
+        &self,
+        pill: Pill,
+        scale: f32,
+        corner: f32,
+        notch: bool,
+        material: Material,
+    ) -> Painting<'_> {
+        let glass = material != Material::Black;
         let canvas = Canvas {
             scale,
             width: pill.width / scale,
             height: pill.height / scale,
             corner,
             notch,
+            liquid: material == Material::Liquid,
+            vivid: material == Material::Liquid && self.liquid_look == LiquidLook::Vivid,
         };
         if let Some(clock) = &self.clock {
             let mut painting = Painting::default();
@@ -971,6 +1117,24 @@ impl Scene {
         let middle_x = TRANSFER_CODE.x + TRANSFER_CODE.width / 2.0;
         let middle_y = TRANSFER_CODE.y + TRANSFER_CODE.height / 2.0;
         let title = match &transfer.shown {
+            Shown::Preparing => {
+                let icon =
+                    canvas.bounds(TRANSFER_CODE.x, middle_y - 30.0, TRANSFER_CODE.width, 40.0);
+                painting
+                    .texts
+                    .push(canvas.icon(glyph(Icon::Phone), icon, 30.0));
+                let note =
+                    canvas.bounds(TRANSFER_CODE.x, middle_y + 14.0, TRANSFER_CODE.width, 20.0);
+                painting.texts.push(canvas.text(
+                    preparing_transfer_note(i18n::current()),
+                    note,
+                    12.0,
+                    false,
+                    0.7,
+                    Align::Center,
+                ));
+                t("Send to phone", "Telefona g\u{f6}nder")
+            }
             Shown::Waiting { left } => {
                 // The time left shares the row under the name with the network.
                 let time = canvas.bounds(
@@ -1007,14 +1171,21 @@ impl Scene {
                             0.7,
                             Align::Center,
                         ));
-                        t("Connect directly", "Do\u{11f}rudan ba\u{11f}lan")
+                        t("Send without Wi-Fi", "Wi-Fi's\u{131}z g\u{f6}nder")
                     }
                     Some(Direct::Ready { code: join, .. }) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: join,
                         });
-                        t("Connect your phone", "Telefonu ba\u{11f}la")
+                        t("1/2 Connect your phone", "1/2 Telefonu ba\u{11f}la")
+                    }
+                    Some(Direct::Joined { .. }) => {
+                        painting.codes.push(CodeRun {
+                            bounds: code,
+                            code: &transfer.code,
+                        });
+                        t("2/2 Download the files", "2/2 Dosyalar\u{131} indir")
                     }
                     // No code without a network: Wi-Fi in its place, dimmed.
                     None if transfer.offline => {
@@ -1069,7 +1240,7 @@ impl Scene {
                             track_color: None,
                         });
                         painting.owned_labels.push((
-                            format!("%{}", permille / 10),
+                            i18n::percent(permille / 10),
                             canvas.bounds(
                                 TRANSFER_CODE.x,
                                 middle_y - 36.0,
@@ -1101,7 +1272,7 @@ impl Scene {
                         });
                         painting
                             .owned_labels
-                            .push((format!("%{}", permille / 10), percent));
+                            .push((i18n::percent(permille / 10), percent));
                     }
                     ProgressStyle::Fill => {
                         let reach = canvas.width * fraction;
@@ -1122,7 +1293,7 @@ impl Scene {
                         });
                         painting
                             .owned_labels
-                            .push((format!("%{}", permille / 10), percent));
+                            .push((i18n::percent(permille / 10), percent));
                     }
                 }
                 t("Sending", "G\u{f6}nderiliyor")
@@ -1164,7 +1335,30 @@ impl Scene {
         // Room on the right of the row for the time left.
         let line_beside_time = canvas.bounds(left, 70.0, width - 44.0, 18.0);
         let note = canvas.bounds(left, 89.0, width, 18.0);
+        let waiting_note = |painting: &mut Painting<'a>, hint, opacity, color| {
+            if let Some(warning) = &transfer.warning {
+                painting.colored.push((
+                    canvas.text(warning, note, 12.0, false, 1.0, Align::Leading),
+                    WARNING_COLOR,
+                ));
+            } else if let Some(finished) = &transfer.finished
+                // Joining the own network comes first, and only the hint says so.
+                && !matches!(transfer.direct, Some(Direct::Ready { .. }))
+            {
+                painting
+                    .texts
+                    .push(canvas.text(finished, note, 12.0, false, 0.6, Align::Leading));
+            } else {
+                let run = canvas.text(hint, note, 12.0, false, opacity, Align::Leading);
+                if let Some(color) = color {
+                    painting.colored.push((run, color));
+                } else {
+                    painting.texts.push(run);
+                }
+            }
+        };
         match &transfer.shown {
+            Shown::Preparing => {}
             Shown::Waiting { .. } => match &transfer.direct {
                 None if transfer.offline => {
                     painting.colored.push((
@@ -1199,36 +1393,25 @@ impl Scene {
                         0.6,
                         Align::Leading,
                     ));
-                    match &transfer.warning {
-                        Some(warning) => painting.colored.push((
-                            canvas.text(warning, note, 12.0, false, 1.0, Align::Leading),
-                            WARNING_COLOR,
-                        )),
-                        // Some networks keep phones away from computers, which
-                        // looks like nobody coming at all.
-                        None if transfer.nudge => painting.texts.push(canvas.text(
+                    // Some networks keep phones away from computers.
+                    let (hint, opacity) = if transfer.nudge {
+                        (
                             t(
-                                "If it doesn't open, try Connect directly",
-                                "A\u{e7}\u{131}lmazsa Do\u{11f}rudan ba\u{11f}lan'\u{131} dene",
+                                "Not opening? Try No shared Wi-Fi",
+                                "A\u{e7}\u{131}lmad\u{131} m\u{131}? Ortak Wi-Fi yok'a bas",
                             ),
-                            note,
-                            12.0,
-                            false,
                             0.9,
-                            Align::Leading,
-                        )),
-                        None => painting.texts.push(canvas.text(
+                        )
+                    } else {
+                        (
                             t(
                                 "Scan with your phone's camera",
                                 "Telefonun kameras\u{131}yla okut",
                             ),
-                            note,
-                            12.0,
-                            false,
                             0.6,
-                            Align::Leading,
-                        )),
-                    }
+                        )
+                    };
+                    waiting_note(&mut painting, hint, opacity, None);
                     let other = canvas.rect(TRANSFER_DIRECT);
                     painting.bars.push(BarRun {
                         bounds: other,
@@ -1236,7 +1419,7 @@ impl Scene {
                         rgb: None,
                     });
                     painting.texts.push(canvas.text(
-                        t("Connect directly", "Do\u{11f}rudan ba\u{11f}lan"),
+                        t("No shared Wi-Fi", "Ortak Wi-Fi yok"),
                         other,
                         11.5,
                         true,
@@ -1253,22 +1436,20 @@ impl Scene {
                         0.9,
                         Align::Leading,
                     ));
-                    painting.texts.push(canvas.text(
+                    waiting_note(
+                        &mut painting,
                         t(
                             "Scan if your phone is on the hotspot",
                             "Telefon etkin noktadaysa okut",
                         ),
-                        note,
-                        12.0,
-                        false,
                         0.6,
-                        Align::Leading,
-                    ));
+                        None,
+                    );
                 }
                 Some(Direct::Preparing) => {
                     painting.texts.push(canvas.text(
                         t(
-                            "Islora is setting up its own network",
+                            "Islora makes a network",
                             "Islora kendi a\u{11f}\u{131}n\u{131} kuruyor",
                         ),
                         line_beside_time,
@@ -1279,7 +1460,7 @@ impl Scene {
                     ));
                     painting.texts.push(canvas.text(
                         t(
-                            "If your phone is on a different network",
+                            "For when you share no Wi-Fi",
                             "Telefon ba\u{15f}ka bir a\u{11f}daysa",
                         ),
                         note,
@@ -1298,17 +1479,12 @@ impl Scene {
                         0.9,
                         Align::Leading,
                     ));
-                    painting.texts.push(canvas.text(
-                        t(
-                            "Scan with your camera to join this network",
-                            "Kamerayla okut, bu a\u{11f}a kat\u{131}l",
-                        ),
-                        note,
-                        12.0,
-                        false,
+                    waiting_note(
+                        &mut painting,
+                        t("Scan it and tap Join", "Kodu okut, \"Kat\u{131}l\"a bas"),
                         0.6,
-                        Align::Leading,
-                    ));
+                        None,
+                    );
                 }
                 Some(Direct::Joined { network }) => {
                     painting.texts.push(canvas.text(
@@ -1319,20 +1495,15 @@ impl Scene {
                         0.6,
                         Align::Leading,
                     ));
-                    painting.colored.push((
-                        canvas.text(
-                            t(
-                                "Connected. Now scan this code",
-                                "Ba\u{11f}land\u{131}, \u{15f}imdi bu kodu okut",
-                            ),
-                            note,
-                            12.0,
-                            false,
-                            1.0,
-                            Align::Leading,
+                    waiting_note(
+                        &mut painting,
+                        t(
+                            "Connected. Now scan this",
+                            "Ba\u{11f}land\u{131}, \u{15f}imdi bunu okut",
                         ),
-                        PHONE_COLOR,
-                    ));
+                        1.0,
+                        Some(PHONE_COLOR),
+                    );
                 }
             },
             Shown::Sending { amount, .. } => {
@@ -1437,27 +1608,33 @@ impl Scene {
                 disc_radius * 2.0,
             ),
             radius: disc_radius * canvas.scale,
-            fill: [0.055, 0.055, 0.06, 1.0],
+            fill: if canvas.liquid {
+                [0.0, 0.0, 0.0, 0.45]
+            } else {
+                [0.055, 0.055, 0.06, 1.0]
+            },
             border: None,
         });
-        painting.shapes.push(ShapeRun {
-            bounds: canvas.bounds(
-                HOME_SHORTCUT_X - HOME_SHORTCUT_SIZE / 2.0,
-                HOME_SHORTCUT_Y - HOME_SHORTCUT_SIZE / 2.0,
-                HOME_SHORTCUT_SIZE,
-                HOME_SHORTCUT_SIZE,
-            ),
-            radius: 12.0 * canvas.scale,
-            fill: with_alpha(super::tokens::SURFACE, 1.0),
-            border: None,
-        });
+        if !canvas.liquid {
+            painting.shapes.push(ShapeRun {
+                bounds: canvas.bounds(
+                    HOME_SHORTCUT_X - HOME_SHORTCUT_SIZE / 2.0,
+                    HOME_SHORTCUT_Y - HOME_SHORTCUT_SIZE / 2.0,
+                    HOME_SHORTCUT_SIZE,
+                    HOME_SHORTCUT_SIZE,
+                ),
+                radius: 12.0 * canvas.scale,
+                fill: with_alpha(super::tokens::SURFACE, 1.0),
+                border: None,
+            });
+        }
         canvas.home_shortcut(&mut painting);
         let opacity = 1.0;
         let header_icon = self.icon.unwrap_or(Icon::Timer);
         let header = if header_icon == Icon::Focus {
-            "Focus"
+            t("Focus", "Odak")
         } else {
-            "Timer"
+            t("Timer", "Zamanlay\u{131}c\u{131}")
         };
         {
             painting.texts.push(canvas.icon(
@@ -1477,15 +1654,37 @@ impl Scene {
                 super::tokens::PRIMARY,
             ));
         }
-        painting.rings.push(RingRun {
-            center_x: TIMER_RING_X * canvas.scale,
-            center_y: TIMER_RING_Y * canvas.scale,
-            radius: TIMER_RING_RADIUS * canvas.scale,
-            width: TIMER_RING_WIDTH * canvas.scale,
-            fraction: timer.left.map_or(0.0, |left| left as f32 / 1000.0),
-            opacity,
-            track_color: Some(super::tokens::SURFACE),
-        });
+        if canvas.liquid {
+            // The track needs its own opacity to let the glass show through.
+            let half = TIMER_RING_RADIUS + TIMER_RING_WIDTH / 2.0;
+            let bounds = canvas.centered_bounds(TIMER_RING_X, TIMER_RING_Y, half);
+            let fraction = timer.left.map_or(0.0, |left| left as f32 / 1000.0);
+            for (fraction, alpha) in [(1.0, 0.16), (fraction, 1.0)] {
+                painting.outlines.push(OutlineRun {
+                    bounds,
+                    radius: half * canvas.scale,
+                    width: TIMER_RING_WIDTH * canvas.scale,
+                    color: if canvas.vivid && alpha == 1.0 {
+                        with_alpha(VIVID_AMBER.map(|channel| f32::from(channel) / 255.0), alpha)
+                    } else {
+                        [1.0, 1.0, 1.0, alpha]
+                    },
+                    fraction,
+                    dash: None,
+                    open_top: false,
+                });
+            }
+        } else {
+            painting.rings.push(RingRun {
+                center_x: TIMER_RING_X * canvas.scale,
+                center_y: TIMER_RING_Y * canvas.scale,
+                radius: TIMER_RING_RADIUS * canvas.scale,
+                width: TIMER_RING_WIDTH * canvas.scale,
+                fraction: timer.left.map_or(0.0, |left| left as f32 / 1000.0),
+                opacity,
+                track_color: Some(super::tokens::SURFACE),
+            });
+        }
 
         let size = if self.title.len() > 8 {
             21.0
@@ -1506,7 +1705,11 @@ impl Scene {
                 even_digits: true,
                 ..canvas.text(&self.title, countdown, size, true, opacity, Align::Center)
             },
-            super::tokens::PRIMARY,
+            if canvas.liquid {
+                [1.0; 3]
+            } else {
+                super::tokens::PRIMARY
+            },
         ));
         let label = canvas.bounds(
             TIMER_RING_X - COUNTDOWN_LABEL_WIDTH / 2.0,
@@ -1515,13 +1718,13 @@ impl Scene {
             18.0,
         );
         let state = if header_icon == Icon::Timer && timer.has_controls {
-            if timer.running { "Running" } else { "Paused" }
+            timer_state_label(timer.running, i18n::current())
         } else {
             &self.detail
         };
         painting.colored.push((
             canvas.text(state, label, 11.5, false, 1.0, Align::Center),
-            TIMER_MUTED,
+            if canvas.liquid { [1.0; 3] } else { TIMER_MUTED },
         ));
 
         let buttons: &[TimerButton] = if timer.has_controls {
@@ -1536,36 +1739,49 @@ impl Scene {
                 TimerButton::Cancel => ICON_CANCEL,
             };
             let half = TIMER_BUTTON_SIZE / 2.0;
-            let bounds = canvas.bounds(
-                button.center_x() - half,
-                TIMER_RING_Y - half,
-                TIMER_BUTTON_SIZE,
-                TIMER_BUTTON_SIZE,
-            );
-            painting.shapes.push(ShapeRun {
-                bounds,
-                radius: 18.0 * canvas.scale,
-                fill: if button == TimerButton::Toggle {
-                    [0.23, 0.235, 0.26, 1.0]
-                } else {
-                    with_alpha(super::tokens::SURFACE, 1.0)
-                },
-                border: None,
-            });
             let top = TIMER_RING_Y - half;
-            painting.texts.push(canvas.icon(
-                glyph,
-                canvas.bounds(button.center_x() - half, top + 6.0, TIMER_BUTTON_SIZE, 21.0),
-                16.0,
-            ));
-            let label = match button {
-                TimerButton::Toggle if timer.running => "Pause",
-                TimerButton::Toggle => "Resume",
-                TimerButton::Cancel => "Stop",
-            };
-            painting.colored.push((
-                canvas.text(
-                    label,
+            let (label_bounds, label_size, label_bold) = if canvas.liquid {
+                // The drop reaches seven DIPs above the hit area.
+                let bounds = canvas.centered_bounds(button.center_x(), TIMER_DROP_Y, half);
+                let accent = canvas.vivid.then_some(match button {
+                    TimerButton::Toggle => VIVID_AMBER,
+                    TimerButton::Cancel => VIVID_RED,
+                });
+                let kind = if accent.is_some() {
+                    DropKind::Main
+                } else {
+                    DropKind::Clear
+                };
+                canvas.drop(&mut painting, bounds, kind, [1.0; 3], None, accent);
+                painting.texts.push(canvas.icon(glyph, bounds, 20.0));
+                (
+                    canvas.bounds(button.center_x() - 40.0, 105.0, 80.0, 18.0),
+                    11.0,
+                    true,
+                )
+            } else {
+                let bounds = canvas.bounds(
+                    button.center_x() - half,
+                    TIMER_RING_Y - half,
+                    TIMER_BUTTON_SIZE,
+                    TIMER_BUTTON_SIZE,
+                );
+                painting.shapes.push(ShapeRun {
+                    bounds,
+                    radius: 18.0 * canvas.scale,
+                    fill: if button == TimerButton::Toggle {
+                        [0.23, 0.235, 0.26, 1.0]
+                    } else {
+                        with_alpha(super::tokens::SURFACE, 1.0)
+                    },
+                    border: None,
+                });
+                painting.texts.push(canvas.icon(
+                    glyph,
+                    canvas.bounds(button.center_x() - half, top + 6.0, TIMER_BUTTON_SIZE, 21.0),
+                    16.0,
+                ));
+                (
                     canvas.bounds(
                         button.center_x() - half,
                         top + 28.0,
@@ -1574,6 +1790,15 @@ impl Scene {
                     ),
                     10.0,
                     false,
+                )
+            };
+            let label = timer_button_label(button, timer.running, i18n::current());
+            painting.colored.push((
+                canvas.text(
+                    label,
+                    label_bounds,
+                    label_size,
+                    label_bold,
                     1.0,
                     Align::Center,
                 ),
@@ -1776,9 +2001,9 @@ impl Scene {
 
     fn expanded_media<'a>(&'a self, media: &'a MediaScene, canvas: &Canvas) -> Painting<'a> {
         let mut painting = Painting::default();
-        const MARGIN: f32 = 24.0;
-        const ART: f32 = 72.0;
-        canvas.artwork(&mut painting, media, MARGIN, 20.0, ART, 14.0);
+        const MARGIN: f32 = COVER_X;
+        const ART: f32 = COVER_SIZE;
+        canvas.artwork(&mut painting, media, MARGIN, COVER_Y, ART, 14.0);
 
         let text_x = MARGIN + ART + 14.0;
         let text_width = canvas.width - text_x - MARGIN - HOME_SHORTCUT_SIZE;
@@ -1803,7 +2028,11 @@ impl Scene {
         }
         if self.preferences.media_layout == MediaLayout::Informative {
             painting.texts.push(canvas.text(
-                if media.playing { "Playing" } else { "Paused" },
+                if media.playing {
+                    t("Playing", "\u{c7}al\u{131}yor")
+                } else {
+                    t("Paused", "Duraklat\u{131}ld\u{131}")
+                },
                 canvas.bounds(text_x, 76.0, text_width, 16.0),
                 10.0,
                 false,
@@ -1871,6 +2100,9 @@ impl Scene {
             ));
         }
 
+        let accent = self
+            .vivid_artwork_accent(self.liquid_look)
+            .filter(|_| canvas.vivid);
         for button in MediaButton::TRANSPORT {
             let (glyph, size, opacity) = match (button, media.sides) {
                 (MediaButton::PlayPause, _) if media.playing => (ICON_PAUSE, 25.0, 1.0),
@@ -1891,13 +2123,44 @@ impl Scene {
                 half * 2.0,
                 half * 2.0,
             );
-            painting.texts.push(TextRun {
+            let icon = TextRun {
                 opacity,
                 ..canvas.icon(glyph, bounds, size)
-            });
+            };
+            if canvas.liquid {
+                let main = button == MediaButton::PlayPause;
+                let drop = canvas.centered_bounds(
+                    button.center_x(),
+                    MEDIA_BUTTON_Y,
+                    if main { 23.0 } else { 19.0 },
+                );
+                canvas.drop(
+                    &mut painting,
+                    drop,
+                    if main {
+                        DropKind::Main
+                    } else {
+                        DropKind::Clear
+                    },
+                    [opacity; 3],
+                    None,
+                    accent.filter(|_| main),
+                );
+                if main && accent.is_none() {
+                    painting.colored.push((icon, [0.09, 0.075, 0.12]));
+                    continue;
+                }
+            }
+            painting.texts.push(icon);
         }
         if let Some(on) = media.shuffle {
-            canvas.mode_button(&mut painting, MediaButton::Shuffle, ICON_SHUFFLE, on);
+            canvas.mode_button(
+                &mut painting,
+                MediaButton::Shuffle,
+                ICON_SHUFFLE,
+                on,
+                accent,
+            );
         }
         if let Some(repeat) = media.repeat {
             let glyph = if repeat == RepeatMode::One {
@@ -1910,10 +2173,81 @@ impl Scene {
                 MediaButton::Repeat,
                 glyph,
                 repeat != RepeatMode::Off,
+                accent,
             );
         }
         painting
     }
+}
+
+fn press_drop(painting: &mut Painting<'_>, button: DropButton, scale: f32) {
+    let (x, y) = match button {
+        DropButton::Media(button) => (button.center_x(), MEDIA_BUTTON_Y),
+        DropButton::Timer(button) => (button.center_x(), TIMER_DROP_Y),
+        DropButton::MediaShortcut | DropButton::TimerShortcut => (HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+        DropButton::Quick(target) => {
+            let area = match target {
+                QuickTarget::Control(control) => control.bounds(),
+                QuickTarget::Privacy => PRIVACY_BOUNDS,
+                QuickTarget::Settings => SETTINGS_BOUNDS,
+                _ => return,
+            };
+            (area.x + area.width / 2.0, area.y + area.height / 2.0)
+        }
+    };
+    let (x, y) = (x * scale, y * scale);
+    // The drop and icon share a centre, including at fractional display scales.
+    let centered = |b: Bounds| {
+        (b.x + b.width / 2.0 - x).abs() < 0.01 && (b.y + b.height / 2.0 - y).abs() < 0.01
+    };
+    let shrink = |b: Bounds| Bounds {
+        x: b.x + b.width * (1.0 - PRESSED_SCALE) / 2.0,
+        y: b.y + b.height * (1.0 - PRESSED_SCALE) / 2.0,
+        width: b.width * PRESSED_SCALE,
+        height: b.height * PRESSED_SCALE,
+    };
+    let Some(drop) = painting.drops.iter_mut().find(|drop| centered(drop.bounds)) else {
+        return;
+    };
+    drop.bounds = shrink(drop.bounds);
+    drop.radius *= PRESSED_SCALE;
+    drop.scale *= PRESSED_SCALE;
+    // The original bars, including the on dots, paint over the highlight.
+    painting.bars.insert(
+        0,
+        BarRun {
+            bounds: drop.bounds,
+            opacity: 0.08,
+            rgb: None,
+        },
+    );
+
+    if let Some(icon) = painting
+        .symbols
+        .iter_mut()
+        .find(|icon| centered(icon.bounds))
+    {
+        icon.bounds = shrink(icon.bounds);
+        if let Some((line, _)) = &mut icon.dipped {
+            *line = y + (*line - y) * PRESSED_SCALE;
+        }
+    } else if let Some(icon) = painting
+        .texts
+        .iter_mut()
+        .chain(painting.colored.iter_mut().map(|(icon, _)| icon))
+        .find(|icon| matches!(icon.font, Font::Icons) && centered(icon.bounds))
+    {
+        icon.bounds = shrink(icon.bounds);
+        icon.size *= PRESSED_SCALE;
+    }
+}
+
+fn preparing_transfer_note(lang: Language) -> &'static str {
+    tf(
+        lang,
+        "Preparing\u{2026}",
+        "Haz\u{131}rlan\u{131}yor\u{2026}",
+    )
 }
 
 /// A task's state in a small space: the phone while the code waits, a ring
@@ -1928,9 +2262,11 @@ fn task_mark(
     const SIZE: f32 = 24.0;
     let bounds = canvas.bounds(center_x - SIZE / 2.0, center_y - SIZE / 2.0, SIZE, SIZE);
     match shown {
-        Shown::Waiting { .. } => painting
-            .texts
-            .push(canvas.icon(glyph(Icon::Phone), bounds, 14.0)),
+        Shown::Preparing | Shown::Waiting { .. } => {
+            painting
+                .texts
+                .push(canvas.icon(glyph(Icon::Phone), bounds, 14.0))
+        }
         Shown::Sending { permille, .. } => painting.rings.push(RingRun {
             center_x: center_x * canvas.scale,
             center_y: center_y * canvas.scale,
@@ -2008,13 +2344,15 @@ fn music_strip<'a>(
 }
 
 /// What the small bubble beside the pill shows.
-pub fn bubble_painting(bubble: &Bubble, size: f32, scale: f32) -> Painting<'_> {
+pub fn bubble_painting(bubble: &Bubble, size: f32, scale: f32, material: Material) -> Painting<'_> {
     let canvas = Canvas {
         scale,
         width: size / scale,
         height: size / scale,
         corner: size / scale / 2.0,
         notch: false,
+        liquid: material == Material::Liquid,
+        vivid: false,
     };
     let middle = canvas.width / 2.0;
     let mut painting = Painting::default();
@@ -2065,6 +2403,9 @@ pub fn bubble_painting(bubble: &Bubble, size: f32, scale: f32) -> Painting<'_> {
                 .push(canvas.text(value, bounds, 12.0, true, 1.0, Align::Center));
         }
     }
+    if canvas.liquid {
+        use_filled_icons(&mut painting);
+    }
     painting
 }
 
@@ -2094,6 +2435,22 @@ fn indicator_fallback(icon: Option<Icon>, lang: Language) -> &'static str {
     }
 }
 
+fn timer_state_label(running: bool, lang: Language) -> &'static str {
+    if running {
+        tf(lang, "Running", "\u{c7}al\u{131}\u{15f}\u{131}yor")
+    } else {
+        tf(lang, "Paused", "Duraklat\u{131}ld\u{131}")
+    }
+}
+
+fn timer_button_label(button: TimerButton, running: bool, lang: Language) -> &'static str {
+    match button {
+        TimerButton::Toggle if running => tf(lang, "Pause", "Duraklat"),
+        TimerButton::Toggle => tf(lang, "Resume", "S\u{fc}rd\u{fc}r"),
+        TimerButton::Cancel => tf(lang, "Stop", "Durdur"),
+    }
+}
+
 fn start_mode_label(mode: StartMode, lang: Language) -> &'static str {
     let en = match mode {
         StartMode::Focus => "Focus",
@@ -2119,6 +2476,7 @@ fn quick_controls_panel<'a>(
     glass: bool,
 ) -> Painting<'a> {
     let mut painting = Painting::default();
+    let round = canvas.liquid && view.page == QuickPage::Main;
     if let Some(fill) = panel_background(glass, view.page == QuickPage::Timer) {
         painting.shapes.push(ShapeRun {
             bounds: canvas.bounds(0.0, 0.0, canvas.width, canvas.height),
@@ -2151,11 +2509,24 @@ fn quick_controls_panel<'a>(
         let back = canvas.rect(BACK_BOUNDS);
         painting.texts.push(canvas.icon("\u{E72B}", back, 17.0));
         if view.focused == Some(QuickTarget::Back) {
-            quick_focus(&mut painting, canvas, back);
+            quick_focus(&mut painting, canvas, back, 8.0);
         }
     }
     let privacy = canvas.rect(PRIVACY_BOUNDS);
-    if view.privacy {
+    let settings = canvas.rect(SETTINGS_BOUNDS);
+    if round {
+        for bounds in [privacy, settings] {
+            canvas.drop(&mut painting, bounds, DropKind::Clear, [1.0; 3], None, None);
+        }
+        if view.privacy {
+            // Bars are drawn over the glass, so the mark still shows when focused.
+            painting.bars.push(BarRun {
+                bounds: canvas.bounds(PRIVACY_BOUNDS.x + 24.0, PRIVACY_BOUNDS.y + 24.0, 5.0, 5.0),
+                opacity: 1.0,
+                rgb: Some([255, 159, 10]),
+            });
+        }
+    } else if view.privacy {
         painting.shapes.push(ShapeRun {
             bounds: privacy,
             radius: 8.0 * canvas.scale,
@@ -2168,23 +2539,15 @@ fn quick_controls_panel<'a>(
         privacy,
         16.0,
     ));
+    let header_radius = if round { 17.0 } else { 8.0 };
     if view.focused == Some(QuickTarget::Privacy) {
-        quick_focus(&mut painting, canvas, privacy);
+        quick_focus(&mut painting, canvas, privacy, header_radius);
     }
-    let settings = canvas.rect(SETTINGS_BOUNDS);
     painting
         .texts
         .push(canvas.icon(ICON_SETTINGS, settings, 18.0));
     if view.focused == Some(QuickTarget::Settings) {
-        painting.outlines.push(OutlineRun {
-            bounds: settings,
-            radius: 8.0 * canvas.scale,
-            width: 2.0 * canvas.scale,
-            color: [1.0, 1.0, 1.0, 1.0],
-            fraction: 1.0,
-            dash: None,
-            open_top: false,
-        });
+        quick_focus(&mut painting, canvas, settings, header_radius);
     }
     if view.page == QuickPage::Calendar {
         if view.calendar.coming.is_empty() {
@@ -2227,14 +2590,14 @@ fn quick_controls_panel<'a>(
                     Align::Center,
                 ));
                 if view.focused == Some(QuickTarget::CalendarSetup) {
-                    quick_focus(&mut painting, canvas, bounds);
+                    quick_focus(&mut painting, canvas, bounds, 8.0);
                 }
             }
         } else {
             for (index, event) in view.calendar.coming.iter().enumerate() {
                 let y = 60.0 + index as f32 * 42.0;
                 painting.texts.push(canvas.text(
-                    &event.title,
+                    event.name(),
                     canvas.bounds(32.0, y, 220.0, 24.0),
                     14.0,
                     true,
@@ -2308,7 +2671,7 @@ fn quick_controls_panel<'a>(
                     },
                 ));
                 if view.focused == Some(QuickTarget::TimerMode(mode)) {
-                    quick_focus(&mut painting, canvas, bounds);
+                    quick_focus(&mut painting, canvas, bounds, 8.0);
                 }
             }
         } else {
@@ -2341,7 +2704,7 @@ fn quick_controls_panel<'a>(
                 super::tokens::PRIMARY,
             ));
             if view.focused == Some(QuickTarget::TimerPreset(index as u8)) {
-                quick_focus(&mut painting, canvas, bounds);
+                quick_focus(&mut painting, canvas, bounds, 8.0);
             }
         }
         return painting;
@@ -2419,34 +2782,103 @@ fn quick_controls_panel<'a>(
                 Align::Center,
             ));
             if view.focused == Some(QuickTarget::Mute) {
-                quick_focus(&mut painting, canvas, bounds);
+                quick_focus(&mut painting, canvas, bounds, 8.0);
             }
         }
         if view.focused == Some(QuickTarget::Slider) {
-            quick_focus(&mut painting, canvas, canvas.rect(SLIDER_BOUNDS));
+            quick_focus(&mut painting, canvas, canvas.rect(SLIDER_BOUNDS), 8.0);
         }
         return painting;
     }
     for control in QuickControl::ALL {
         let area = control.bounds();
         let bounds = canvas.rect(area);
-        painting.shapes.push(ShapeRun {
-            bounds,
-            radius: 12.0 * canvas.scale,
-            fill: [0.16, 0.16, 0.18, 1.0],
-            border: None,
-        });
+        let radio = match control {
+            QuickControl::Wifi => Some(view.wifi),
+            QuickControl::Bluetooth => Some(view.bluetooth),
+            _ => None,
+        };
+        let focus_bounds = if round {
+            let drop =
+                canvas.centered_bounds(area.x + area.width / 2.0, area.y + area.height / 2.0, 25.0);
+            let kind = if radio == Some(RadioState::On) {
+                DropKind::Lit
+            } else {
+                DropKind::Clear
+            };
+            let level = match control {
+                QuickControl::Volume => view
+                    .volume
+                    .and_then(|(level, muted)| (!muted).then_some(level)),
+                QuickControl::Brightness => view.brightness,
+                _ => None,
+            };
+            let accent = match control {
+                QuickControl::Wifi | QuickControl::Bluetooth if radio == Some(RadioState::On) => {
+                    Some(VIVID_BLUE)
+                }
+                QuickControl::Volume if level.is_some_and(|level| level > 0) => Some(VIVID_VIOLET),
+                QuickControl::Brightness if level.is_some_and(|level| level > 0) => {
+                    Some(VIVID_YELLOW)
+                }
+                _ => None,
+            };
+            canvas.drop(
+                &mut painting,
+                drop,
+                kind,
+                [1.0; 3],
+                level.map(|level| f32::from(level) / 100.0),
+                accent.filter(|_| canvas.vivid),
+            );
+            drop
+        } else {
+            painting.shapes.push(ShapeRun {
+                bounds,
+                radius: 12.0 * canvas.scale,
+                fill: [0.16, 0.16, 0.18, 1.0],
+                border: None,
+            });
+            bounds
+        };
         let (icon, label) = match control {
             QuickControl::Wifi => (Icon::Wifi, "Wi-Fi"),
             QuickControl::Bluetooth => (Icon::Bluetooth, "Bluetooth"),
-            QuickControl::Volume => (Icon::Volume, tf(lang, "Volume", "Ses")),
+            QuickControl::Volume => {
+                let icon = if round && view.volume.is_some_and(|(_, muted)| muted) {
+                    Icon::Muted
+                } else {
+                    Icon::Volume
+                };
+                (icon, tf(lang, "Volume", "Ses"))
+            }
             QuickControl::Brightness => {
                 (Icon::Brightness, tf(lang, "Brightness", "Parlakl\u{131}k"))
             }
             QuickControl::Timer => (Icon::Timer, tf(lang, "Timer", "Saya\u{e7}")),
             QuickControl::Calendar => (Icon::Calendar, tf(lang, "Calendar", "Takvim")),
         };
-        painting.texts.push(canvas.icon(glyph(icon), bounds, 22.0));
+        let bright = painting
+            .drops
+            .last()
+            .filter(|drop| round && drop.bright)
+            .and_then(|drop| Some((drop.bounds, drop.level?)));
+        if let Some((drop, level)) = bright {
+            // White would vanish in yellow, and a dark icon in the glass above it.
+            let size = 22.0 * 1.15 / 2.0;
+            let (x, y) = (area.x + area.width / 2.0, area.y + area.height / 2.0);
+            painting.symbols.push(SymbolRun {
+                symbol: Symbol::Brightness,
+                bounds: canvas.centered_bounds(x, y, size),
+                color: [1.0; 4],
+                dipped: Some((
+                    liquid_line(drop, canvas.scale, level),
+                    [0.09, 0.075, 0.12, 1.0],
+                )),
+            });
+        } else {
+            painting.texts.push(canvas.icon(glyph(icon), bounds, 22.0));
+        }
         painting.texts.push(canvas.text(
             label,
             canvas.bounds(
@@ -2460,11 +2892,6 @@ fn quick_controls_panel<'a>(
             0.9,
             Align::Center,
         ));
-        let radio = match control {
-            QuickControl::Wifi => Some(view.wifi),
-            QuickControl::Bluetooth => Some(view.bluetooth),
-            _ => None,
-        };
         if let Some(state) = radio {
             let label = match state {
                 RadioState::On => tf(lang, "On", "A\u{e7}\u{131}k"),
@@ -2502,24 +2929,21 @@ fn quick_controls_panel<'a>(
             ));
         }
         if view.focused == Some(QuickTarget::Control(control)) {
-            painting.outlines.push(OutlineRun {
-                bounds,
-                radius: 12.0 * canvas.scale,
-                width: 2.0 * canvas.scale,
-                color: [1.0, 1.0, 1.0, 1.0],
-                fraction: 1.0,
-                dash: None,
-                open_top: false,
-            });
+            quick_focus(
+                &mut painting,
+                canvas,
+                focus_bounds,
+                if round { 25.0 } else { 12.0 },
+            );
         }
     }
     painting
 }
 
-fn quick_focus(painting: &mut Painting<'_>, canvas: &Canvas, bounds: Bounds) {
+fn quick_focus(painting: &mut Painting<'_>, canvas: &Canvas, bounds: Bounds, radius: f32) {
     painting.outlines.push(OutlineRun {
         bounds,
-        radius: 8.0 * canvas.scale,
+        radius: radius * canvas.scale,
         width: 2.0 * canvas.scale,
         color: [1.0, 1.0, 1.0, 1.0],
         fraction: 1.0,
@@ -2614,13 +3038,26 @@ fn drop_panel<'a>(view: &'a DropView, canvas: &Canvas) -> Painting<'a> {
     painting
 }
 
+fn shelf_title(total: usize, lang: Language) -> String {
+    match lang {
+        Language::English if total == 1 => "Shelf · 1 file".to_owned(),
+        Language::English => format!("Shelf · {total} files"),
+        Language::Turkish => format!("Raf · {total} dosya"),
+    }
+}
+
 /// The files kept on the shelf, a few at a time.
 fn shelf_panel<'a>(view: &'a ShelfView, canvas: &Canvas) -> Painting<'a> {
     let mut painting = Painting::default();
     let title = canvas.bounds(24.0, SHELF_CLEAR.y, 220.0, SHELF_CLEAR.height);
-    painting
-        .texts
-        .push(canvas.text(&view.title, title, 14.0, true, 1.0, Align::Leading));
+    painting.owned_texts.push((
+        shelf_title(view.total, i18n::current()),
+        title,
+        14.0 * canvas.scale,
+        true,
+        1.0,
+        Align::Leading,
+    ));
     let clear = canvas.rect(SHELF_CLEAR);
     painting.bars.push(BarRun {
         bounds: clear,
@@ -2764,6 +3201,8 @@ struct Canvas {
     height: f32,
     corner: f32,
     notch: bool,
+    liquid: bool,
+    vivid: bool,
 }
 
 impl Canvas {
@@ -2779,6 +3218,31 @@ impl Canvas {
             width: width * scale,
             height: height * scale,
         }
+    }
+
+    fn centered_bounds(&self, x: f32, y: f32, half: f32) -> Bounds {
+        self.bounds(x - half, y - half, 2.0 * half, 2.0 * half)
+    }
+
+    fn drop(
+        &self,
+        painting: &mut Painting<'_>,
+        bounds: Bounds,
+        kind: DropKind,
+        tint: [f32; 3],
+        level: Option<f32>,
+        accent: Option<[u8; 3]>,
+    ) {
+        painting.drops.push(DropRun {
+            bounds,
+            radius: bounds.width / 2.0,
+            scale: self.scale,
+            tint,
+            kind,
+            level,
+            accent,
+            bright: accent == Some(VIVID_YELLOW),
+        });
     }
 
     fn text<'a>(
@@ -2822,6 +3286,7 @@ impl Canvas {
         button: MediaButton,
         glyph: &'static str,
         on: bool,
+        accent: Option<[u8; 3]>,
     ) {
         const DOT: f32 = 4.0;
         let (center, half) = (button.center_x(), 21.0);
@@ -2831,8 +3296,20 @@ impl Canvas {
             opacity,
             ..self.icon(glyph, bounds, 16.0)
         });
+        if self.liquid {
+            self.drop(
+                painting,
+                self.centered_bounds(center, MEDIA_BUTTON_Y, 16.0),
+                if on { DropKind::Lit } else { DropKind::Clear },
+                [1.0; 3],
+                None,
+                accent.filter(|_| on),
+            );
+        }
         if on {
-            let bounds = self.bounds(center - DOT / 2.0, MEDIA_BUTTON_Y + 13.0, DOT, DOT);
+            // Keep the dot inside the rim on liquid so the switch has a clear on state.
+            let offset = if self.liquid { 11.0 } else { 13.0 };
+            let bounds = self.bounds(center - DOT / 2.0, MEDIA_BUTTON_Y + offset, DOT, DOT);
             painting.bars.push(BarRun {
                 bounds,
                 opacity: 1.0,
@@ -2843,6 +3320,23 @@ impl Canvas {
 
     /// The Quick Controls shortcut, in the same spot on expanded activity views.
     fn home_shortcut(&self, painting: &mut Painting<'_>) {
+        if self.liquid {
+            self.drop(
+                painting,
+                self.centered_bounds(HOME_SHORTCUT_X, HOME_SHORTCUT_Y, 17.0),
+                DropKind::Clear,
+                [1.0; 3],
+                None,
+                None,
+            );
+            painting.symbols.push(SymbolRun {
+                symbol: Symbol::Sliders,
+                bounds: self.centered_bounds(HOME_SHORTCUT_X, HOME_SHORTCUT_Y, 8.5),
+                color: [1.0; 4],
+                dipped: None,
+            });
+            return;
+        }
         for (offset, knob) in [(-6.0, -3.0), (0.0, 3.0), (6.0, -2.0)] {
             painting.shapes.push(ShapeRun {
                 bounds: self.bounds(
@@ -2902,6 +3396,397 @@ impl Canvas {
 
 #[cfg(test)]
 mod tests {
+    fn phone_scene(shown: Shown) -> Scene {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.transfer = Some(TransferView {
+            code: Arc::new(island_core::qr::QrMatrix::encode("Islora").unwrap()),
+            summary: "Folder".into(),
+            network: "Wi-Fi".into(),
+            warning: None,
+            shown,
+            finished: None,
+            style: ProgressStyle::Edge,
+            direct: None,
+            offline: false,
+            nudge: false,
+        });
+        scene
+    }
+
+    #[test]
+    fn preparing_a_folder_shows_a_phone_and_stop_instead_of_a_code() {
+        assert_eq!(
+            preparing_transfer_note(Language::English),
+            "Preparing\u{2026}"
+        );
+        assert_eq!(
+            preparing_transfer_note(Language::Turkish),
+            "Haz\u{131}rlan\u{131}yor\u{2026}"
+        );
+        let scene = phone_scene(Shown::Preparing);
+        let pill = Pill::EXPANDED;
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        assert!(painted.codes.is_empty());
+        assert!(
+            painted
+                .texts
+                .iter()
+                .any(|run| run.text == glyph(Icon::Phone))
+        );
+        assert!(painted.texts.iter().any(|run| {
+            run.text == "Preparing\u{2026}" || run.text == "Haz\u{131}rlan\u{131}yor\u{2026}"
+        }));
+        assert!(painted.texts.iter().any(|run| {
+            matches!(run.text, "Stop" | "Durdur") && run.bounds.y == TRANSFER_STOP.y
+        }));
+    }
+
+    #[test]
+    fn a_firewall_warning_replaces_the_hint_on_direct_networks() {
+        let mut scene = phone_scene(Shown::Waiting {
+            left: "5:00".into(),
+        });
+        let code = scene.transfer.as_ref().unwrap().code.clone();
+        for direct in [
+            Direct::Hotspot {
+                network: "Hotspot".into(),
+            },
+            Direct::Ready {
+                network: "Own network".into(),
+                code,
+            },
+            Direct::Joined {
+                network: "Own network".into(),
+            },
+        ] {
+            let transfer = scene.transfer.as_mut().unwrap();
+            transfer.warning = Some("Firewall warning".into());
+            transfer.finished = Some("1/3 sent".into());
+            transfer.direct = Some(direct);
+            let pill = Pill::EXPANDED;
+            let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+            assert_eq!(painted.codes.len(), 1);
+            assert!(painted.colored.iter().any(|(run, color)| {
+                run.text == "Firewall warning" && run.bounds.y == 89.0 && *color == WARNING_COLOR
+            }));
+            assert!(!painted.texts.iter().any(|run| run.bounds.y == 89.0));
+        }
+    }
+
+    #[test]
+    fn waiting_shows_finished_items_before_the_nudge_and_after_the_warning() {
+        let mut scene = phone_scene(Shown::Waiting {
+            left: "5:00".into(),
+        });
+        let transfer = scene.transfer.as_mut().unwrap();
+        transfer.nudge = true;
+        transfer.finished = Some("1/3 sent".into());
+        let pill = Pill::EXPANDED;
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        let note = painted
+            .texts
+            .iter()
+            .find(|run| run.bounds.y == 89.0)
+            .unwrap();
+        assert_eq!(note.text, "1/3 sent");
+
+        let transfer = scene.transfer.as_mut().unwrap();
+        transfer.direct = Some(Direct::Ready {
+            network: "Own network".into(),
+            code: transfer.code.clone(),
+        });
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        assert!(!painted.texts.iter().any(|run| run.text == "1/3 sent"));
+
+        scene.transfer.as_mut().unwrap().warning = Some("Firewall warning".into());
+        let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+        assert!(!painted.texts.iter().any(|run| run.bounds.y == 89.0));
+        assert!(painted.colored.iter().any(|(run, color)| {
+            run.text == "Firewall warning" && run.bounds.y == 89.0 && *color == WARNING_COLOR
+        }));
+    }
+
+    #[test]
+    fn a_liquid_press_moves_only_the_drop_and_its_icon() {
+        let mut media = playing_music(false);
+        media.presentation = Presentation::Expanded;
+        let track = media.media.as_mut().unwrap();
+        track.shuffle = Some(true);
+        track.repeat = Some(RepeatMode::One);
+        let mut timer = media.clone();
+        timer.media = None;
+        timer.timer = Some(TimerView {
+            has_controls: true,
+            running: true,
+            left: Some(500),
+        });
+        let mut quick = timer.clone();
+        quick.timer = None;
+        let mut view = quick_view(QuickPage::Main);
+        view.privacy = true;
+        view.focused = Some(QuickTarget::Control(QuickControl::Brightness));
+        quick.panel = Some(PanelView::QuickControls(view));
+        let brightness = QuickControl::Brightness.bounds();
+
+        for (mut scene, buttons) in [
+            (
+                media,
+                [
+                    (
+                        DropButton::Media(MediaButton::Shuffle),
+                        MediaButton::Shuffle.center_x(),
+                        MEDIA_BUTTON_Y,
+                    ),
+                    (DropButton::MediaShortcut, HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+                ]
+                .as_slice(),
+            ),
+            (
+                timer,
+                [
+                    (
+                        DropButton::Timer(TimerButton::Toggle),
+                        TimerButton::Toggle.center_x(),
+                        78.0,
+                    ),
+                    (DropButton::TimerShortcut, HOME_SHORTCUT_X, HOME_SHORTCUT_Y),
+                ]
+                .as_slice(),
+            ),
+            (
+                quick,
+                [
+                    (
+                        DropButton::Quick(QuickTarget::Control(QuickControl::Brightness)),
+                        brightness.x + brightness.width / 2.0,
+                        brightness.y + brightness.height / 2.0,
+                    ),
+                    (DropButton::Quick(QuickTarget::Privacy), 325.0, 31.0),
+                ]
+                .as_slice(),
+            ),
+        ] {
+            for look in [LiquidLook::Clear, LiquidLook::Vivid] {
+                scene.liquid_look = look;
+                for &(button, x, y) in buttons {
+                    let pill = Pill::EXPANDED.scaled(1.25);
+                    let paint = |material, press| {
+                        scene.painting_with_press(pill, 1.25, pill.radius, false, material, press)
+                    };
+                    let mut before = paint(Material::Liquid, None);
+                    let mut after = paint(Material::Liquid, Some(button));
+                    let highlight = after.bars.remove(0);
+                    assert!((0.0..0.2).contains(&highlight.opacity) && highlight.opacity > 0.0);
+                    assert_eq!(highlight.rgb, None);
+                    let index = before
+                        .drops
+                        .iter()
+                        .position(|drop| {
+                            let (drop_x, drop_y) = center(drop.bounds);
+                            (drop_x - x * 1.25).abs() < 0.001 && (drop_y - y * 1.25).abs() < 0.001
+                        })
+                        .unwrap();
+                    let drop = before.drops.remove(index);
+                    let pressed = after.drops.remove(index);
+                    assert_shrunk(drop.bounds, pressed.bounds);
+                    assert_eq!(rect_key(pressed.bounds), rect_key(highlight.bounds));
+                    assert!((pressed.scale - 0.9 * drop.scale).abs() < 0.001);
+                    assert!((pressed.radius - 0.9 * drop.radius).abs() < 0.001);
+                    assert_eq!(
+                        (
+                            pressed.kind,
+                            pressed.tint,
+                            pressed.level,
+                            pressed.accent,
+                            pressed.bright
+                        ),
+                        (drop.kind, drop.tint, drop.level, drop.accent, drop.bright)
+                    );
+
+                    let index = before
+                        .symbols
+                        .iter()
+                        .position(|symbol| {
+                            let (x, y) = center(symbol.bounds);
+                            let (drop_x, drop_y) = center(drop.bounds);
+                            (x - drop_x).abs() < 0.001 && (y - drop_y).abs() < 0.001
+                        })
+                        .unwrap();
+                    let symbol = before.symbols.remove(index);
+                    let pressed_symbol = after.symbols.remove(index);
+                    assert_shrunk(symbol.bounds, pressed_symbol.bounds);
+                    assert_eq!(pressed_symbol.symbol, symbol.symbol);
+                    assert_eq!(pressed_symbol.color, symbol.color);
+                    if let Some((line, color)) = symbol.dipped {
+                        let (pressed_line, pressed_color) = pressed_symbol.dipped.unwrap();
+                        let y = center(symbol.bounds).1;
+                        assert!((pressed_line - (y + 0.9 * (line - y))).abs() < 0.001);
+                        assert_eq!(pressed_color, color);
+                    } else {
+                        assert_eq!(pressed_symbol.dipped, None);
+                    }
+                    assert_same_painting(&before, &after);
+
+                    for material in [Material::Black, Material::Glass] {
+                        assert_same_painting(
+                            &paint(material, None),
+                            &paint(material, Some(button)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pressed_glyph_keeps_its_centre_when_it_has_no_filled_symbol() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.media.as_mut().unwrap().repeat = Some(RepeatMode::One);
+        let pill = Pill::EXPANDED;
+        let paint = |pressed| {
+            scene.painting_with_press(pill, 1.0, pill.radius, false, Material::Liquid, pressed)
+        };
+        let mut before = paint(None);
+        let mut after = paint(Some(DropButton::Media(MediaButton::Repeat)));
+        let icon = before
+            .texts
+            .iter()
+            .position(|run| run.text == ICON_REPEAT_ONE)
+            .unwrap();
+        let icon_before = before.texts.remove(icon);
+        let icon_after = after.texts.remove(icon);
+        assert_eq!(icon_after.text, icon_before.text);
+        assert_shrunk(icon_before.bounds, icon_after.bounds);
+        assert!((icon_after.size - 0.9 * icon_before.size).abs() < 0.001);
+    }
+
+    fn assert_shrunk(before: Bounds, after: Bounds) {
+        let (x, y) = center(before);
+        let (after_x, after_y) = center(after);
+        assert!((after_x - x).abs() < 0.001);
+        assert!((after_y - y).abs() < 0.001);
+        assert!((after.width - 0.9 * before.width).abs() < 0.001);
+        assert!((after.height - 0.9 * before.height).abs() < 0.001);
+    }
+
+    fn rect_key(bounds: Bounds) -> [f32; 4] {
+        [bounds.x, bounds.y, bounds.width, bounds.height]
+    }
+
+    fn assert_same_painting(a: &Painting<'_>, b: &Painting<'_>) {
+        macro_rules! runs {
+            ($field:ident, $key:expr) => {{
+                assert_eq!(a.$field.len(), b.$field.len(), stringify!($field));
+                for (a, b) in a.$field.iter().zip(&b.$field) {
+                    assert_eq!($key(a), $key(b), stringify!($field));
+                }
+            }};
+        }
+        let shape = |r: &ShapeRun| (rect_key(r.bounds), r.radius, r.fill, r.border);
+        let text = |r: &TextRun<'_>| {
+            (
+                r.text.to_owned(),
+                rect_key(r.bounds),
+                r.size,
+                r.bold,
+                r.opacity,
+                r.align as u8,
+                r.font as u8,
+                r.even_digits,
+            )
+        };
+        runs!(shapes, shape);
+        runs!(clipped, |(r, bounds, radius): &(ShapeRun, Bounds, f32)| (
+            shape(r),
+            rect_key(*bounds),
+            *radius
+        ));
+        runs!(drops, |r: &DropRun| (
+            rect_key(r.bounds),
+            r.radius,
+            r.scale,
+            r.tint,
+            r.kind,
+            r.level,
+            r.accent,
+            r.bright
+        ));
+        runs!(symbols, |r: &SymbolRun| (
+            r.symbol,
+            rect_key(r.bounds),
+            r.color,
+            r.dipped
+        ));
+        runs!(outlines, |r: &OutlineRun| (
+            rect_key(r.bounds),
+            r.radius,
+            r.width,
+            r.color,
+            r.fraction,
+            r.dash,
+            r.open_top
+        ));
+        runs!(codes, |r: &CodeRun<'_>| (
+            rect_key(r.bounds),
+            std::ptr::from_ref(r.code)
+        ));
+        runs!(texts, text);
+        runs!(colored, |(r, color): &(TextRun<'_>, [f32; 3])| (
+            text(r),
+            *color
+        ));
+        runs!(bars, |r: &BarRun| (rect_key(r.bounds), r.opacity, r.rgb));
+        runs!(rings, |r: &RingRun| (
+            r.center_x,
+            r.center_y,
+            r.radius,
+            r.width,
+            r.fraction,
+            r.opacity,
+            r.track_color
+        ));
+        runs!(images, |r: &ImageRun<'_>| (
+            Arc::as_ptr(r.encoded),
+            r.x,
+            r.y,
+            r.size,
+            r.radius
+        ));
+        runs!(owned_labels, |(text, bounds): &(String, Bounds)| (
+            text.clone(),
+            rect_key(*bounds)
+        ));
+        runs!(owned_colored_labels, |(text, bounds, color): &(
+            String,
+            Bounds,
+            [f32; 3]
+        )| (
+            text.clone(),
+            rect_key(*bounds),
+            *color
+        ));
+        runs!(
+            owned_texts,
+            |(text, bounds, size, bold, opacity, align): &(
+                String,
+                Bounds,
+                f32,
+                bool,
+                f32,
+                Align
+            )| (
+                text.clone(),
+                rect_key(*bounds),
+                *size,
+                *bold,
+                *opacity,
+                *align as u8
+            )
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2914,6 +3799,524 @@ mod tests {
             indicator_fallback(Some(Icon::Brightness), Language::Turkish),
             "Ekran parlakl\u{131}\u{11f}\u{131}"
         );
+    }
+
+    fn icon_count(painting: &Painting<'_>) -> usize {
+        painting
+            .texts
+            .iter()
+            .chain(painting.colored.iter().map(|(run, _)| run))
+            .filter(|run| matches!(run.font, Font::Icons))
+            .count()
+            + painting.symbols.len()
+    }
+
+    #[test]
+    fn liquid_scene_icons_keep_unmapped_glyphs() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        let media = scene.media.as_mut().unwrap();
+        media.sides = Sides::Jumps;
+        media.repeat = Some(RepeatMode::One);
+
+        let pill = Pill::EXPANDED;
+        let paint = |material| scene.painting(pill, 1.0, pill.radius, false, material);
+        let glass = paint(Material::Glass);
+        let liquid = paint(Material::Liquid);
+        assert_eq!(icon_count(&liquid), icon_count(&glass) + 1);
+        assert!(liquid.symbols.iter().any(|run| run.symbol == Symbol::Pause));
+        for glyph in [ICON_BACK_10, ICON_FORWARD_30, ICON_REPEAT_ONE] {
+            assert!(liquid.texts.iter().any(|run| run.text == glyph));
+        }
+    }
+
+    fn check_liquid_icons(black: &Painting<'_>, glass: &Painting<'_>, liquid: &Painting<'_>) {
+        for painting in [black, glass] {
+            assert!(painting.drops.is_empty());
+            assert!(painting.symbols.is_empty());
+        }
+        assert!(icon_count(glass) > 0);
+        assert!(icon_count(liquid) >= icon_count(glass));
+        assert!(!liquid.symbols.is_empty());
+    }
+
+    fn check_scene_icons(scene: &Scene, pill: Pill) {
+        let paint = |material| scene.painting(pill, 1.0, pill.radius, false, material);
+        check_liquid_icons(
+            &paint(Material::Black),
+            &paint(Material::Glass),
+            &paint(Material::Liquid),
+        );
+    }
+
+    #[test]
+    fn liquid_icons_cover_music_compact_alert_and_bubble() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        check_scene_icons(&scene, Pill::EXPANDED);
+        scene.media = None;
+        scene.icon = Some(Icon::Camera);
+        scene.presentation = Presentation::Compact;
+        check_scene_icons(&scene, Pill::COMPACT);
+        scene.presentation = Presentation::Alert;
+        check_scene_icons(&scene, Pill::ALERT);
+
+        let bubble = Bubble::Symbol(Icon::Camera);
+        let paint = |material| bubble_painting(&bubble, Pill::BUBBLE.width, 1.0, material);
+        check_liquid_icons(
+            &paint(Material::Black),
+            &paint(Material::Glass),
+            &paint(Material::Liquid),
+        );
+    }
+
+    fn center(bounds: Bounds) -> (f32, f32) {
+        (
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        )
+    }
+
+    fn check_drop_spacing(painting: &Painting<'_>, pill: Pill) {
+        for (index, drop) in painting.drops.iter().enumerate() {
+            let (x, y) = center(drop.bounds);
+            let dx = x - x.clamp(pill.radius, pill.width - pill.radius);
+            let dy = y - y.clamp(pill.radius, pill.height - pill.radius);
+            assert!(dx.hypot(dy) + drop.radius <= pill.radius);
+            for other in &painting.drops[..index] {
+                let (other_x, other_y) = center(other.bounds);
+                assert!((x - other_x).hypot(y - other_y) >= drop.radius + other.radius);
+            }
+        }
+    }
+
+    #[test]
+    fn liquid_media_drops_follow_transport_and_show_active_switches() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        let pill = Pill::EXPANDED;
+        fn paint(scene: &Scene) -> Painting<'_> {
+            let pill = Pill::EXPANDED;
+            scene.painting(pill, 1.0, pill.radius, false, Material::Liquid)
+        }
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = Some(true);
+        media.repeat = Some(RepeatMode::All);
+        media.can_previous = false;
+        {
+            let painting = paint(&scene);
+            assert_eq!(painting.drops.len(), 6);
+            check_drop_spacing(&painting, pill);
+            assert_eq!(
+                painting
+                    .drops
+                    .iter()
+                    .filter(|drop| matches!(drop.kind, DropKind::Main))
+                    .count(),
+                1
+            );
+            let hit = |drop: &DropRun| {
+                let (x, y) = center(drop.bounds);
+                MediaButton::at(x, y)
+            };
+            for (button, radius) in [
+                (MediaButton::Previous, 19.0),
+                (MediaButton::PlayPause, 23.0),
+                (MediaButton::Next, 19.0),
+                (MediaButton::Shuffle, 16.0),
+                (MediaButton::Repeat, 16.0),
+            ] {
+                let drop = painting
+                    .drops
+                    .iter()
+                    .find(|drop| hit(drop) == Some(button))
+                    .unwrap();
+                assert_eq!(center(drop.bounds), (button.center_x(), MEDIA_BUTTON_Y));
+                assert_eq!(drop.radius, radius);
+                match button {
+                    MediaButton::Shuffle | MediaButton::Repeat => {
+                        assert!(matches!(drop.kind, DropKind::Lit));
+                        assert!(painting.bars.iter().any(|bar| {
+                            let (x, y) = center(bar.bounds);
+                            x == button.center_x()
+                                && (MEDIA_BUTTON_Y..MEDIA_BUTTON_Y + radius).contains(&y)
+                        }));
+                    }
+                    MediaButton::Previous => assert_eq!(drop.tint, [UNAVAILABLE_OPACITY; 3]),
+                    _ => {}
+                }
+            }
+            assert!(painting.symbols.iter().any(|run| {
+                run.symbol == Symbol::Previous && run.color[3] == UNAVAILABLE_OPACITY
+            }));
+            assert!(painting.symbols.iter().any(|run| {
+                run.symbol == Symbol::Pause && run.color == [0.09, 0.075, 0.12, 1.0]
+            }));
+            check_home_drop(&painting);
+        }
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = Some(false);
+        media.repeat = Some(RepeatMode::Off);
+        {
+            let painting = paint(&scene);
+            assert_eq!(painting.drops.len(), 6);
+            assert!(painting.bars.is_empty());
+            assert!(
+                !painting
+                    .drops
+                    .iter()
+                    .any(|drop| matches!(drop.kind, DropKind::Lit))
+            );
+        }
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = None;
+        media.repeat = None;
+        assert_eq!(paint(&scene).drops.len(), 4);
+    }
+
+    #[test]
+    fn vivid_music_uses_the_cover_for_play_and_active_modes() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.liquid_look = LiquidLook::Vivid;
+        let cover: Arc<[u8]> = Arc::from([1, 2, 3]);
+        scene.media.as_mut().unwrap().artwork = Some(cover.clone());
+        let accent = [255, 255, 255];
+        scene.set_artwork_accent(&cover, accent);
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = Some(true);
+        media.repeat = Some(RepeatMode::One);
+        let pill = Pill::EXPANDED;
+        let drops = |scene: &Scene, material| {
+            scene
+                .painting(pill, 1.0, pill.radius, false, material)
+                .drops
+                .into_iter()
+                .map(|drop| {
+                    let (x, y) = center(drop.bounds);
+                    (
+                        MediaButton::at(x, y),
+                        drop.kind,
+                        drop.tint,
+                        drop.level,
+                        drop.accent,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let vivid = drops(&scene, Material::Liquid);
+        for (button, kind, tint, level, color) in vivid {
+            let (expected_kind, expected_color) = match button {
+                Some(MediaButton::PlayPause) => (DropKind::Main, Some(accent)),
+                Some(MediaButton::Shuffle | MediaButton::Repeat) => (DropKind::Lit, Some(accent)),
+                _ => (DropKind::Clear, None),
+            };
+            assert_eq!(
+                (kind, tint, level, color),
+                (expected_kind, [1.0; 3], None, expected_color)
+            );
+        }
+        let paint = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+        assert!(
+            paint
+                .symbols
+                .iter()
+                .any(|run| { run.symbol == Symbol::Pause && run.color == [1.0; 4] })
+        );
+
+        let media = scene.media.as_mut().unwrap();
+        media.shuffle = Some(false);
+        media.repeat = Some(RepeatMode::Off);
+        assert_eq!(
+            drops(&scene, Material::Liquid)
+                .iter()
+                .filter(|drop| drop.4.is_some())
+                .count(),
+            1
+        );
+
+        let mut clear = scene.clone();
+        clear.liquid_look = LiquidLook::Clear;
+        for material in [Material::Black, Material::Glass] {
+            assert_eq!(drops(&scene, material), drops(&clear, material));
+            assert!(drops(&scene, material).is_empty());
+        }
+        let clear_drops = drops(&clear, Material::Liquid);
+        let mut no_accent = scene.clone();
+        no_accent.media.as_mut().unwrap().artwork_accent = None;
+        assert_eq!(drops(&no_accent, Material::Liquid), clear_drops);
+        let mut no_cover = scene.clone();
+        no_cover.media.as_mut().unwrap().artwork = None;
+        assert_eq!(drops(&no_cover, Material::Liquid), clear_drops);
+        scene.media.as_mut().unwrap().is_music = false;
+        assert_eq!(drops(&scene, Material::Liquid), clear_drops);
+        let fallback = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+        assert!(
+            fallback.symbols.iter().any(|run| {
+                run.symbol == Symbol::Pause && run.color == [0.09, 0.075, 0.12, 1.0]
+            })
+        );
+    }
+
+    fn check_home_drop(painting: &Painting<'_>) {
+        assert!(painting.drops.iter().any(|drop| {
+            let (x, y) = center(drop.bounds);
+            drop.radius == 17.0 && island_core::layout::on_home_shortcut(x, y)
+        }));
+    }
+
+    #[test]
+    fn liquid_timer_drops_stay_within_reach() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.media = None;
+        scene.title = "05:00".into();
+        let pill = Pill::EXPANDED;
+        for has_controls in [true, false] {
+            scene.timer = Some(TimerView {
+                has_controls,
+                running: true,
+                left: Some(500),
+            });
+            let painting = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+            assert_eq!(painting.drops.len(), if has_controls { 3 } else { 1 });
+            assert_eq!(painting.shapes.len(), 1);
+            assert_eq!(painting.shapes[0].fill, [0.0, 0.0, 0.0, 0.45]);
+            assert_eq!(painting.outlines[0].color, [1.0, 1.0, 1.0, 0.16]);
+            assert_eq!(painting.outlines[1].color, [1.0; 4]);
+            assert!(painting.drops.iter().all(|drop| {
+                drop.kind == DropKind::Clear
+                    && drop.tint == [1.0; 3]
+                    && drop.level.is_none()
+                    && drop.accent.is_none()
+            }));
+            check_drop_spacing(&painting, pill);
+            check_home_drop(&painting);
+            if has_controls {
+                for button in TimerButton::ALL {
+                    let drop = painting
+                        .drops
+                        .iter()
+                        .find(|drop| {
+                            let (x, y) = center(drop.bounds);
+                            TimerButton::at(x, y) == Some(button)
+                        })
+                        .unwrap();
+                    assert_eq!(center(drop.bounds), (button.center_x(), 78.0));
+                    assert_eq!(drop.radius, 26.0);
+                    assert!((TIMER_RING_Y - TIMER_BUTTON_SIZE / 2.0 - drop.bounds.y) <= 7.0);
+                }
+                for label in ["Stop", "Pause"] {
+                    assert!(painting.colored.iter().any(|(run, _)| {
+                        run.text == label && run.size == 11.0 && run.bold && run.bounds.y >= 104.0
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn liquid_quick_drops_follow_targets_and_values() {
+        let mut view = quick_view(QuickPage::Main);
+        view.wifi = RadioState::On;
+        view.bluetooth = RadioState::Off;
+        view.privacy = true;
+        let mut scene = playing_music(false);
+        let pill = Pill::EXPANDED;
+        for (volume, brightness, focused) in [
+            (Some((42, false)), Some(75), QuickTarget::Privacy),
+            (
+                Some((42, true)),
+                Some(0),
+                QuickTarget::Control(QuickControl::Volume),
+            ),
+            (None, None, QuickTarget::Settings),
+        ] {
+            view.volume = volume;
+            view.brightness = brightness;
+            view.focused = Some(focused);
+            scene.panel = Some(PanelView::QuickControls(view.clone()));
+            let painting = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+            assert_eq!(painting.drops.len(), QuickTarget::ALL.len());
+            check_drop_spacing(&painting, pill);
+            for target in QuickTarget::ALL {
+                let drop = painting
+                    .drops
+                    .iter()
+                    .find(|drop| {
+                        let (x, y) = center(drop.bounds);
+                        QuickTarget::at(x, y) == Some(target)
+                    })
+                    .unwrap();
+                let (radius, level) = match target {
+                    QuickTarget::Control(QuickControl::Volume) => (
+                        25.0,
+                        volume.and_then(|(percent, muted)| {
+                            (!muted).then_some(f32::from(percent) / 100.0)
+                        }),
+                    ),
+                    QuickTarget::Control(QuickControl::Brightness) => {
+                        (25.0, brightness.map(|percent| f32::from(percent) / 100.0))
+                    }
+                    QuickTarget::Control(_) => (25.0, None),
+                    _ => (17.0, None),
+                };
+                assert_eq!(drop.level, level);
+                assert_eq!(drop.tint, [1.0; 3]);
+                assert_eq!(drop.accent, None);
+                assert_eq!(drop.radius, radius);
+                assert_eq!(
+                    matches!(drop.kind, DropKind::Lit),
+                    target == QuickTarget::Control(QuickControl::Wifi)
+                );
+                if target == focused {
+                    assert_eq!(painting.outlines.len(), 1);
+                    assert_eq!(painting.outlines[0].radius, radius);
+                    assert_eq!(center(painting.outlines[0].bounds), center(drop.bounds));
+                }
+            }
+            let expected = if volume.is_some_and(|(_, muted)| muted) {
+                Symbol::Muted
+            } else {
+                Symbol::Volume
+            };
+            assert!(painting.symbols.iter().any(|run| run.symbol == expected));
+            assert!(
+                painting
+                    .symbols
+                    .iter()
+                    .any(|run| run.symbol == Symbol::Locked)
+            );
+            assert!(
+                painting
+                    .bars
+                    .iter()
+                    .any(|bar| bar.rgb == Some([255, 159, 10]))
+            );
+        }
+    }
+
+    #[test]
+    fn vivid_timer_colors_only_the_buttons_and_filled_ring() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.liquid_look = LiquidLook::Vivid;
+        scene.media = None;
+        scene.timer = Some(TimerView {
+            has_controls: true,
+            running: true,
+            left: Some(580),
+        });
+        let pill = Pill::EXPANDED;
+        let paint = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+        for drop in &paint.drops {
+            let (x, y) = center(drop.bounds);
+            let accent = match TimerButton::at(x, y) {
+                Some(TimerButton::Cancel) => Some([255, 92, 86]),
+                Some(TimerButton::Toggle) => Some([255, 159, 10]),
+                None => None,
+            };
+            assert_eq!(drop.accent, accent);
+        }
+        assert_eq!(
+            paint
+                .drops
+                .iter()
+                .filter(|drop| drop.accent.is_some())
+                .count(),
+            2
+        );
+        assert_eq!(paint.outlines[0].color, [1.0, 1.0, 1.0, 0.16]);
+        assert_eq!(
+            paint.outlines[1].color,
+            [1.0, 159.0 / 255.0, 10.0 / 255.0, 1.0]
+        );
+        assert_eq!(paint.outlines[1].fraction, 0.58);
+    }
+
+    #[test]
+    fn vivid_quick_controls_color_only_radios_on_and_liquid_levels() {
+        let mut scene = playing_music(false);
+        scene.presentation = Presentation::Expanded;
+        scene.liquid_look = LiquidLook::Vivid;
+        let pill = Pill::EXPANDED;
+        let mut view = quick_view(QuickPage::Main);
+        for state in [RadioState::On, RadioState::Off, RadioState::Unknown] {
+            view.wifi = state;
+            view.bluetooth = state;
+            let on = state == RadioState::On;
+            view.volume = Some((72, !on));
+            view.brightness = Some(if on { 80 } else { 0 });
+            scene.panel = Some(PanelView::QuickControls(view.clone()));
+            let paint = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+            assert_eq!(paint.drops.len(), QuickTarget::ALL.len());
+            for drop in &paint.drops {
+                let (x, y) = center(drop.bounds);
+                let (accent, level) = match QuickTarget::at(x, y).unwrap() {
+                    QuickTarget::Control(QuickControl::Wifi | QuickControl::Bluetooth) if on => {
+                        (Some([64, 156, 255]), None)
+                    }
+                    QuickTarget::Control(QuickControl::Volume) if on => {
+                        (Some([182, 120, 255]), Some(0.72))
+                    }
+                    QuickTarget::Control(QuickControl::Brightness) if on => {
+                        (Some([255, 204, 64]), Some(0.8))
+                    }
+                    QuickTarget::Control(QuickControl::Brightness) => (None, Some(0.0)),
+                    _ => (None, None),
+                };
+                assert_eq!((drop.accent, drop.level), (accent, level));
+            }
+        }
+    }
+
+    fn quick_view(page: QuickPage) -> QuickControlsView {
+        QuickControlsView {
+            page,
+            focused: None,
+            calendar: island_core::scheduler::QuickCalendarView {
+                state: CalendarState::NotSet,
+                coming: Vec::new(),
+            },
+            presets: TIMER_PRESETS,
+            mode: StartMode::Timer,
+            modes_offered: true,
+            volume: Some((42, false)),
+            brightness: Some(75),
+            wifi: RadioState::Unknown,
+            bluetooth: RadioState::Unknown,
+            privacy: false,
+        }
+    }
+
+    #[test]
+    fn known_volume_and_brightness_draw_a_slider_not_the_settings_button() {
+        let canvas = Canvas {
+            scale: 1.0,
+            width: 400.0,
+            height: 170.0,
+            corner: 42.0,
+            notch: false,
+            liquid: false,
+            vivid: false,
+        };
+        for (page, button) in [
+            (QuickPage::Volume, "Open Windows sound settings"),
+            (QuickPage::Brightness, "Open Windows display settings"),
+        ] {
+            for level in [None, Some(0), Some(42), Some(100)] {
+                let mut view = quick_view(page);
+                view.volume = level.map(|level| (level, false));
+                view.brightness = level;
+                let painting = quick_controls_panel(&view, &canvas, Language::English, false);
+                assert_eq!(
+                    painting.texts.iter().any(|text| text.text == button),
+                    level.is_none(),
+                    "{page:?} {level:?}"
+                );
+                assert_eq!(painting.owned_labels.len(), usize::from(level.is_some()));
+            }
+        }
     }
 
     #[test]
@@ -2954,26 +4357,14 @@ mod tests {
             Some(QuickPage::Brightness),
             None,
         ] {
-            scene.panel = page.map(|page| {
-                PanelView::QuickControls(QuickControlsView {
-                    page,
-                    focused: None,
-                    calendar: island_core::scheduler::QuickCalendarView {
-                        state: CalendarState::NotSet,
-                        coming: Vec::new(),
-                    },
-                    presets: TIMER_PRESETS,
-                    mode: StartMode::Timer,
-                    modes_offered: true,
-                    volume: Some((42, false)),
-                    brightness: Some(75),
-                    wifi: RadioState::Unknown,
-                    bluetooth: RadioState::Unknown,
-                    privacy: false,
-                })
-            });
+            scene.panel = page.map(|page| PanelView::QuickControls(quick_view(page)));
             let black = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
             let glass = scene.painting(pill, 1.0, pill.radius, false, Material::Glass);
+            let liquid = scene.painting(pill, 1.0, pill.radius, false, Material::Liquid);
+            check_liquid_icons(&black, &glass, &liquid);
+            if page.is_some_and(|page| page != QuickPage::Main) {
+                assert!(liquid.drops.is_empty(), "{page:?}");
+            }
             assert!(covers_canvas(&black.shapes[0]), "{page:?}");
             assert!(!glass.shapes.iter().any(covers_canvas), "{page:?}");
             assert_eq!(black.shapes.len(), glass.shapes.len() + 1, "{page:?}");
@@ -3005,6 +4396,8 @@ mod tests {
                 height: 170.0,
                 corner: 42.0,
                 notch: false,
+                liquid: false,
+                vivid: false,
             };
             let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.owned_colored_labels.len(), 4);
@@ -3039,6 +4432,8 @@ mod tests {
             height: 170.0,
             corner: 42.0,
             notch: false,
+            liquid: false,
+            vivid: false,
         };
         let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
         assert_eq!(painting.owned_colored_labels.len(), 4);
@@ -3128,6 +4523,8 @@ mod tests {
                 height: 170.0,
                 corner: 42.0,
                 notch: false,
+                liquid: false,
+                vivid: false,
             };
             let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.shapes.len(), 7);
@@ -3176,6 +4573,8 @@ mod tests {
                 height: 170.0,
                 corner: 42.0,
                 notch: false,
+                liquid: false,
+                vivid: false,
             };
             let painting = quick_controls_panel(&view, &canvas, Language::Turkish, false);
             assert_eq!(painting.outlines.len(), 1);
@@ -3193,6 +4592,7 @@ mod tests {
     fn playing_music(wave_visible: bool) -> Scene {
         Scene {
             preferences: PresentationPreferences::default(),
+            liquid_look: LiquidLook::default(),
             presentation: Presentation::Compact,
             wave_visible,
             clock: None,
@@ -3313,6 +4713,8 @@ mod tests {
             height: Pill::EXPANDED.height + STRIP_HEIGHT,
             corner: Pill::EXPANDED.radius,
             notch: false,
+            liquid: false,
+            vivid: false,
         };
         let mut strip = Painting::default();
         music_strip(&mut strip, scene.media.as_ref().unwrap(), "Track", &canvas);
@@ -3889,8 +5291,52 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    fn the_shelf_counts_in_the_language_of_the_app() {
+        assert_eq!(shelf_title(1, Language::English), "Shelf · 1 file");
+        assert_eq!(shelf_title(7, Language::English), "Shelf · 7 files");
+        assert_eq!(shelf_title(7, Language::Turkish), "Raf · 7 dosya");
+    }
+
+    #[test]
+    fn the_timer_speaks_the_language_of_the_app() {
+        for (lang, running, words) in [
+            (Language::English, true, ["Running", "Pause", "Stop"]),
+            (Language::English, false, ["Paused", "Resume", "Stop"]),
+            (
+                Language::Turkish,
+                true,
+                ["\u{c7}al\u{131}\u{15f}\u{131}yor", "Duraklat", "Durdur"],
+            ),
+            (
+                Language::Turkish,
+                false,
+                ["Duraklat\u{131}ld\u{131}", "S\u{fc}rd\u{fc}r", "Durdur"],
+            ),
+        ] {
+            assert_eq!(timer_state_label(running, lang), words[0]);
+            assert_eq!(
+                timer_button_label(TimerButton::Toggle, running, lang),
+                words[1]
+            );
+            assert_eq!(
+                timer_button_label(TimerButton::Cancel, running, lang),
+                words[2]
+            );
+        }
+    }
+
+    /// Run it alone, as it changes the language of the whole process.
+    #[test]
+    #[ignore = "writes pictures"]
     fn render_all_readme_island_screenshots() {
+        for (lang, folder) in [(Language::English, ""), (Language::Turkish, "/tr")] {
+            i18n::set(lang);
+            render_readme_island_screenshots(lang, folder);
+        }
+        i18n::set(Language::English);
+    }
+
+    fn render_readme_island_screenshots(lang: Language, folder: &str) {
         use std::sync::Arc;
 
         use super::super::text::Painter;
@@ -3905,7 +5351,11 @@ mod tests {
         };
         use island_core::transfer::{Shown as TransferShown, TransferView};
 
-        let out_dir = format!("{}/../../assets/screenshots", env!("CARGO_MANIFEST_DIR"));
+        let out_dir = format!(
+            "{}/../../assets/screenshots{folder}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
         let scale = 2.0_f32;
         let desktop_bg = [0.095, 0.105, 0.135, 1.0];
         let clock = ClockText {
@@ -4050,12 +5500,17 @@ mod tests {
                     fill: pill_fill,
                     border: pill_border,
                 });
-                bubble_paint = bubble_painting(b, bubble_size.width, scale);
+                bubble_paint = bubble_painting(b, bubble_size.width, scale, material);
                 (bx, by)
             } else {
                 (0.0, 0.0)
             };
 
+            // These have no words of the app in them.
+            let wordless = ["island.png", "notch.png", "glass.png", "music.png"];
+            if !folder.is_empty() && wordless.contains(&filename) {
+                return;
+            }
             let path = format!("{out_dir}/{filename}");
             if bubble.is_some() {
                 Painter::render_layers_to_png(
@@ -4231,9 +5686,8 @@ mod tests {
             companion: None,
             home: None,
             panel: Some(PanelView::Drop(DropView {
-                header: "2 files".into(),
+                header: tf(lang, "2 files", "2 dosya").into(),
                 hovered: Some(Zone::Phone),
-                phone_refusal: None,
                 convert_refusal: None,
             })),
             chime: false,
@@ -4253,17 +5707,18 @@ mod tests {
         // 7. phone.png (phone transfer QR code + music bubble)
         let qr = Arc::new(QrMatrix::encode("http://192.168.1.42:54321/islora-demo-token").unwrap());
         let transfer_activity = Activity {
-            title: "Send to phone".into(),
-            detail: "Wi-Fi · Home".into(),
+            title: tf(lang, "Send to phone", "Telefona g\u{f6}nder").into(),
+            detail: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
             icon: Some(Icon::Phone),
             transfer: Some(TransferView {
                 code: qr,
-                summary: "2 files · 4.8 MB".into(),
-                network: "Wi-Fi · Home".into(),
+                summary: tf(lang, "2 files \u{b7} 4.8 MB", "2 dosya \u{b7} 4,8 MB").into(),
+                network: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
                 warning: None,
                 shown: TransferShown::Waiting {
                     left: "4:05".into(),
                 },
+                finished: None,
                 style: ProgressStyle::Edge,
                 direct: None,
                 offline: false,

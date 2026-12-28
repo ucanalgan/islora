@@ -1,12 +1,14 @@
 //! Sending files to a phone: the code waits to be scanned, the files go, and
 //! the island says so. The server itself lives in the app.
 
+use crate::i18n::{percent as percent_text, t, tf};
 use std::sync::Arc;
 
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis};
 use crate::files::format_size;
 use crate::layout::ProgressStyle;
 use crate::qr::QrMatrix;
+use crate::settings::Language;
 
 /// How long the code waits to be scanned, and waits again after a download
 /// that broke off.
@@ -19,6 +21,7 @@ pub const NUDGE_MS: Millis = 45_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
+    Preparing,
     Waiting { until: Millis },
     Sending { sent: u64 },
     Done { at: Millis },
@@ -43,11 +46,14 @@ pub enum Direct {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transfer {
+    pub lang: Language,
     /// The file's name, or how many there are, for the compact pill.
     pub name: String,
     /// Name and size, for the open view.
     pub summary: String,
     pub total: u64,
+    pub count: usize,
+    pub finished: usize,
     pub code: Arc<QrMatrix>,
     /// Which network the phone has to be on, such as `Wi-Fi · Ev`.
     pub network: String,
@@ -66,6 +72,7 @@ pub struct Transfer {
 /// What the open view shows at this stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
+    Preparing,
     /// The code, with the time it has left, such as `4:12`.
     Waiting {
         left: String,
@@ -84,6 +91,7 @@ pub struct TransferView {
     pub network: String,
     pub warning: Option<String>,
     pub shown: Shown,
+    pub finished: Option<String>,
     pub style: ProgressStyle,
     pub direct: Option<Direct>,
     pub offline: bool,
@@ -110,6 +118,7 @@ impl Transfer {
 
     pub fn activity(&self, now: Millis, style: ProgressStyle) -> Activity {
         let shown = match self.stage {
+            Stage::Preparing => Shown::Preparing,
             Stage::Waiting { until } => Shown::Waiting {
                 left: minutes_and_seconds(until.saturating_sub(now)),
             },
@@ -117,8 +126,8 @@ impl Transfer {
                 permille: self.permille(),
                 amount: format!(
                     "{} / {}",
-                    format_size(sent.min(self.total)),
-                    format_size(self.total)
+                    format_size(sent.min(self.total), self.lang),
+                    format_size(self.total, self.lang)
                 ),
             },
             Stage::Done { .. } => Shown::Done,
@@ -131,6 +140,14 @@ impl Transfer {
             network: self.network.clone(),
             warning: self.warning.clone(),
             shown: shown.clone(),
+            finished: (0 < self.finished && self.finished < self.count).then(|| {
+                format!(
+                    "{}/{} {}",
+                    self.finished,
+                    self.count,
+                    tf(self.lang, "sent", "g\u{f6}nderildi")
+                )
+            }),
             style,
             direct: self.direct.clone(),
             offline: self.offline,
@@ -140,6 +157,13 @@ impl Transfer {
         // The compact pill says how long the code still waits, which a bare
         // "QR" left to be guessed.
         let (leading, trailing, icon, badge, expires_at) = match shown {
+            Shown::Preparing => (
+                self.name.clone(),
+                tf(self.lang, "Preparing", "Haz\u{131}rlan\u{131}yor").into(),
+                Icon::Phone,
+                Bubble::Symbol(Icon::Phone),
+                None,
+            ),
             Shown::Waiting { left } => (
                 self.name.clone(),
                 left,
@@ -149,7 +173,7 @@ impl Transfer {
             ),
             Shown::Sending { .. } => (
                 self.name.clone(),
-                format!("%{percent}"),
+                percent_text(percent),
                 Icon::Phone,
                 Bubble::Count {
                     value: percent.to_string(),
@@ -164,7 +188,7 @@ impl Transfer {
                     _ => now,
                 };
                 (
-                    "Gönderildi".to_owned(),
+                    t("Sent", "Gönderildi").to_owned(),
                     String::new(),
                     Icon::Check,
                     Bubble::Symbol(Icon::Check),
@@ -175,7 +199,7 @@ impl Transfer {
         Activity {
             leading,
             trailing,
-            title: "Telefona gönder".into(),
+            title: t("Send to phone", "Telefona gönder").into(),
             detail: self.summary.clone(),
             icon: Some(icon),
             badge: Some(badge),
@@ -196,7 +220,7 @@ impl Transfer {
             }
             Stage::Waiting { until } => Some(until),
             Stage::Done { at } => Some(at + DONE_MS),
-            Stage::Sending { .. } => None,
+            Stage::Preparing | Stage::Sending { .. } => None,
         }
     }
 }
@@ -207,9 +231,12 @@ mod tests {
 
     pub fn transfer(stage: Stage) -> Transfer {
         Transfer {
+            lang: Language::Turkish,
             name: "tatil.jpg".into(),
             summary: "tatil.jpg · 2,0 MB".into(),
             total: 2 * 1024 * 1024,
+            count: 1,
+            finished: 0,
             code: Arc::new(QrMatrix::encode("http://10.0.0.2:5000/x").expect("fits")),
             network: "Wi-Fi · Ev".into(),
             warning: None,
@@ -233,20 +260,64 @@ mod tests {
         assert!(view(&waiting, NUDGE_MS).nudge);
         // Not once the island's own network is on its way, nor while offline.
         let direct = Transfer {
+            lang: Language::Turkish,
             direct: Some(Direct::Preparing),
             ..waiting.clone()
         };
         assert!(!view(&direct, NUDGE_MS).nudge);
         let offline = Transfer {
+            lang: Language::Turkish,
             offline: true,
             ..waiting.clone()
         };
         assert!(!view(&offline, NUDGE_MS).nudge);
         let visited = Transfer {
+            lang: Language::Turkish,
             nudge_at: None,
             ..waiting
         };
         assert!(!view(&visited, NUDGE_MS).nudge);
+    }
+
+    #[test]
+    fn preparing_shows_the_name_without_a_countdown_or_suggestion() {
+        let mut preparing = transfer(Stage::Preparing);
+        for (lang, label) in [
+            (Language::Turkish, "Haz\u{131}rlan\u{131}yor"),
+            (Language::English, "Preparing"),
+        ] {
+            preparing.lang = lang;
+            let activity = preparing.activity(WAIT_MS, ProgressStyle::Ring);
+            assert_eq!(activity.leading, preparing.name);
+            assert_eq!(activity.trailing, label);
+            assert_eq!(activity.badge, Some(Bubble::Symbol(Icon::Phone)));
+            assert_eq!(activity.expires_at, None);
+            let view = activity.transfer.expect("view");
+            assert_eq!(view.shown, Shown::Preparing);
+            assert!(!view.nudge);
+            assert_eq!(preparing.next_moment(WAIT_MS, true), None);
+            assert_eq!(preparing.next_moment(WAIT_MS, false), None);
+        }
+    }
+
+    #[test]
+    fn only_a_partly_sent_batch_shows_how_many_went() {
+        let mut batch = transfer(Stage::Waiting { until: WAIT_MS });
+        batch.count = 3;
+        for (lang, label) in [
+            (Language::Turkish, "1/3 g\u{f6}nderildi"),
+            (Language::English, "1/3 sent"),
+        ] {
+            batch.lang = lang;
+            for (finished, expected) in [(0, None), (1, Some(label)), (3, None)] {
+                batch.finished = finished;
+                let view = batch
+                    .activity(0, ProgressStyle::Ring)
+                    .transfer
+                    .expect("view");
+                assert_eq!(view.finished.as_deref(), expected);
+            }
+        }
     }
 
     #[test]
@@ -272,6 +343,10 @@ mod tests {
         let activity =
             transfer(Stage::Sending { sent: 1024 * 1024 }).activity(0, ProgressStyle::Edge);
         assert_eq!(activity.trailing, "%50");
+        crate::i18n::set(crate::settings::Language::English);
+        let english =
+            transfer(Stage::Sending { sent: 1024 * 1024 }).activity(0, ProgressStyle::Edge);
+        assert_eq!(english.trailing, "50%");
         assert_eq!(
             activity.badge,
             Some(Bubble::Count {
