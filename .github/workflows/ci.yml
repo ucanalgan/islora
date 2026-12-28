@@ -60,7 +60,7 @@ jobs:
         run: |
           .\scripts\release.ps1
           Get-Content target\release-stage\SHA256SUMS.txt
-      - name: Install, upgrade, migrate and uninstall
+      - name: Install, upgrade, migrate and uninstall (English and Turkish)
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -68,4 +68,6 @@ jobs:
           Invoke-WebRequest 'https://github.com/ucanalgan/islora/releases/download/v1.4.0/islora.exe' -OutFile $previous
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $previous).Hash
           if ($hash -ne '42bb2361221f2402d30e3048609bca49894469e033cdb15897da8f0f178b0a52') { throw "Unexpected Islora 1.4.0 fixture: $hash" }
-          .\scripts\test-installer.ps1 -PreviousStandaloneExe $previous
+          foreach ($language in 'en', 'tr') {
+            .\scripts\test-installer.ps1 -PreviousStandaloneExe $previous -Language $language
+          }

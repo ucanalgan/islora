@@ -4,6 +4,9 @@
 param(
     [Parameter(Mandatory)]
     [string]$PreviousStandaloneExe,
+    [Parameter(Mandatory)]
+    [ValidateSet('en', 'tr')]
+    [string]$Language,
     [string]$Stage = "$PSScriptRoot\..\target\release-stage"
 )
 
@@ -22,7 +25,7 @@ $settings = Join-Path $env:APPDATA 'Islora'
 $config = Join-Path $settings 'config.toml'
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{AE535796-F903-4877-8D05-D3931D46433F}_is1'
-$work = Join-Path $env:RUNNER_TEMP 'islora-setup-test'
+$work = Join-Path $env:RUNNER_TEMP "islora-setup-test-$Language"
 # A machine where Islora was ever used is not a throwaway one.
 if ((Test-Path $entry) -or (Test-Path $settings) -or (Test-Path $app) -or
     (Get-ItemProperty $run -ErrorAction SilentlyContinue).Islora -or
@@ -52,7 +55,7 @@ $round = 0
 function Install([string[]]$Options = @()) {
     $script:round++
     $log = Join-Path $work "setup-$script:round.log"
-    $code = Invoke-Program $setup (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") + $Options)
+    $code = Invoke-Program $setup (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LANG=$Language", "/LOG=`"$log`"") + $Options)
     if ($code -ne 0) { Get-Content $log -Tail 15 | Out-Host }
     $code
 }
@@ -77,13 +80,14 @@ function Start-Copy([string]$Path) {
     Assert ((Get-Copies $Path).Count -eq 1) 'it keeps running'
 }
 
-Write-Host '1. Fresh install'
+Write-Host "1. Fresh install ($Language)"
 Assert ((Install) -eq 0) 'setup succeeds'
 Assert ((Get-Hash $exe) -eq (Get-Hash $staged)) 'the installed exe is the staged one'
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
 Assert ($link.TargetPath -eq $exe) 'the Start menu entry starts it'
 $record = Get-ItemProperty $entry
 Assert ($record.DisplayName -eq 'Islora' -and $record.DisplayVersion -eq $version) 'installed apps shows the version'
+Assert ($record.'Inno Setup: Language' -ceq $Language) "setup saved the $Language language for this installation"
 Assert ($null -eq (Get-RunEntry)) 'the startup entry is left to the app'
 Assert ((Get-Copies $exe).Count -eq 0) 'a silent setup starts nothing that was not running'
 
@@ -136,6 +140,7 @@ Assert ((Install) -eq 0) 'setup succeeds'
 Assert ((Get-Copies $old).Count -eq 0) 'the old copy was closed'
 Assert (Wait-Until { (Get-Copies $exe).Count -eq 1 }) 'the installed copy took over'
 Assert ((Get-Hash $exe) -eq (Get-Hash $staged)) 'the installed exe is the release candidate'
+Assert ((Get-ItemProperty $entry).'Inno Setup: Language' -ceq $Language) "the upgrade saved the $Language language"
 Assert ((Get-RunEntry) -eq "`"$exe`"") 'the startup entry moved'
 Assert (Test-Path $old) 'without being asked, the old exe stays'
 Start-Sleep -Seconds 4
@@ -178,4 +183,5 @@ Assert ((Get-RunEntry) -eq '"C:\Elsewhere\islora.exe"') 'the entry of another co
 Assert (-not (Test-Path $settings)) 'the settings are gone when asked for'
 Assert (Test-Path $own) 'a file of the user beside them stays'
 Remove-ItemProperty $run Islora
-Write-Host 'All installer checks passed.'
+Remove-Item -LiteralPath $own
+Write-Host "All installer checks passed ($Language)."
