@@ -576,17 +576,23 @@ fn watch(shared: Arc<Shared>) {
 }
 
 fn read_head(stream: &mut TcpStream, stop: &AtomicBool) -> io::Result<String> {
-    read_head_with_deadline(stream, Instant::now() + HEAD_DEADLINE, stop)
+    Ok(read_head_with_deadline(stream, Instant::now() + HEAD_DEADLINE, stop)?.text)
+}
+
+#[derive(Debug)]
+pub(super) struct RequestHead {
+    pub text: String,
+    pub body_prefix: Vec<u8>,
 }
 
 pub(super) fn read_head_with_deadline(
     stream: &mut TcpStream,
     deadline: Instant,
     stop: &AtomicBool,
-) -> io::Result<String> {
+) -> io::Result<RequestHead> {
     let mut head = Vec::with_capacity(1024);
     let mut buffer = [0_u8; 1024];
-    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+    loop {
         if stop.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -607,12 +613,24 @@ pub(super) fn read_head_with_deadline(
         if read == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if head.len().saturating_add(read) > MAX_HEAD {
+        let search_from = head.len().saturating_sub(3);
+        head.extend_from_slice(&buffer[..read]);
+        if let Some(boundary) = head[search_from..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let end = search_from + boundary + 4;
+            if end <= MAX_HEAD {
+                return Ok(RequestHead {
+                    body_prefix: head.split_off(end),
+                    text: String::from_utf8_lossy(&head).into_owned(),
+                });
+            }
+        }
+        if head.len() >= MAX_HEAD {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "head too long"));
         }
-        head.extend_from_slice(&buffer[..read]);
     }
-    Ok(String::from_utf8_lossy(&head).into_owned())
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {

@@ -144,14 +144,28 @@ impl Transfer {
             network: self.network.clone(),
             warning: self.warning.clone(),
             shown: shown.clone(),
-            finished: (0 < self.finished && self.finished < self.count).then(|| {
-                format!(
-                    "{}/{} {}",
-                    self.finished,
-                    self.count,
-                    tf(self.lang, "sent", "g\u{f6}nderildi")
-                )
-            }),
+            finished: if self.receive.is_some() {
+                (self.finished > 0).then(|| {
+                    if self.finished == 1 {
+                        tf(self.lang, "1 file received", "1 dosya alındı").into()
+                    } else {
+                        format!(
+                            "{} {}",
+                            self.finished,
+                            tf(self.lang, "files received", "dosya alındı")
+                        )
+                    }
+                })
+            } else {
+                (0 < self.finished && self.finished < self.count).then(|| {
+                    format!(
+                        "{}/{} {}",
+                        self.finished,
+                        self.count,
+                        tf(self.lang, "sent", "g\u{f6}nderildi")
+                    )
+                })
+            },
             style,
             direct: self.direct.clone(),
             offline: self.offline,
@@ -221,6 +235,7 @@ impl Transfer {
     /// When the screen has to change next without anything else happening.
     pub fn next_moment(&self, now: Millis, counting_down: bool) -> Option<Millis> {
         match self.stage {
+            Stage::Waiting { until } if self.receive.is_some() && until <= now => None,
             // The suggestion only changes the open view, which counts down anyway.
             Stage::Waiting { until } if counting_down => {
                 let into_second = until.saturating_sub(now) % 1000;

@@ -595,11 +595,13 @@ impl Island {
         }
     }
 
-    pub fn receive_status(&mut self, status: crate::receive::Status) {
+    pub fn receive_status(&mut self, status: crate::receive::Status, until: Millis, count: usize) {
         if let Some(transfer) = &mut self.transfer
             && transfer.receive.is_some()
         {
             transfer.receive = Some(status);
+            transfer.stage = Stage::Waiting { until };
+            transfer.finished = count;
         }
     }
 
@@ -1425,7 +1427,9 @@ impl Island {
         self.advance_holds(now);
         if let Some(transfer) = &self.transfer {
             let (over, finished) = match transfer.stage {
-                Stage::Waiting { until } => (until <= now, false),
+                // The receiver owns its deadline because an upload can renew
+                // it on the worker before the UI observes the new snapshot.
+                Stage::Waiting { until } => (transfer.receive.is_none() && until <= now, false),
                 Stage::Done { at } => (at + DONE_MS <= now, true),
                 Stage::Preparing | Stage::Sending { .. } => (false, false),
             };

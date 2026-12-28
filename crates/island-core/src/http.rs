@@ -321,13 +321,17 @@ a{{background:#2fbf71;color:#04170c;font-weight:600;text-decoration:none;padding
 pub fn response_head(status: u16, headers: &[(&str, String)]) -> String {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         206 => "Partial Content",
         303 => "See Other",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         410 => "Gone",
+        413 => "Content Too Large",
         416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let mut head = format!("HTTP/1.1 {status} {reason}\r\n");

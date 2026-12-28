@@ -1428,16 +1428,20 @@ impl Scene {
                             ReceiveStatus::Connected => t("Phone connected", "Telefon bağlandı"),
                         };
                         waiting_note(&mut painting, hint, 0.75, None);
-                        if status == ReceiveStatus::Pending {
-                            let approve = canvas.rect(TRANSFER_DIRECT);
+                        if status == ReceiveStatus::Pending || transfer.finished.is_some() {
+                            let action = canvas.rect(TRANSFER_DIRECT);
                             painting.bars.push(BarRun {
-                                bounds: approve,
+                                bounds: action,
                                 opacity: 0.3,
                                 rgb: None,
                             });
                             painting.texts.push(canvas.text(
-                                t("Approve", "Onayla"),
-                                approve,
+                                if status == ReceiveStatus::Pending {
+                                    t("Approve", "Onayla")
+                                } else {
+                                    t("Open folder", "Klasörü aç")
+                                },
+                                action,
                                 12.5,
                                 true,
                                 1.0,

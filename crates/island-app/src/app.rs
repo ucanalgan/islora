@@ -106,7 +106,7 @@ use crate::sources::power::{self, PowerEvent, PowerWatch};
 use crate::sources::privacy::{CameraWatch, MSG_CAMERA};
 use crate::sources::quick_brightness::{MSG_QUICK_BRIGHTNESS, QuickBrightness};
 use crate::sources::quick_radios::{MSG_QUICK_RADIOS, QuickRadios, RadioTarget, RadioUpdate};
-use crate::sources::receiving::Receiving;
+use crate::sources::receiving::{Receiving, Snapshot as ReceiveSnapshot};
 use crate::sources::sharing::{self, Kept, LocalNetwork, MSG_SHARING, Sharing, SharingEvent};
 use crate::sources::update;
 use crate::sources::{
@@ -428,7 +428,7 @@ struct PhoneReceive {
     server: Receiving,
     network: LocalNetwork,
     folder: PathBuf,
-    status: ReceiveStatus,
+    snapshot: ReceiveSnapshot,
 }
 
 struct App {
@@ -1756,11 +1756,14 @@ impl App {
                         return;
                     }
                     if let Some(receiving) = &self.phone_receive {
-                        if receiving.status == ReceiveStatus::Pending
+                        if receiving.snapshot.status == ReceiveStatus::Pending
                             && on_transfer_direct(pill_x, pill_y)
                         {
                             receiving.server.approve();
                             self.update_phone_receive();
+                        } else if receiving.snapshot.count > 0 && on_transfer_direct(pill_x, pill_y)
+                        {
+                            shell::open_folder(&receiving.folder);
                         } else if self.island.transfer_warns()
                             && matches!(self.firewall_watch, Some((_, Reach::Blocked)))
                             && on_transfer_warning(pill_x, pill_y)
@@ -4922,8 +4925,17 @@ impl App {
             self.refresh();
             return;
         };
+        let Ok(destination_dir) = crate::platform::config_fs::ConfigDir::open(&folder) else {
+            self.receive_notice(tf(
+                self.language,
+                "This folder could not be opened. Choose another folder.",
+                "Bu klasör açılamadı. Başka bir klasör seç.",
+            ));
+            self.refresh();
+            return;
+        };
         let now = self.now();
-        let session = Receiving::start(network.address, self.language)
+        let session = Receiving::start(network.address, self.language, destination_dir)
             .ok()
             .and_then(|server| Some((QrMatrix::encode(&server.url)?, server)));
         let Some((code, server)) = session else {
@@ -4932,10 +4944,10 @@ impl App {
             return;
         };
         let receiving = PhoneReceive {
+            snapshot: server.snapshot(),
             server,
             network,
             folder,
-            status: ReceiveStatus::Waiting,
         };
         let destination = receiving
             .folder
@@ -4945,7 +4957,7 @@ impl App {
             .into_owned();
         self.island.start_transfer(Transfer {
             lang: self.language,
-            receive: Some(receiving.status),
+            receive: Some(receiving.snapshot.status),
             name: receive::title(self.language).into(),
             summary: destination,
             total: 0,
@@ -4973,11 +4985,24 @@ impl App {
         let Some(receiving) = &mut self.phone_receive else {
             return;
         };
-        let status = receiving.server.status();
-        if status != receiving.status {
-            receiving.status = status;
-            self.island.receive_status(status);
-            self.phone_got_through();
+        let snapshot = receiving.server.snapshot();
+        let remaining = snapshot
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            self.phone_code_timed_out();
+            self.refresh();
+        } else if snapshot != receiving.snapshot {
+            let status_changed = snapshot.status != receiving.snapshot.status;
+            receiving.snapshot = snapshot;
+            self.island.receive_status(
+                snapshot.status,
+                self.now() + remaining.as_millis() as u64,
+                snapshot.count,
+            );
+            if status_changed {
+                self.phone_got_through();
+            }
             self.refresh();
         }
     }
