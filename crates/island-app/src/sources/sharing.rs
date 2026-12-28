@@ -61,6 +61,7 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 const MOST_CONNECTIONS: usize = 8;
 
 /// The network a phone has to join to reach this computer.
+#[derive(PartialEq, Eq)]
 pub struct LocalNetwork {
     pub address: Ipv4Addr,
     pub name: String,
@@ -472,7 +473,7 @@ fn stop(shared: &Shared) {
     shared.wake.notify_all();
 }
 
-fn random_bytes() -> io::Result<[u8; 13]> {
+pub(super) fn random_bytes() -> io::Result<[u8; 13]> {
     let mut bytes = [0_u8; 13];
     unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
         .ok()
@@ -509,7 +510,7 @@ impl Drop for Connection {
 }
 
 /// Whether a connection came within `ACCEPT_STEP`.
-fn connection_waits(listener: &TcpListener) -> bool {
+pub(super) fn connection_waits(listener: &TcpListener) -> bool {
     let mut socket = [WSAPOLLFD {
         fd: SOCKET(listener.as_raw_socket() as usize),
         events: POLLRDNORM,
@@ -578,7 +579,7 @@ fn read_head(stream: &mut TcpStream, stop: &AtomicBool) -> io::Result<String> {
     read_head_with_deadline(stream, Instant::now() + HEAD_DEADLINE, stop)
 }
 
-fn read_head_with_deadline(
+pub(super) fn read_head_with_deadline(
     stream: &mut TcpStream,
     deadline: Instant,
     stop: &AtomicBool,
@@ -625,7 +626,7 @@ fn respond(stream: &mut impl Write, shared: &Shared, head: &str) -> io::Result<(
     let Some(request) = http::parse_request(head) else {
         return answer(stream, 400, "text/plain", &[], Method::Get, b"");
     };
-    if request.method == Method::Other {
+    if !matches!(request.method, Method::Get | Method::Head) {
         return answer(stream, 405, "text/plain", &[], request.method, b"");
     }
     match http::route(&request.path, &shared.token, shared.kept.count()) {
@@ -675,7 +676,7 @@ fn respond(stream: &mut impl Write, shared: &Shared, head: &str) -> io::Result<(
     }
 }
 
-fn answer(
+pub(super) fn answer(
     stream: &mut impl Write,
     status: u16,
     kind: &str,

@@ -595,6 +595,14 @@ impl Island {
         }
     }
 
+    pub fn receive_status(&mut self, status: crate::receive::Status) {
+        if let Some(transfer) = &mut self.transfer
+            && transfer.receive.is_some()
+        {
+            transfer.receive = Some(status);
+        }
+    }
+
     /// Whether the open view shows the warning, and not something in its place.
     pub fn transfer_warns(&self) -> bool {
         self.transfer.as_ref().is_some_and(|transfer| {
@@ -3608,6 +3616,7 @@ mod tests {
 
     fn transfer() -> Transfer {
         Transfer {
+            receive: None,
             lang: crate::settings::Language::Turkish,
             name: "a.jpg".into(),
             summary: "a.jpg · 1 KB".into(),

@@ -32,6 +32,7 @@ pub mod notifications;
 pub mod presentation;
 pub mod qr;
 pub mod quick_controls;
+pub mod receive;
 pub mod schedule;
 pub mod scheduler;
 pub mod settings;
