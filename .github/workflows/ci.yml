@@ -63,4 +63,9 @@ jobs:
       - name: Install, upgrade, migrate and uninstall
         shell: pwsh
         timeout-minutes: 10
-        run: .\scripts\test-installer.ps1
+        run: |
+          $previous = Join-Path $env:RUNNER_TEMP 'islora-1.4.0.exe'
+          Invoke-WebRequest 'https://github.com/ucanalgan/islora/releases/download/v1.4.0/islora.exe' -OutFile $previous
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $previous).Hash
+          if ($hash -ne '42bb2361221f2402d30e3048609bca49894469e033cdb15897da8f0f178b0a52') { throw "Unexpected Islora 1.4.0 fixture: $hash" }
+          .\scripts\test-installer.ps1 -PreviousStandaloneExe $previous

@@ -1,7 +1,11 @@
 # Installs, upgrades, migrates and uninstalls the staged islora-setup.exe for
 # real. It changes the Start menu, the startup entry and the settings of the
 # account it runs under, so it only runs on a throwaway CI machine.
-param([string]$Stage = "$PSScriptRoot\..\target\release-stage")
+param(
+    [Parameter(Mandatory)]
+    [string]$PreviousStandaloneExe,
+    [string]$Stage = "$PSScriptRoot\..\target\release-stage"
+)
 
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
@@ -116,18 +120,22 @@ Assert ((Get-Hash $config) -eq $settingsBefore) 'the settings are untouched'
 Write-Host '6. Install again with kept settings'
 Assert ((Install) -eq 0) 'setup succeeds'
 Assert ((Get-RunEntry) -eq "`"$exe`"") 'starting with Windows is back'
-Assert ((Uninstall) -eq 0) 'uninstall succeeds'
+Assert ((Uninstall '/DELETESETTINGS') -eq 0) 'uninstall succeeds'
+Assert (-not (Test-Path $settings)) 'the published build starts with clean settings'
 
-Write-Host '7. Move from a single exe'
+Write-Host '7. Upgrade from a published standalone version'
 $oldFolder = Join-Path $work 'Eski kopya ğ'
 New-Item -ItemType Directory -Force $oldFolder | Out-Null
 $old = Join-Path $oldFolder 'islora (1).exe'
-Copy-Item $staged $old
+Assert ((Get-Hash $PreviousStandaloneExe) -ne (Get-Hash $staged)) 'the previous exe differs from the candidate'
+Copy-Item -LiteralPath $PreviousStandaloneExe -Destination $old
 Set-RunEntry "`"$old`""
 Start-Copy $old
+Assert (Test-Path $config) 'the previous version wrote its settings'
 Assert ((Install) -eq 0) 'setup succeeds'
 Assert ((Get-Copies $old).Count -eq 0) 'the old copy was closed'
 Assert (Wait-Until { (Get-Copies $exe).Count -eq 1 }) 'the installed copy took over'
+Assert ((Get-Hash $exe) -eq (Get-Hash $staged)) 'the installed exe is the release candidate'
 Assert ((Get-RunEntry) -eq "`"$exe`"") 'the startup entry moved'
 Assert (Test-Path $old) 'without being asked, the old exe stays'
 Start-Sleep -Seconds 4
