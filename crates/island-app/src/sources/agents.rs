@@ -9,13 +9,15 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use island_core::agents::{AgentRecord, ClaudeEntry, CodexLog, CodexNames, Parsed, parse_claude};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, STILL_ACTIVE,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -24,6 +26,7 @@ const CODEX_TAIL: u64 = 4 * MIB;
 const CODEX_APPEND_LIMIT: u64 = 16 * MIB;
 const CODEX_DEPTH: usize = 6;
 const CODEX_QUIET: Duration = Duration::from_secs(30 * 60);
+const FILE_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceHealth {
@@ -82,9 +85,12 @@ pub struct Reader {
     claude_health: SourceHealth,
     codex_health: SourceHealth,
     claude_entries: BTreeMap<PathBuf, ClaudeEntry>,
+    claude_failures: BTreeMap<PathBuf, SystemTime>,
     codex_logs: BTreeMap<PathBuf, Rollout>,
     names: CodexNames,
     names_stamp: Option<(u64, SystemTime)>,
+    names_failed_since: Option<SystemTime>,
+    codex_refreshed_at: SystemTime,
 }
 
 impl Reader {
@@ -104,9 +110,12 @@ impl Reader {
             claude,
             codex,
             claude_entries: BTreeMap::new(),
+            claude_failures: BTreeMap::new(),
             codex_logs: BTreeMap::new(),
             names: CodexNames::default(),
             names_stamp: None,
+            names_failed_since: None,
+            codex_refreshed_at: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -125,6 +134,9 @@ impl Reader {
             Ok(entries) => entries,
             Err(error) => {
                 self.claude_health = unavailable(&error);
+                if self.claude_health == SourceHealth::Missing {
+                    self.claude_failures.clear();
+                }
                 self.claude_entries.retain(|_, entry| {
                     self.claude_health != SourceHealth::Missing
                         && alive(entry.pid, entry.started_filetime)
@@ -134,6 +146,8 @@ impl Reader {
         };
         let mut health = FileHealth::default();
         let mut next = BTreeMap::new();
+        let mut failures = BTreeMap::new();
+        let now = SystemTime::now();
         for file in entries
             .flatten()
             .filter(|entry| claude_name(&entry.file_name()))
@@ -144,7 +158,16 @@ impl Reader {
             let parsed = match read_claude(&path) {
                 Ok(parsed) => parsed,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => Parsed::Unreadable,
+                Err(_) => {
+                    let since = file
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .or_else(|| self.claude_failures.get(&path).copied())
+                        .unwrap_or(now);
+                    failures.insert(path.clone(), since);
+                    Parsed::Unreadable
+                }
             };
             health.observe(!matches!(parsed, Parsed::Unreadable));
             let entry = match parsed {
@@ -157,6 +180,7 @@ impl Reader {
         }
         self.claude_health = health.finish();
         self.claude_entries = next;
+        self.claude_failures = failures;
     }
 
     // The session watch supplies changed paths and wakes at the deadline.
@@ -165,11 +189,16 @@ impl Reader {
         let Some(folder) = &self.codex else {
             return;
         };
+        self.codex_refreshed_at = now;
         let sessions = folder.join("sessions");
         let index = folder.join("session_index.jsonl");
         let source = ordinary_directory(folder);
-        if source.is_ok() {
-            self.refresh_names(&index);
+        match &source {
+            Ok(()) => self.refresh_names(&index, now),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.names_failed_since = None;
+            }
+            Err(_) => {}
         }
         if let Err(error) = source.and_then(|()| ordinary_directory(&sessions)) {
             self.codex_unavailable(&error, now);
@@ -187,7 +216,7 @@ impl Reader {
                 candidates.extend(
                     self.codex_logs
                         .iter()
-                        .filter(|(_, log)| log.pending)
+                        .filter(|(_, log)| log.needs_retry() && !log.expired(now))
                         .map(|(path, _)| path.clone()),
                 );
             }
@@ -204,63 +233,54 @@ impl Reader {
             }
         }
 
-        let mut health = FileHealth::default();
         let mut budget = CODEX_APPEND_LIMIT;
         for path in candidates {
-            let outcome = codex_metadata(&sessions, &path).and_then(|metadata| {
-                let modified = metadata.modified()?;
-                if expired(modified, now) {
-                    self.codex_logs.remove(&path);
-                    return Ok(None);
+            let log = self.codex_logs.entry(path.clone()).or_default();
+            match log.refresh(&sessions, &path, now, &mut budget) {
+                Ok(()) => {
+                    log.failed_at = None;
+                    log.readable = !matches!(log.log.record(&self.names), Parsed::Unreadable);
                 }
-                let mut file = open_record(&path)?;
-                let metadata = file.metadata()?;
-                let modified = metadata.modified()?;
-                if expired(modified, now) {
-                    self.codex_logs.remove(&path);
-                    return Ok(None);
-                }
-                let log = self
-                    .codex_logs
-                    .entry(path.clone())
-                    .or_insert_with(|| Rollout {
-                        log: CodexLog::default(),
-                        offset: 0,
-                        modified,
-                        pending: false,
-                    });
-                log.modified = modified;
-                log.read(&mut file, metadata.len(), &mut budget)?;
-                Ok(Some(!matches!(
-                    log.log.record(&self.names),
-                    Parsed::Unreadable
-                )))
-            });
-            match outcome {
-                Ok(Some(readable)) => health.observe(readable),
-                Ok(None) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     self.codex_logs.remove(&path);
                 }
-                Err(_) => health.observe(false),
+                Err(_) => log.fail(now),
             }
         }
-        self.codex_logs.retain(|_, log| !expired(log.modified, now));
+        self.codex_logs.retain(|_, log| !log.expired(now));
+        let mut health = FileHealth::default();
+        for log in self.codex_logs.values() {
+            health.observe(log.failed_at.is_none() && log.readable);
+        }
         self.codex_health = health.finish();
     }
 
     fn codex_unavailable(&mut self, error: &io::Error, now: SystemTime) {
         self.codex_health = unavailable(error);
-        self.codex_logs.retain(|_, log| {
-            self.codex_health != SourceHealth::Missing && !expired(log.modified, now)
-        });
+        self.codex_logs
+            .retain(|_, log| self.codex_health != SourceHealth::Missing && !log.expired(now));
+        for log in self.codex_logs.values_mut() {
+            log.fail(now);
+        }
     }
 
-    fn refresh_names(&mut self, index: &Path) {
+    fn refresh_names(&mut self, index: &Path, now: SystemTime) {
+        let mut modified = None;
         let result = (|| {
+            let metadata = fs::symlink_metadata(index)?;
+            if !metadata.is_file() || reparse(&metadata) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let stamp = (metadata.len(), metadata.modified()?);
+            modified = Some(stamp.1);
+            if self.names_stamp == Some(stamp) {
+                return Ok(());
+            }
+
             let mut file = open_record(index)?;
             let metadata = file.metadata()?;
             let stamp = (metadata.len(), metadata.modified()?);
+            modified = Some(stamp.1);
             if self.names_stamp == Some(stamp) {
                 return Ok(());
             }
@@ -276,9 +296,19 @@ impl Reader {
             self.names_stamp = Some(stamp);
             Ok::<_, io::Error>(())
         })();
-        if result.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-            self.names = CodexNames::default();
-            self.names_stamp = None;
+        match result {
+            Ok(()) => self.names_failed_since = None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.names = CodexNames::default();
+                self.names_stamp = None;
+                self.names_failed_since = None;
+            }
+            Err(_) => {
+                self.names_failed_since = modified
+                    .or(self.names_stamp.map(|stamp| stamp.1))
+                    .or(self.names_failed_since)
+                    .or(Some(now));
+            }
         }
     }
 
@@ -315,10 +345,25 @@ impl Reader {
     // The session watch wakes when an idle log can be forgotten.
     #[allow(dead_code)]
     pub fn codex_deadline(&self) -> Option<SystemTime> {
-        self.codex_logs
-            .values()
-            .filter_map(|log| log.modified.checked_add(CODEX_QUIET))
-            .min()
+        self.codex_logs.values().filter_map(Rollout::deadline).min()
+    }
+
+    // The session watch asks when to retry a file read.
+    #[allow(dead_code)]
+    pub fn retry_after(&self) -> Option<Duration> {
+        if self.codex_logs.values().any(|log| log.pending) {
+            return Some(Duration::ZERO);
+        }
+        let now = SystemTime::now();
+        (self.codex_logs.values().any(Rollout::needs_retry)
+            || self
+                .names_failed_since
+                .is_some_and(|since| !expired(since, self.codex_refreshed_at))
+            || self
+                .claude_failures
+                .values()
+                .any(|&since| !expired(since, now)))
+        .then_some(FILE_RETRY)
     }
 }
 
@@ -389,14 +434,22 @@ fn open_record(path: &Path) -> io::Result<File> {
 fn process_alive(pid: u32, started_filetime: u64) -> bool {
     let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(process) => process,
-        Err(error) => return error.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        Err(error) => return access_denied_is_alive(error.code()),
     };
-    let started = creation_time(process);
+    let alive = creation_time(process).and_then(|started| {
+        if !same_start(started, started_filetime) {
+            return Ok(false);
+        }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(process, &mut code) }?;
+        Ok(code == STILL_ACTIVE.0 as u32)
+    });
     let _ = unsafe { CloseHandle(process) };
-    match started {
-        Ok(started) => same_start(started, started_filetime),
-        Err(error) => error.code() == ERROR_ACCESS_DENIED.to_hresult(),
-    }
+    alive.unwrap_or_else(|error| access_denied_is_alive(error.code()))
+}
+
+fn access_denied_is_alive(code: windows::core::HRESULT) -> bool {
+    code == ERROR_ACCESS_DENIED.to_hresult()
 }
 
 fn creation_time(process: HANDLE) -> windows::core::Result<u64> {
@@ -499,19 +552,65 @@ fn expired(modified: SystemTime, now: SystemTime) -> bool {
         .is_ok_and(|age| age >= CODEX_QUIET)
 }
 
+#[derive(Default)]
 struct Rollout {
     log: CodexLog,
     offset: u64,
-    modified: SystemTime,
+    modified: Option<SystemTime>,
+    failed_at: Option<SystemTime>,
+    readable: bool,
     pending: bool,
 }
 
 impl Rollout {
-    fn read(&mut self, file: &mut File, size: u64, budget: &mut u64) -> io::Result<()> {
-        if size < self.offset {
-            self.offset = 0;
-            self.log = CodexLog::default();
+    fn refresh(
+        &mut self,
+        sessions: &Path,
+        path: &Path,
+        now: SystemTime,
+        budget: &mut u64,
+    ) -> io::Result<()> {
+        self.modified = Some(codex_metadata(sessions, path)?.modified()?);
+        if self.expired(now) {
+            return Ok(());
         }
+        let mut file = open_record(path)?;
+        let metadata = file.metadata()?;
+        self.modified = Some(metadata.modified()?);
+        if self.expired(now) {
+            return Ok(());
+        }
+        let size = metadata.len();
+        if size >= self.offset {
+            return self.read(&mut file, size, budget);
+        }
+
+        // Keep the last record if reading the shortened file fails.
+        let mut restarted = Self::default();
+        restarted.read(&mut file, size, budget)?;
+        self.log = restarted.log;
+        self.offset = restarted.offset;
+        self.pending = restarted.pending;
+        Ok(())
+    }
+
+    fn fail(&mut self, now: SystemTime) {
+        self.pending = false;
+        self.failed_at.get_or_insert(now);
+    }
+
+    fn needs_retry(&self) -> bool {
+        self.pending || self.failed_at.is_some()
+    }
+
+    fn deadline(&self) -> Option<SystemTime> {
+        self.modified.or(self.failed_at)?.checked_add(CODEX_QUIET)
+    }
+
+    fn expired(&self, now: SystemTime) -> bool {
+        self.deadline().is_some_and(|deadline| now >= deadline)
+    }
+    fn read(&mut self, file: &mut File, size: u64, budget: &mut u64) -> io::Result<()> {
         self.pending = size > self.offset;
         if !self.pending {
             return Ok(());
@@ -545,7 +644,7 @@ impl Rollout {
                 result => result?,
             };
             if n == 0 {
-                break;
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
             self.log.feed(&bytes[..n]);
             self.offset += n as u64;
@@ -853,6 +952,245 @@ mod tests {
     }
 
     #[test]
+    fn an_exited_process_with_an_open_handle_is_dead() {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe");
+        let mut child = Command::new(cmd)
+            .arg("/?")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait().unwrap();
+        let started = creation_time(HANDLE(child.as_raw_handle())).unwrap();
+        let held = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.unwrap();
+        let observed = creation_time(held);
+        let _ = unsafe { CloseHandle(held) };
+        assert_eq!(observed.unwrap(), started);
+        assert!(!process_alive(pid, started));
+    }
+
+    #[test]
+    fn access_denied_counts_as_alive() {
+        use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
+
+        assert!(access_denied_is_alive(ERROR_ACCESS_DENIED.to_hresult()));
+        assert!(!access_denied_is_alive(
+            ERROR_INVALID_PARAMETER.to_hresult()
+        ));
+    }
+
+    #[test]
+    fn claude_reads_at_most_256_files() {
+        let temp = Temp::new();
+        for n in 0..257 {
+            temp.record(&format!("{n}.json"), claude_text("busy"));
+        }
+        let mut reader = temp.claude();
+        reader.refresh_claude_with(|_, _| true);
+        assert_eq!(reader.update().records.len(), 256);
+    }
+
+    #[test]
+    fn claude_does_not_use_an_oversized_file() {
+        let temp = Temp::new();
+        let mut text = claude_text("busy");
+        text.push_str(&" ".repeat(256 * 1024 - text.len()));
+        temp.record("fits.json", &text);
+        temp.record("too-big.json", format!("{text} "));
+        let mut reader = temp.claude();
+        reader.refresh_claude_with(|_, _| true);
+        assert_eq!(reader.update().records.len(), 1);
+        fs::remove_file(temp.0.join("sessions/fits.json")).unwrap();
+        reader.refresh_claude_with(|_, _| true);
+        assert!(reader.update().records.is_empty());
+        assert_eq!(reader.update().claude, SourceHealth::Unreadable);
+        assert_eq!(reader.retry_after(), None);
+    }
+
+    #[test]
+    fn disabled_sources_are_off() {
+        let mut reader = Reader::new(None, None);
+        reader.refresh_claude();
+        reader.refresh_codex(None, SystemTime::now());
+        let update = reader.update();
+        assert_eq!(update.claude, SourceHealth::Off);
+        assert_eq!(update.codex, SourceHealth::Off);
+        assert!(update.records.is_empty());
+        assert_eq!(reader.retry_after(), None);
+    }
+
+    #[test]
+    fn a_fresh_codex_scan_skips_old_files() {
+        let temp = Temp::new();
+        let old = temp.record("rollout-old.jsonl", working().replace("demo", "old"));
+        let new = temp.record("rollout-new.jsonl", working());
+        let now = SystemTime::now();
+        let cutoff = now - Duration::from_secs(30 * 60);
+        File::options()
+            .write(true)
+            .open(old)
+            .unwrap()
+            .set_modified(cutoff)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(new)
+            .unwrap()
+            .set_modified(cutoff + Duration::from_secs(1))
+            .unwrap();
+
+        let mut reader = temp.codex();
+        reader.refresh_codex(None, now);
+        let update = reader.update();
+        assert_eq!(update.records.len(), 1);
+        assert_eq!(update.records[0].id, "demo");
+    }
+
+    #[test]
+    fn codex_stays_unreadable_after_an_empty_refresh() {
+        let temp = Temp::new();
+        let file = temp.record("rollout-bad.jsonl", "{\n");
+        let written = fs::metadata(file).unwrap().modified().unwrap();
+        let mut reader = temp.codex();
+        reader.refresh_codex(None, written);
+        assert_eq!(reader.update().codex, SourceHealth::Unreadable);
+        assert_eq!(reader.retry_after(), None);
+
+        reader.refresh_codex(Some(&[]), written + Duration::from_secs(1));
+        assert_eq!(reader.update().codex, SourceHealth::Unreadable);
+        reader.refresh_codex(Some(&[]), written + Duration::from_secs(30 * 60));
+        assert_eq!(reader.update().codex, SourceHealth::Found);
+    }
+
+    #[test]
+    fn a_readable_unchanged_codex_file_keeps_health_found() {
+        let temp = Temp::new();
+        temp.record("rollout-good.jsonl", working());
+        let mut reader = temp.codex();
+        reader.refresh_codex(None, SystemTime::now());
+        let bad = temp.record("rollout-bad.jsonl", "{\n");
+        reader.refresh_codex(Some(&[bad]), SystemTime::now());
+        let update = reader.update();
+        assert_eq!(update.records.len(), 1);
+        assert_eq!(update.codex, SourceHealth::Found);
+    }
+
+    #[test]
+    fn the_codex_append_budget_requests_an_immediate_retry() {
+        use std::io::Write;
+
+        let temp = Temp::new();
+        let file = temp.record("rollout-demo.jsonl", working());
+        let mut reader = temp.codex();
+        reader.refresh_codex(None, SystemTime::now());
+        let mut writer = OpenOptions::new().append(true).open(&file).unwrap();
+        writer.write_all(&vec![b'x'; 16 * 1024 * 1024]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.write_all(event("task_complete").as_bytes()).unwrap();
+        drop(writer);
+
+        reader.refresh_codex(Some(&[file]), SystemTime::now());
+        assert_eq!(reader.retry_after(), Some(Duration::ZERO));
+        reader.refresh_codex(Some(&[]), SystemTime::now());
+        assert_eq!(reader.update().records[0].state, AgentState::Ready);
+        assert_eq!(reader.retry_after(), None);
+    }
+
+    #[test]
+    fn codex_retries_a_locked_file_and_keeps_its_last_record() {
+        use std::io::Write;
+        let temp = Temp::new();
+        let file = temp.record("rollout-demo.jsonl", working());
+        let mut reader = temp.codex();
+        reader.refresh_codex(None, SystemTime::now());
+
+        let lock = OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        reader.refresh_codex(Some(std::slice::from_ref(&file)), SystemTime::now());
+        assert_eq!(reader.update().records[0].state, AgentState::Working);
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+        reader.refresh_codex(Some(&[]), SystemTime::now());
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+        drop(lock);
+
+        let mut writer = OpenOptions::new().append(true).open(&file).unwrap();
+        writer.write_all(event("task_complete").as_bytes()).unwrap();
+        drop(writer);
+        reader.refresh_codex(Some(&[]), SystemTime::now());
+        assert_eq!(reader.update().records[0].state, AgentState::Ready);
+        assert_eq!(reader.retry_after(), None);
+    }
+
+    #[test]
+    fn codex_stops_retrying_when_the_known_write_time_expires() {
+        let temp = Temp::new();
+        let file = temp.record("rollout-demo.jsonl", working());
+        let written = fs::metadata(&file).unwrap().modified().unwrap();
+        let mut reader = temp.codex();
+        reader.refresh_codex(None, written);
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        reader.refresh_codex(Some(&[file]), written + Duration::from_secs(1));
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+
+        reader.refresh_codex(Some(&[]), written + Duration::from_secs(30 * 60));
+        assert!(reader.update().records.is_empty());
+        assert_eq!(reader.retry_after(), None);
+    }
+
+    #[test]
+    fn a_codex_failure_without_a_write_time_expires_from_its_first_attempt() {
+        let temp = Temp::new();
+        temp.record("ignored.txt", "");
+        let invalid = temp.0.join("sessions/rollout-\0.jsonl");
+        let now = SystemTime::now();
+        let mut reader = temp.codex();
+        reader.refresh_codex(Some(&[invalid]), now);
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+
+        reader.refresh_codex(Some(&[]), now + Duration::from_secs(30 * 60 - 1));
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+        reader.refresh_codex(Some(&[]), now + Duration::from_secs(30 * 60));
+        assert_eq!(reader.retry_after(), None);
+        assert_eq!(reader.update().codex, SourceHealth::Found);
+    }
+
+    #[test]
+    fn claude_retries_a_locked_file_but_a_partial_record_waits_for_a_change() {
+        let temp = Temp::new();
+        let file = temp.record("42.json", claude_text("busy"));
+        let mut reader = temp.claude();
+        reader.refresh_claude_with(|_, _| true);
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        reader.refresh_claude_with(|_, _| true);
+        assert_eq!(reader.update().records[0].state, AgentState::Working);
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+        drop(lock);
+
+        fs::write(&file, "{").unwrap();
+        reader.refresh_claude_with(|_, _| true);
+        assert_eq!(reader.update().records[0].state, AgentState::Working);
+        assert_eq!(reader.retry_after(), None);
+    }
+
+    #[test]
     fn the_configured_folder_takes_precedence_over_the_profile() {
         let temp = Temp::new();
         let default = Some(temp.0.join(".claude"));
@@ -871,6 +1209,28 @@ mod tests {
             default
         );
         assert_eq!(choose_folder(None, Some(OsString::new()), ".codex"), None);
+    }
+
+    #[test]
+    fn names_retry_after_the_index_is_unlocked() {
+        let temp = Temp::new();
+        temp.record("rollout-demo.jsonl", working());
+        let index = temp.0.join("session_index.jsonl");
+        fs::write(&index, "{\"id\":\"demo\",\"thread_name\":\"Sample\"}\n").unwrap();
+        let lock = OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(index)
+            .unwrap();
+        let mut reader = temp.codex();
+        reader.refresh_codex(None, SystemTime::now());
+        assert!(reader.update().records[0].name.is_empty());
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+        drop(lock);
+
+        reader.refresh_codex(Some(&[]), SystemTime::now());
+        assert_eq!(reader.update().records[0].name, "Sample");
+        assert_eq!(reader.retry_after(), None);
     }
 
     #[test]
