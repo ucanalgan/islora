@@ -134,6 +134,7 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Warning => "\u{E7BA}",
         Icon::Cpu => "\u{E950}",
         Icon::Memory => "\u{E964}",
+        Icon::Agent => "\u{E99A}",
     }
 }
 
