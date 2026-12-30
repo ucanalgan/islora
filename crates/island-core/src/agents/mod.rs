@@ -1,9 +1,11 @@
 //! Claude and Codex sessions on this computer, read from the records the two
 //! apps keep. The caller reads the files; only the text is passed in here.
 
+mod board;
 mod claude;
 mod codex;
 
+pub use board::{AgentBoard, AgentRow, AgentsView, ReadyNotice};
 pub use claude::{ClaudeEntry, parse_claude};
 pub use codex::{CodexLog, CodexNames};
 
