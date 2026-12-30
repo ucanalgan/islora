@@ -67,6 +67,7 @@ pub(crate) fn close_overlapped_island_menu(next_bottom: i32) {
 #[derive(Clone, PartialEq)]
 pub enum Command {
     OpenSettings,
+    ReceiveFromPhone,
     ReleaseNotes,
     Quit,
     MuteApp(String),
@@ -79,6 +80,7 @@ const ID_RELEASE_NOTES: usize = 2;
 const ID_QUIT: usize = 3;
 const ID_MUTE_APP: usize = 4;
 const ID_UPDATE: usize = 5;
+const ID_RECEIVE: usize = 6;
 
 const RELEASE_NOTES: &str = concat!(
     "https://github.com/ucanalgan/islora/releases/tag/v",
@@ -206,7 +208,13 @@ fn menu_items(offer_mute: bool, offer_update: bool) -> Vec<usize> {
     if offer_update {
         items.extend([ID_UPDATE, ID_SEPARATOR]);
     }
-    items.extend([ID_SETTINGS, ID_RELEASE_NOTES, ID_SEPARATOR, ID_QUIT]);
+    items.extend([
+        ID_SETTINGS,
+        ID_RECEIVE,
+        ID_RELEASE_NOTES,
+        ID_SEPARATOR,
+        ID_QUIT,
+    ]);
     items
 }
 
@@ -293,6 +301,7 @@ pub fn show_menu(
                     ID_MUTE_APP => crate::i18n::t("Mute this app", "Bu uygulamay\u{131} sustur"),
                     ID_UPDATE => update_label.as_deref().unwrap_or_default(),
                     ID_SETTINGS => crate::i18n::t("Settings", "Ayarlar"),
+                    ID_RECEIVE => island_core::receive::title(crate::i18n::current()),
                     ID_RELEASE_NOTES => {
                         crate::i18n::t("Release notes", "S\u{fc}r\u{fc}m notlar\u{131}")
                     }
@@ -311,6 +320,7 @@ pub fn show_menu(
             ID_MUTE_APP => mute_offer.map(Command::MuteApp),
             ID_UPDATE => Some(Command::Update),
             ID_SETTINGS => Some(Command::OpenSettings),
+            ID_RECEIVE => Some(Command::ReceiveFromPhone),
             ID_RELEASE_NOTES => Some(Command::ReleaseNotes),
             ID_QUIT => Some(Command::Quit),
             _ => None,
@@ -434,7 +444,13 @@ mod tests {
     fn menu_items_offer_mute_first_only_for_a_shown_notification() {
         assert_eq!(
             menu_items(false, false),
-            [ID_SETTINGS, ID_RELEASE_NOTES, ID_SEPARATOR, ID_QUIT]
+            [
+                ID_SETTINGS,
+                ID_RECEIVE,
+                ID_RELEASE_NOTES,
+                ID_SEPARATOR,
+                ID_QUIT
+            ]
         );
         assert_eq!(
             menu_items(true, false),
@@ -442,6 +458,7 @@ mod tests {
                 ID_MUTE_APP,
                 ID_SEPARATOR,
                 ID_SETTINGS,
+                ID_RECEIVE,
                 ID_RELEASE_NOTES,
                 ID_SEPARATOR,
                 ID_QUIT,

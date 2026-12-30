@@ -19,6 +19,7 @@ pub mod power;
 pub mod privacy;
 pub mod quick_brightness;
 pub mod quick_radios;
+pub mod receiving;
 mod registry;
 pub mod screenshots;
 pub mod sharing;

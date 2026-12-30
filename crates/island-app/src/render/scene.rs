@@ -28,6 +28,7 @@ use island_core::quick_controls::{
     BACK_BOUNDS, CALENDAR_SETUP_BOUNDS, Control as QuickControl, MUTE_BOUNDS, PRIVACY_BOUNDS,
     Page as QuickPage, RadioState, SETTINGS_BOUNDS, SLIDER_BOUNDS, Target as QuickTarget,
 };
+use island_core::receive::{self, Status as ReceiveStatus};
 use island_core::scheduler::QuickControlsView;
 use island_core::settings::Language;
 use island_core::shelf::ShelfView;
@@ -1146,8 +1147,25 @@ impl Scene {
                 painting
                     .texts
                     .push(canvas.text(left, time, 12.0, false, 0.6, Align::Trailing));
-                match &transfer.direct {
-                    Some(Direct::Preparing) => {
+                match (transfer.receive, &transfer.direct) {
+                    (Some(status), _) => {
+                        match status {
+                            ReceiveStatus::Waiting => painting.codes.push(CodeRun {
+                                bounds: code,
+                                code: &transfer.code,
+                            }),
+                            ReceiveStatus::Pending | ReceiveStatus::Connected => {
+                                let icon = if status == ReceiveStatus::Connected {
+                                    Icon::Check
+                                } else {
+                                    Icon::Phone
+                                };
+                                painting.texts.push(canvas.icon(glyph(icon), code, 36.0));
+                            }
+                        }
+                        receive::title(i18n::current())
+                    }
+                    (None, Some(Direct::Preparing)) => {
                         let icon = canvas.bounds(
                             TRANSFER_CODE.x,
                             middle_y - 30.0,
@@ -1173,14 +1191,14 @@ impl Scene {
                         ));
                         t("Send without Wi-Fi", "Wi-Fi's\u{131}z g\u{f6}nder")
                     }
-                    Some(Direct::Ready { code: join, .. }) => {
+                    (None, Some(Direct::Ready { code: join, .. })) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: join,
                         });
                         t("1/2 Connect your phone", "1/2 Telefonu ba\u{11f}la")
                     }
-                    Some(Direct::Joined { .. }) => {
+                    (None, Some(Direct::Joined { .. })) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: &transfer.code,
@@ -1188,7 +1206,7 @@ impl Scene {
                         t("2/2 Download the files", "2/2 Dosyalar\u{131} indir")
                     }
                     // No code without a network: Wi-Fi in its place, dimmed.
-                    None if transfer.offline => {
+                    (None, None) if transfer.offline => {
                         let icon = canvas.bounds(
                             TRANSFER_CODE.x,
                             middle_y - 30.0,
@@ -1214,7 +1232,7 @@ impl Scene {
                         ));
                         t("Send to phone", "Telefona g\u{f6}nder")
                     }
-                    _ => {
+                    (None, _) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: &transfer.code,
@@ -1393,39 +1411,78 @@ impl Scene {
                         0.6,
                         Align::Leading,
                     ));
-                    // Some networks keep phones away from computers.
-                    let (hint, opacity) = if transfer.nudge {
-                        (
-                            t(
-                                "Not opening? Try No shared Wi-Fi",
-                                "A\u{e7}\u{131}lmad\u{131} m\u{131}? Ortak Wi-Fi yok'a bas",
+                    if let Some(status) = transfer.receive {
+                        let hint = match status {
+                            ReceiveStatus::Waiting if transfer.nudge => t(
+                                "Check that the phone is on this Wi-Fi",
+                                "Telefonun bu Wi-Fi ağında olduğunu kontrol et",
                             ),
-                            0.9,
-                        )
-                    } else {
-                        (
-                            t(
+                            ReceiveStatus::Waiting => t(
                                 "Scan with your phone's camera",
-                                "Telefonun kameras\u{131}yla okut",
+                                "Telefonun kamerasıyla okut",
                             ),
-                            0.6,
-                        )
-                    };
-                    waiting_note(&mut painting, hint, opacity, None);
-                    let other = canvas.rect(TRANSFER_DIRECT);
-                    painting.bars.push(BarRun {
-                        bounds: other,
-                        opacity: if transfer.nudge { 0.3 } else { 0.14 },
-                        rgb: None,
-                    });
-                    painting.texts.push(canvas.text(
-                        t("No shared Wi-Fi", "Ortak Wi-Fi yok"),
-                        other,
-                        11.5,
-                        true,
-                        1.0,
-                        Align::Center,
-                    ));
+                            ReceiveStatus::Pending => t(
+                                "Your phone is asking to connect",
+                                "Telefonun bağlanmak istiyor",
+                            ),
+                            ReceiveStatus::Connected => t("Phone connected", "Telefon bağlandı"),
+                        };
+                        waiting_note(&mut painting, hint, 0.75, None);
+                        if status == ReceiveStatus::Pending || transfer.finished.is_some() {
+                            let action = canvas.rect(TRANSFER_DIRECT);
+                            painting.bars.push(BarRun {
+                                bounds: action,
+                                opacity: 0.3,
+                                rgb: None,
+                            });
+                            painting.texts.push(canvas.text(
+                                if status == ReceiveStatus::Pending {
+                                    t("Approve", "Onayla")
+                                } else {
+                                    t("Open folder", "Klasörü aç")
+                                },
+                                action,
+                                12.5,
+                                true,
+                                1.0,
+                                Align::Center,
+                            ));
+                        }
+                    } else {
+                        // Some networks keep phones away from computers.
+                        let (hint, opacity) = if transfer.nudge {
+                            (
+                                t(
+                                    "Not opening? Try No shared Wi-Fi",
+                                    "A\u{e7}\u{131}lmad\u{131} m\u{131}? Ortak Wi-Fi yok'a bas",
+                                ),
+                                0.9,
+                            )
+                        } else {
+                            (
+                                t(
+                                    "Scan with your phone's camera",
+                                    "Telefonun kameras\u{131}yla okut",
+                                ),
+                                0.6,
+                            )
+                        };
+                        waiting_note(&mut painting, hint, opacity, None);
+                        let other = canvas.rect(TRANSFER_DIRECT);
+                        painting.bars.push(BarRun {
+                            bounds: other,
+                            opacity: if transfer.nudge { 0.3 } else { 0.14 },
+                            rgb: None,
+                        });
+                        painting.texts.push(canvas.text(
+                            t("No shared Wi-Fi", "Ortak Wi-Fi yok"),
+                            other,
+                            11.5,
+                            true,
+                            1.0,
+                            Align::Center,
+                        ));
+                    }
                 }
                 Some(Direct::Hotspot { network }) => {
                     painting.texts.push(canvas.text(
@@ -3400,6 +3457,7 @@ mod tests {
         let mut scene = playing_music(false);
         scene.presentation = Presentation::Expanded;
         scene.transfer = Some(TransferView {
+            receive: None,
             code: Arc::new(island_core::qr::QrMatrix::encode("Islora").unwrap()),
             summary: "Folder".into(),
             network: "Wi-Fi".into(),
@@ -3440,6 +3498,39 @@ mod tests {
         assert!(painted.texts.iter().any(|run| {
             matches!(run.text, "Stop" | "Durdur") && run.bounds.y == TRANSFER_STOP.y
         }));
+    }
+
+    #[test]
+    fn receiving_replaces_the_qr_with_an_approval_button_only_when_requested() {
+        let mut scene = phone_scene(Shown::Waiting {
+            left: "5:00".into(),
+        });
+        let pill = Pill::EXPANDED;
+        for status in [
+            ReceiveStatus::Waiting,
+            ReceiveStatus::Pending,
+            ReceiveStatus::Connected,
+        ] {
+            scene.transfer.as_mut().unwrap().receive = Some(status);
+            let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+            assert_eq!(
+                painted.codes.len(),
+                usize::from(status == ReceiveStatus::Waiting)
+            );
+            assert_eq!(
+                painted
+                    .texts
+                    .iter()
+                    .any(|run| matches!(run.text, "Approve" | "Onayla")),
+                status == ReceiveStatus::Pending
+            );
+            assert!(
+                !painted
+                    .texts
+                    .iter()
+                    .any(|run| { matches!(run.text, "No shared Wi-Fi" | "Ortak Wi-Fi yok") })
+            );
+        }
     }
 
     #[test]
@@ -5711,6 +5802,7 @@ mod tests {
             detail: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
             icon: Some(Icon::Phone),
             transfer: Some(TransferView {
+                receive: None,
                 code: qr,
                 summary: tf(lang, "2 files \u{b7} 4.8 MB", "2 dosya \u{b7} 4,8 MB").into(),
                 network: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),

@@ -63,8 +63,17 @@ pub fn drag_out(window: HWND, paths: &[String]) -> Result<DROPEFFECT> {
 
 /// Opens a file with the app Windows uses for it.
 pub fn open(path: &str) {
-    let path = HSTRING::from(path);
-    let result = unsafe { ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL) };
+    shell_open(&HSTRING::from(path));
+}
+
+pub fn open_folder(path: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    shell_open(&HSTRING::from_wide(&wide));
+}
+
+fn shell_open(path: &HSTRING) {
+    let result = unsafe { ShellExecuteW(None, w!("open"), path, None, None, SW_SHOWNORMAL) };
     if result.0 as isize <= 32 {
         // Avoid logging a potentially sensitive file path or URI.
         eprintln!(
