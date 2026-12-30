@@ -1636,14 +1636,14 @@ impl Island {
     /// asked. A short task leaves the pill to what lasts and takes the place
     /// right after it, unless it is set to come to the front or was opened.
     fn ranked(&self, now: Millis, dormant: bool) -> Vec<&Activity> {
+        // Session updates can focus the open view even when it is dormant.
+        let open = self
+            .focused
+            .filter(|_| self.expanded && self.contains(Kind::Agents));
         let mut ranked: Vec<&Activity> = self
             .activities
             .iter()
-            .filter(|a| {
-                dormant
-                    || (a.kind == Kind::Agents && self.expanded && self.focused == Some(a.kind))
-                    || a.dormant_at.is_none_or(|at| at > now)
-            })
+            .filter(|a| dormant || open == Some(a.kind) || a.dormant_at.is_none_or(|at| at > now))
             .collect();
         ranked.sort_by_key(|a| a.order(now, self.focused));
         if self.task_layout != TaskLayout::Front && self.focused != Some(Kind::Transfer) {
@@ -2094,6 +2094,66 @@ mod tests {
         assert_eq!(frame.wake_at, None);
         island.set_agents(None, 20);
         assert_eq!(island.frame(20).presentation, Presentation::Hidden);
+    }
+
+    #[test]
+    fn sessions_never_replace_an_open_dormant_view() {
+        let mut island = Island::new();
+        let now = PAUSED_LINGER_MS + 1;
+        island.upsert_media(snapshot(false), 0);
+        assert_eq!(island.frame(now).presentation, Presentation::Hidden);
+        island.peek(now);
+        island.set_hovered(true, now);
+        island.click(now);
+        let frame = island.frame(now);
+        assert_eq!(shown(&frame), Some(Kind::Media));
+        assert_eq!(frame.presentation, Presentation::Expanded);
+
+        for (offset, count) in [(1, 1), (2, 2), (3, 1)] {
+            let now = now + offset;
+            island.set_agents(agents(&vec![(AgentState::Working, 0); count]), now);
+            let frame = island.frame(now);
+            assert_eq!(shown(&frame), Some(Kind::Media));
+            assert_eq!(frame.presentation, Presentation::Expanded);
+        }
+    }
+
+    #[test]
+    fn closing_that_view_leaves_no_stale_focus() {
+        for click in [true, false] {
+            let mut island = Island::new();
+            let now = PAUSED_LINGER_MS + 1;
+            island.upsert_media(snapshot(false), 0);
+            island.peek(now);
+            island.set_hovered(true, now);
+            island.click(now);
+            island.set_agents(agents(&[(AgentState::Working, 0)]), now);
+            assert_eq!(shown(&island.frame(now)), Some(Kind::Media));
+
+            let closed_at = if click {
+                island.click(now + 1);
+                now + 1
+            } else {
+                island.set_hovered(false, now + 1);
+                assert_eq!(shown(&island.frame(now + 1)), Some(Kind::Media));
+                now + 1 + COLLAPSE_DELAY_MS
+            };
+            let frame = island.frame(closed_at);
+            assert_eq!(shown(&frame), Some(Kind::Agents));
+            assert_eq!(frame.presentation, Presentation::Compact);
+            assert_eq!(island.focused, None);
+
+            island.set_hovered(false, closed_at);
+            island.set_camera(Some("Camera".into()));
+            let frame = island.frame(closed_at + 1);
+            assert_eq!(shown(&frame), Some(Kind::Camera));
+            assert_eq!(second(&frame), Some(Kind::Agents));
+
+            island.upsert_media(snapshot(true), closed_at + 2);
+            let frame = island.frame(closed_at + 2);
+            assert_eq!(shown(&frame), Some(Kind::Media));
+            assert_eq!(second(&frame), Some(Kind::Camera));
+        }
     }
 
     #[test]
