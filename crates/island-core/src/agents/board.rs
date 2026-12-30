@@ -76,10 +76,20 @@ pub struct AgentBoard {
 impl AgentBoard {
     /// Replace the current snapshot, keeping the state of sessions still present.
     pub fn update(&mut self, records: Vec<AgentRecord>, now: Millis, unix_now_ms: u64) {
-        let mut previous = std::mem::take(&mut self.sessions);
-        self.sessions.reserve(records.len());
+        // A session that was opened again can still have its old record.
+        let mut newest: HashMap<(AgentApp, String), AgentRecord> = HashMap::new();
         for record in records {
             let key = (record.app, record.id.clone());
+            if newest
+                .get(&key)
+                .is_none_or(|kept| kept.since_unix_ms < record.since_unix_ms)
+            {
+                newest.insert(key, record);
+            }
+        }
+        let mut previous = std::mem::take(&mut self.sessions);
+        self.sessions.reserve(newest.len());
+        for (key, record) in newest {
             let old = previous.remove(&key);
             let same_state = old.as_ref().filter(|session| {
                 session.row.state == record.state && session.since_unix_ms == record.since_unix_ms
@@ -104,7 +114,11 @@ impl AgentBoard {
                     link: record.link,
                 },
                 since_unix_ms: record.since_unix_ms,
-                saw_working: working || old.as_ref().is_some_and(|session| session.saw_working),
+                // A later time without a change of state is a run that was missed.
+                saw_working: working
+                    || old.as_ref().is_some_and(|session| {
+                        session.saw_working || session.since_unix_ms < record.since_unix_ms
+                    }),
                 dismissed: false,
                 notice_at: same_state.and_then(|session| session.notice_at),
             };
@@ -547,6 +561,42 @@ mod tests {
         assert_eq!(view.rows[0].state, Ready);
         assert_eq!(view.rows[0].since, 20_000);
         assert!(board.due_notices(23_000, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_missed_first_run_is_listed_without_a_notice() {
+        let mut board = AgentBoard::default();
+        update(&mut board, 0, vec![record(Claude, "a", Ready, 0)]);
+        assert_eq!(board.view(0, false), None);
+        update(&mut board, 20_000, vec![record(Claude, "a", Ready, 20_000)]);
+        assert_eq!(board.view(20_000, false).unwrap().rows.len(), 1);
+        assert!(board.due_notices(22_000, None, false).is_empty());
+    }
+
+    #[test]
+    fn the_newest_of_two_records_for_a_session_counts() {
+        for newest_first in [false, true] {
+            let mut board = finished_run(10_000);
+            let mut records = vec![
+                record(Claude, "a", Ready, 5_000),
+                record(Claude, "a", Ready, 10_000),
+            ];
+            if newest_first {
+                records.reverse();
+            }
+            update(&mut board, 11_000, records);
+            assert_eq!(board.view(11_000, false).unwrap().rows[0].since, 10_000);
+            assert_eq!(board.due_notices(12_000, None, false).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_run_is_as_long_as_its_records_say() {
+        let mut board = AgentBoard::default();
+        update(&mut board, 0, vec![record(Claude, "a", Working, 0)]);
+        // Read late: the record's own time is what counts.
+        update(&mut board, 11_000, vec![record(Claude, "a", Ready, 9_999)]);
+        assert!(board.due_notices(13_000, None, false).is_empty());
     }
 
     #[test]
