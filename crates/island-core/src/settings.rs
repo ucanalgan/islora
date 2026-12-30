@@ -200,6 +200,8 @@ pub struct Activities {
     pub progress_style: Option<ProgressStyle>,
     pub timer_presets: Option<[u64; TIMER_PRESETS.len()]>,
     pub start_mode: Option<StartMode>,
+    pub claude_sessions: Option<bool>,
+    pub codex_sessions: Option<bool>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemNotifications {
@@ -313,6 +315,8 @@ impl Settings {
                     .find(|v| progress.as_deref() == Some(v.setting())),
                 timer_presets: config::read_presets(text),
                 start_mode: config::read_start_mode(text),
+                claude_sessions: boolean(text, "claude_sessions"),
+                codex_sessions: boolean(text, "codex_sessions"),
             },
             notifications: SystemNotifications {
                 notices_off: list(text, "notices_off"),
@@ -419,6 +423,12 @@ impl Activities {
     }
     pub fn start_mode(&self) -> StartMode {
         self.start_mode.unwrap_or_default()
+    }
+    pub fn claude_sessions(&self) -> bool {
+        self.claude_sessions.unwrap_or(false)
+    }
+    pub fn codex_sessions(&self) -> bool {
+        self.codex_sessions.unwrap_or(false)
     }
 }
 impl SystemNotifications {
@@ -590,6 +600,8 @@ impl Feature {
                 "progress_style",
                 "timer_presets",
                 "start_mode",
+                "claude_sessions",
+                "codex_sessions",
                 "quick_controls_timeout",
             ],
             Self::SystemNotifications => &[
@@ -788,6 +800,33 @@ unknown = \"keep\"
         assert!(read("").suppress_native_toast());
         assert!(!read("windows_notifications = \"off\"\n").windows_notifications());
         assert!(!read("suppress_native_toast = \"off\"\n").suppress_native_toast());
+    }
+
+    #[test]
+    fn sessions_are_off_unless_turned_on() {
+        let read = |text| Settings::read(text).activities;
+        let missing = read("config_version = \"2\"\n");
+        assert!(!missing.claude_sessions());
+        assert!(!missing.codex_sessions());
+        let invalid = read("claude_sessions = \"yes\"\ncodex_sessions = \"true\"\n");
+        assert!(!invalid.claude_sessions());
+        assert!(!invalid.codex_sessions());
+        let claude = read("claude_sessions = \"on\"\ncodex_sessions = \"off\"\n");
+        assert!(claude.claude_sessions());
+        assert!(!claude.codex_sessions());
+        let codex = read("claude_sessions = \"off\"\ncodex_sessions = \"on\"\n");
+        assert!(!codex.claude_sessions());
+        assert!(codex.codex_sessions());
+    }
+
+    #[test]
+    fn activities_reset_clears_both_session_keys() {
+        let settings =
+            "config_version = \"2\"\nclaude_sessions = \"on\"\ncodex_sessions = \"on\"\n";
+        assert_eq!(
+            reset_feature(settings, Feature::Activities),
+            "config_version = \"2\"\n"
+        );
     }
 
     #[test]
