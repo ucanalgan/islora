@@ -350,10 +350,8 @@ impl Source {
     }
 
     fn remaining(&self, now: Instant) -> Option<Duration> {
-        let deadline = self
-            .directory
-            .as_ref()
-            .and_then(|_| self.reader.codex_deadline());
+        // Also without a watch, or a silent session would stay for ever.
+        let deadline = self.reader.codex_deadline();
         let deadline = deadline.map(|at| at.duration_since(SystemTime::now()).unwrap_or_default());
         [
             self.retry.map(|at| at.saturating_duration_since(now)),
@@ -797,6 +795,21 @@ mod tests {
         child.0.kill().unwrap();
         child.0.wait().unwrap();
         assert!(update(&updates).records.is_empty());
+    }
+
+    #[test]
+    fn a_session_still_runs_out_after_its_watch_failed() {
+        let temp = Temp::new();
+        let path = temp.sessions().join(ROLLOUT);
+        fs::write(&path, format!("{META}{}", event("task_started"))).unwrap();
+        let mut source = Source::open(Some(temp.0.clone()), true);
+        source.refresh(Changes::All);
+        state(&source.update(), AgentState::Working);
+
+        source.directory = None;
+        source.refresh(Changes::Paths(BTreeSet::new()));
+        let left = source.remaining(Instant::now()).unwrap();
+        assert!(left > Duration::from_secs(60) && left <= Duration::from_secs(30 * 60));
     }
 
     #[test]
