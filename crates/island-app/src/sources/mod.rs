@@ -1,3 +1,4 @@
+pub mod agent_watch;
 pub mod agents;
 pub mod airpods;
 pub mod audio;

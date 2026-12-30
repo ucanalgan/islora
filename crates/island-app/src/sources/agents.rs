@@ -8,7 +8,9 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use island_core::agents::{AgentRecord, ClaudeEntry, CodexLog, CodexNames, Parsed, parse_claude};
+use island_core::agents::{
+    AgentRecord, AgentState, ClaudeEntry, CodexLog, CodexNames, Parsed, parse_claude,
+};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, STILL_ACTIVE,
 };
@@ -37,7 +39,7 @@ pub enum SourceHealth {
 }
 
 // The session watch sends this to the window.
-#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentUpdate {
     pub records: Vec<AgentRecord>,
     pub claude: SourceHealth,
@@ -95,7 +97,6 @@ pub struct Reader {
 
 impl Reader {
     // The session watch owns one reader.
-    #[allow(dead_code)]
     pub fn new(claude: Option<PathBuf>, codex: Option<PathBuf>) -> Self {
         let health = |on| {
             if on {
@@ -120,7 +121,6 @@ impl Reader {
     }
 
     // The session watch calls this after file or process changes.
-    #[allow(dead_code)]
     pub fn refresh_claude(&mut self) {
         self.refresh_claude_with(process_alive);
     }
@@ -184,7 +184,6 @@ impl Reader {
     }
 
     // The session watch supplies changed paths and wakes at the deadline.
-    #[allow(dead_code)]
     pub fn refresh_codex(&mut self, changed: Option<&[PathBuf]>, now: SystemTime) {
         let Some(folder) = &self.codex else {
             return;
@@ -313,7 +312,6 @@ impl Reader {
     }
 
     // The session watch sends the current records and source health.
-    #[allow(dead_code)]
     pub fn update(&self) -> AgentUpdate {
         let mut records: Vec<_> = self
             .claude_entries
@@ -334,7 +332,6 @@ impl Reader {
     }
 
     // The session watch waits for the listed Claude processes.
-    #[allow(dead_code)]
     pub fn processes(&self) -> Vec<(u32, u64)> {
         self.claude_entries
             .values()
@@ -343,13 +340,25 @@ impl Reader {
     }
 
     // The session watch wakes when an idle log can be forgotten.
-    #[allow(dead_code)]
     pub fn codex_deadline(&self) -> Option<SystemTime> {
         self.codex_logs.values().filter_map(Rollout::deadline).min()
     }
 
+    /// The files of the Codex sessions that are working right now.
+    pub fn working_codex(&self) -> Vec<PathBuf> {
+        self.codex_logs
+            .iter()
+            .filter(|(_, log)| {
+                matches!(
+                    log.log.record(&self.names),
+                    Parsed::Entry(record) if record.state == AgentState::Working
+                )
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     // The session watch asks when to retry a file read.
-    #[allow(dead_code)]
     pub fn retry_after(&self) -> Option<Duration> {
         if self.codex_logs.values().any(|log| log.pending) {
             return Some(Duration::ZERO);
