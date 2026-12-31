@@ -91,6 +91,7 @@ pub struct Reader {
     names_stamp: Option<(u64, SystemTime)>,
     names_failed_since: Option<SystemTime>,
     codex_refreshed_at: SystemTime,
+    stop: Option<Box<dyn Fn() -> bool>>,
 }
 
 impl Reader {
@@ -115,7 +116,13 @@ impl Reader {
             names_stamp: None,
             names_failed_since: None,
             codex_refreshed_at: SystemTime::UNIX_EPOCH,
+            stop: None,
         }
+    }
+
+    /// A long Codex scan asks between files whether to give up.
+    pub fn stop_when(&mut self, stop: impl Fn() -> bool + 'static) {
+        self.stop = Some(Box::new(stop));
     }
 
     // The session watch calls this after file or process changes.
@@ -220,8 +227,14 @@ impl Reader {
             }
             None => {
                 let mut unavailable = Vec::new();
-                if let Err(error) = codex_files(&sessions, 1, &mut candidates, &mut unavailable) {
+                let stopped = || self.stopped();
+                let result = codex_files(&sessions, 1, &mut candidates, &mut unavailable, &stopped);
+                if let Err(error) = result {
                     self.codex_unavailable(&error, now);
+                    return;
+                }
+                // A listing that was given up says nothing about the other files.
+                if self.stopped() {
                     return;
                 }
                 self.codex_logs.retain(|path, _| {
@@ -233,6 +246,9 @@ impl Reader {
 
         let mut budget = CODEX_APPEND_LIMIT;
         for path in candidates {
+            if self.stopped() {
+                return;
+            }
             let log = self.codex_logs.entry(path.clone()).or_default();
             match log.refresh(&sessions, &path, now, &mut budget) {
                 Ok(()) => {
@@ -251,6 +267,10 @@ impl Reader {
             health.observe(log.failed_at.is_none() && log.readable);
         }
         self.codex_health = health.finish();
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop())
     }
 
     fn codex_unavailable(&mut self, error: &io::Error, now: SystemTime) {
@@ -525,8 +545,12 @@ fn codex_files(
     depth: usize,
     found: &mut BTreeSet<PathBuf>,
     unavailable: &mut Vec<PathBuf>,
+    stopped: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
+        if stopped() {
+            break;
+        }
         let Ok(entry) = entry else {
             unavailable.push(folder.to_owned());
             continue;
@@ -536,7 +560,7 @@ fn codex_files(
             Ok(metadata) if reparse(&metadata) => {}
             Ok(metadata) if metadata.is_dir() && depth < CODEX_DEPTH => {
                 let result = ordinary_directory(&path)
-                    .and_then(|()| codex_files(&path, depth + 1, found, unavailable));
+                    .and_then(|()| codex_files(&path, depth + 1, found, unavailable, stopped));
                 if result.is_err_and(|error| {
                     !matches!(
                         error.kind(),
@@ -1236,6 +1260,23 @@ mod tests {
         assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
         reader.refresh_codex(Some(&[]), now + CODEX_QUIET);
         assert_eq!(reader.retry_after(), None);
+    }
+
+    #[test]
+    fn a_stopped_scan_reads_no_more_files() {
+        let temp = Temp::new();
+        for index in 0..8 {
+            temp.record(&format!("rollout-{index}.jsonl"), working());
+        }
+        let mut reader = temp.codex();
+        let asked = std::cell::Cell::new(0);
+        reader.stop_when(move || {
+            asked.set(asked.get() + 1);
+            asked.get() > 12
+        });
+        reader.refresh_codex(None, SystemTime::now());
+        let read = reader.codex_logs.len();
+        assert!(read > 0 && read < 8, "{read} files read");
     }
 
     #[test]

@@ -150,6 +150,7 @@ const TIMER_DIRECT_RESULT: usize = 22;
 const TIMER_NETWORK_RESULT: usize = 23;
 const TIMER_FIREWALL_AGAIN: usize = 24;
 const TIMER_PHONE_RECEIVE: usize = 25;
+const TIMER_AGENTS_RESULT: usize = 26;
 /// How often a firewall in the way is looked at again. Windows has no event for
 /// it, and this runs only while the open code warns of it.
 const FIREWALL_AGAIN_MS: u32 = 3_000;
@@ -522,7 +523,7 @@ struct LocalizedAgentView {
 
 struct AgentWatching {
     switches: (bool, bool),
-    _watch: AgentWatch,
+    watch: AgentWatch,
     updates: Receiver<AgentUpdate>,
 }
 
@@ -1237,7 +1238,8 @@ fn agent_watch_needs_restart(
     current: (bool, bool),
     settings_shown: bool,
 ) -> bool {
-    // The worker can lose a directory watch even while its records are still readable.
+    // The worker can lose a directory watch even while its records are still readable,
+    // so it is asked to look again.
     wanted != current || (settings_shown && wanted != (false, false))
 }
 
@@ -1478,7 +1480,6 @@ impl App {
         if switches != current {
             self.clear_agent_notice();
         }
-        self.agent_watch = None;
         if !switches.0 {
             self.agent_health.0 = SourceHealth::Off;
         }
@@ -1486,6 +1487,7 @@ impl App {
             self.agent_health.1 = SourceHealth::Off;
         }
         if switches == (false, false) {
+            self.agent_watch = None;
             self.agent_board = AgentBoard::default();
             self.agent_records = Vec::new();
             self.agent_view = None;
@@ -1498,10 +1500,18 @@ impl App {
         self.update_agent_board(self.now());
         let claude = switches.0.then(claude_folder).flatten();
         let codex = switches.1.then(codex_folder).flatten();
+        // A running worker is kept, so that what it has read is not forgotten.
+        if let Some(watching) = &mut self.agent_watch
+            && watching.watch.look_again(claude.clone(), codex.clone())
+        {
+            watching.switches = switches;
+            return true;
+        }
+        self.agent_watch = None;
         let (watch, updates) = AgentWatch::start(self.island_window, claude, codex);
         self.agent_watch = Some(AgentWatching {
             switches,
-            _watch: watch,
+            watch,
             updates,
         });
         true
@@ -1531,9 +1541,20 @@ impl App {
         let Some(watch) = &self.agent_watch else {
             return;
         };
-        let Some(update) = watch.updates.try_iter().last() else {
+        let Some(mut update) = watch.updates.try_iter().last() else {
             return;
         };
+        // A list sent before a switch was turned off can still be waiting.
+        let switches = watch.switches;
+        update
+            .records
+            .retain(|record| watches_agent(switches, record.app));
+        if !switches.0 {
+            update.claude = SourceHealth::Off;
+        }
+        if !switches.1 {
+            update.codex = SourceHealth::Off;
+        }
         let health = (update.claude, update.codex);
         if self.agent_health != health {
             self.agent_health = health;
@@ -1913,6 +1934,10 @@ impl App {
             TIMER_LISTED_RESULT => {
                 self.cancel_timer(TIMER_LISTED_RESULT);
                 self.on_listed();
+            }
+            TIMER_AGENTS_RESULT => {
+                self.cancel_timer(TIMER_AGENTS_RESULT);
+                self.on_agents();
             }
             TIMER_FIREWALL_AGAIN => {
                 self.cancel_timer(TIMER_FIREWALL_AGAIN);
@@ -8539,7 +8564,10 @@ unsafe extern "system" fn island_proc(
             }
         }
         MSG_AGENTS => {
-            with_app(App::on_agents);
+            // The list waits in its channel, so a busy App only puts it off.
+            if with_app(App::on_agents).is_none() {
+                unsafe { SetTimer(Some(hwnd), TIMER_AGENTS_RESULT, UPDATE_RETRY_MS, None) };
+            }
         }
         MSG_NOTIFICATIONS => {
             with_app(App::on_notifications);

@@ -9,8 +9,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,9 +44,19 @@ const MAX_PATHS: usize = 256;
 const MAX_PROCESSES: usize = 32;
 const BUFFER_WORDS: usize = 8192;
 
+/// The session folders to watch, Claude's and then Codex's.
+type Folders = [Option<PathBuf>; 2];
+
+/// What the app tells the worker.
+struct Shared {
+    stop: OwnedHandle,
+    look: OwnedHandle,
+    wanted: Mutex<Folders>,
+}
+
 // The app owns the watch while either session source is enabled.
 pub struct AgentWatch {
-    stop: Option<Arc<OwnedHandle>>,
+    shared: Option<Arc<Shared>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -59,36 +69,61 @@ impl AgentWatch {
     ) -> (Self, Receiver<AgentUpdate>) {
         let (send, receive) = mpsc::channel();
         let mut watch = Self {
-            stop: None,
+            shared: None,
             worker: None,
         };
         if (claude.is_some() || codex.is_some())
-            && let Ok(stop) = new_event()
+            && let (Ok(stop), Ok(look)) = (new_event(), new_event())
         {
-            let stop = Arc::new(stop);
-            let worker_stop = stop.clone();
+            let shared = Arc::new(Shared {
+                stop,
+                look,
+                wanted: Mutex::new([claude, codex]),
+            });
+            let worker_shared = shared.clone();
             let window = hwnd.0 as isize;
             if let Ok(worker) =
                 thread::Builder::new()
                     .name("agent-sessions".into())
                     .spawn(move || {
-                        run(HWND(window as _), &worker_stop, claude, codex, &send);
+                        run(HWND(window as _), &worker_shared, &send);
                     })
             {
-                watch.stop = Some(stop);
+                watch.shared = Some(shared);
                 watch.worker = Some(worker);
             }
         }
         (watch, receive)
     }
+
+    /// Asks the worker to watch these folders and to open a watch that is
+    /// missing or lost. What it has learned of a folder stays. False if there
+    /// is no worker to ask.
+    pub fn look_again(&self, claude: Option<PathBuf>, codex: Option<PathBuf>) -> bool {
+        let (Some(shared), Some(worker)) = (&self.shared, &self.worker) else {
+            return false;
+        };
+        if worker.is_finished() {
+            return false;
+        }
+        *shared.wanted() = [claude, codex];
+        // SAFETY: The watch owns the event.
+        unsafe { SetEvent(raw(&shared.look)) }.is_ok()
+    }
+}
+
+impl Shared {
+    fn wanted(&self) -> std::sync::MutexGuard<'_, Folders> {
+        self.wanted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Drop for AgentWatch {
     fn drop(&mut self) {
-        if let Some(stop) = &self.stop {
+        if let Some(shared) = &self.shared {
             // SAFETY: The watch owns the event through the join.
             unsafe {
-                let _ = SetEvent(raw(stop));
+                let _ = SetEvent(raw(&shared.stop));
             }
         }
         if let Some(worker) = self.worker.take() {
@@ -293,6 +328,7 @@ impl Changes {
 }
 
 struct Source {
+    folder: Option<PathBuf>,
     reader: Reader,
     directory: Option<DirectoryWatch>,
     retry: Option<Instant>,
@@ -303,15 +339,14 @@ struct Source {
 
 impl Source {
     fn open(folder: Option<PathBuf>, codex: bool) -> Self {
-        let directory = folder
-            .as_deref()
-            .and_then(|folder| DirectoryWatch::open(&folder.join("sessions"), codex));
+        let directory = watch_sessions(folder.as_deref(), codex);
         let reader = if codex {
-            Reader::new(None, folder)
+            Reader::new(None, folder.clone())
         } else {
-            Reader::new(folder, None)
+            Reader::new(folder.clone(), None)
         };
         Self {
+            folder,
             reader,
             directory,
             retry: None,
@@ -336,7 +371,7 @@ impl Source {
             self.reader.refresh_claude();
         }
 
-        // A missing or failed watch stays off until the app starts a new one.
+        // A missing or failed watch stays off until the app asks to look again.
         self.retry = self
             .directory
             .as_ref()
@@ -344,6 +379,16 @@ impl Source {
             .map(|delay| Instant::now() + delay);
         self.check = (self.directory.is_some() && !self.reader.working_codex().is_empty())
             .then(|| Instant::now() + WORKING_CHECK);
+    }
+
+    /// Opens a watch that is missing or lost, and says whether to read the
+    /// source. A live watch is left alone.
+    fn reopen(&mut self) -> bool {
+        if self.directory.is_some() {
+            return false;
+        }
+        self.directory = watch_sessions(self.folder.as_deref(), self.codex);
+        self.folder.is_some()
     }
 
     fn remaining(&self, now: Instant) -> Option<Duration> {
@@ -377,6 +422,17 @@ impl Source {
         }
         update
     }
+}
+
+fn watch_sessions(folder: Option<&Path>, codex: bool) -> Option<DirectoryWatch> {
+    DirectoryWatch::open(&folder?.join("sessions"), codex)
+}
+
+fn open_source(folder: Option<PathBuf>, codex: bool, shared: &Arc<Shared>) -> Source {
+    let mut source = Source::open(folder, codex);
+    let shared = shared.clone();
+    source.reader.stop_when(move || stopped(raw(&shared.stop)));
+    source
 }
 
 #[derive(Default)]
@@ -442,19 +498,21 @@ fn creation_time(process: HANDLE) -> windows::core::Result<u64> {
 
 enum Wake {
     Stop,
+    Look,
     Timeout,
     Directory(usize),
     Process(usize),
 }
 
 fn wait(
-    stop: HANDLE,
+    shared: &Shared,
     sources: &[Source; 2],
     processes: &Processes,
     remaining: Option<Duration>,
 ) -> Wake {
-    let mut handles = [stop; 3 + MAX_PROCESSES];
-    let mut count = 1;
+    let mut handles = [raw(&shared.stop); 4 + MAX_PROCESSES];
+    handles[1] = raw(&shared.look);
+    let mut count = 2;
     let mut directories = [None; 2];
     for (index, source) in sources.iter().enumerate() {
         if let Some(watch) = &source.directory {
@@ -485,6 +543,8 @@ fn wait(
         Wake::Directory(source)
     } else if (first_process..count).contains(&index) {
         Wake::Process(index - first_process)
+    } else if index == 1 {
+        Wake::Look
     } else {
         Wake::Stop
     }
@@ -519,20 +579,21 @@ fn send_update(
     true
 }
 
-fn run(
-    hwnd: HWND,
-    stop: &OwnedHandle,
-    claude: Option<PathBuf>,
-    codex: Option<PathBuf>,
-    send: &Sender<AgentUpdate>,
-) {
-    let stop = raw(stop);
-    let mut sources = [Source::open(claude, false), Source::open(codex, true)];
+fn run(hwnd: HWND, shared: &Arc<Shared>, send: &Sender<AgentUpdate>) {
+    let stop = raw(&shared.stop);
+    let [claude, codex] = shared.wanted().clone();
+    let mut sources = [
+        open_source(claude, false, shared),
+        open_source(codex, true, shared),
+    ];
     for source in &mut sources {
         if stopped(stop) {
             return;
         }
         source.refresh(Changes::All);
+    }
+    if stopped(stop) {
+        return;
     }
     let mut processes = Processes::default();
     let mut process_refresh = processes.follow(sources[0].reader.processes());
@@ -551,8 +612,36 @@ fn run(
             .chain(process_refresh.then_some(Duration::ZERO))
             .min();
         let mut failed = None;
-        match wait(stop, &sources, &processes, remaining) {
+        let mut looked = false;
+        match wait(shared, &sources, &processes, remaining) {
             Wake::Stop => return,
+            Wake::Look => {
+                // SAFETY: The worker holds the event. It is reset before the
+                // folders are read, so a later request is not lost.
+                unsafe {
+                    let _ = ResetEvent(raw(&shared.look));
+                }
+                let wanted = shared.wanted().clone();
+                for (index, folder) in wanted.into_iter().enumerate() {
+                    let source = &mut sources[index];
+                    if source.folder != folder {
+                        // Turned on or off: only this source starts afresh.
+                        *source = open_source(folder, index == 1, shared);
+                    } else if !source.reopen() {
+                        continue;
+                    }
+                    if stopped(stop) {
+                        return;
+                    }
+                    source.refresh(Changes::All);
+                    if index == 0 {
+                        process_refresh = processes.follow(source.reader.processes());
+                    }
+                }
+                // The app may have dropped rows, so it gets the list again.
+                last = None;
+                looked = true;
+            }
             Wake::Timeout => {}
             Wake::Process(index) => {
                 processes.ended(index);
@@ -578,7 +667,7 @@ fn run(
         if coalesced {
             change_at = None;
         }
-        let mut refreshed = false;
+        let mut refreshed = looked;
         for (index, source) in sources.iter_mut().enumerate() {
             let changes = if failed == Some(index) {
                 source.changed = None;
@@ -941,6 +1030,88 @@ mod tests {
         stop.send(()).unwrap();
         writer.join().unwrap();
         assert!(elapsed < Duration::from_secs(2));
+        assert!(matches!(
+            updates.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut writer = OpenOptions::new().append(true).open(path).unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// A Codex turn whose start now lies before what a first read would cover.
+    fn long_turn(temp: &Temp) -> (PathBuf, AgentWatch, Receiver<AgentUpdate>) {
+        let path = temp.sessions().join(ROLLOUT);
+        fs::write(&path, format!("{META}{}", event("task_started"))).unwrap();
+        let (watch, updates) = temp.watch(true);
+        state(&update(&updates), AgentState::Working);
+        append(&path, &format!("{}\n", "x".repeat(5 * 1024 * 1024)));
+        (path, watch, updates)
+    }
+
+    #[test]
+    fn looking_again_keeps_a_long_running_turn() {
+        let temp = Temp::new();
+        let (path, watch, updates) = long_turn(&temp);
+
+        assert!(watch.look_again(None, Some(temp.0.clone())));
+        state(&update(&updates), AgentState::Working);
+        append(&path, &event("task_complete"));
+        state(&update(&updates), AgentState::Ready);
+    }
+
+    #[test]
+    fn looking_again_finds_a_folder_made_later() {
+        let temp = Temp::new();
+        let (watch, updates) = temp.watch(false);
+        assert_eq!(update(&updates).claude, SourceHealth::Missing);
+
+        let record = temp.sessions().join("demo.json");
+        fs::write(&record, own_record("busy", 1)).unwrap();
+        assert!(watch.look_again(Some(temp.0.clone()), None));
+        let next = update(&updates);
+        assert_eq!(next.claude, SourceHealth::Found);
+        state(&next, AgentState::Working);
+        fs::write(&record, own_record("idle", 2)).unwrap();
+        state(&update(&updates), AgentState::Ready);
+    }
+
+    #[test]
+    fn turning_one_switch_keeps_the_other_source() {
+        let (codex, claude) = (Temp::new(), Temp::new());
+        fs::write(claude.sessions().join("demo.json"), own_record("busy", 1)).unwrap();
+        let (path, watch, updates) = long_turn(&codex);
+
+        assert!(watch.look_again(Some(claude.0.clone()), Some(codex.0.clone())));
+        let both = update(&updates);
+        assert_eq!(both.claude, SourceHealth::Found);
+        assert_eq!(both.records.len(), 2);
+        assert!(both.records.iter().all(|r| r.state == AgentState::Working));
+
+        assert!(watch.look_again(None, Some(codex.0.clone())));
+        let one = update(&updates);
+        assert_eq!(one.claude, SourceHealth::Off);
+        state(&one, AgentState::Working);
+        append(&path, &event("task_complete"));
+        state(&update(&updates), AgentState::Ready);
+    }
+
+    #[test]
+    fn dropping_the_watch_during_a_long_scan_is_quick() {
+        let temp = Temp::new();
+        let sessions = temp.sessions();
+        let text = format!("{META}{}", "{\"type\":\"x\"}\n".repeat(80_000));
+        for index in 0..48 {
+            fs::write(sessions.join(format!("rollout-{index}.jsonl")), &text).unwrap();
+        }
+        let (watch, updates) = temp.watch(true);
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        drop(watch);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // The scan was given up, so there was no list to send.
         assert!(matches!(
             updates.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
