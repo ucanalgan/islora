@@ -94,7 +94,7 @@ To show local agent sessions, open **Settings → Activities → Agent sessions*
 
 Islora has no account and no telemetry. On its own it contacts only two places: GitHub, once a day for new versions, which you can turn off, and the calendar address you set.
 
-It does not read what you copy or type. It reads Windows notifications only if you allow it, to show them, and does not save or send them. Liquid glass reads the part of the screen behind the island to draw it bent; that picture is never saved or sent. Files you send to a phone go directly to it, over plain HTTP, so use a network you trust.
+Apart from agent sessions, if you turn them on, it does not read what you copy or type. It reads Windows notifications only if you allow it, to show them, and does not save or send them. Liquid glass reads the part of the screen behind the island to draw it bent; that picture is never saved or sent. Files you send to a phone go directly to it, over plain HTTP, so use a network you trust.
 
 When you turn on agent sessions, Islora reads the session files that Claude Code and Codex keep in your user profile. Those files contain the conversation. Islora uses only the state, times, project folder and session name. It saves and sends none of that information. The file format is unofficial, so an update to either tool can break this until Islora catches up. Sessions in the browser, in the cloud and in WSL do not appear.
 
@@ -221,7 +221,7 @@ Bunlar **Ayarlar → Görünüm** sayfasında. Kapağın rengi ise **Ayarlar →
 
 Islora hesap istemez ve kullanım verisi toplamaz. Kendiliğinden yalnız iki yere bağlanır: yeni sürüm için günde bir kez GitHub'a (kapatabilirsin) ve senin girdiğin takvim adresine.
 
-Kopyaladıklarını ve yazdıklarını okumaz. Windows bildirimlerini yalnız izin verirsen ve göstermek için okur; kaydetmez, göndermez. Sıvı cam, adayı çizmek için ekranın arkada kalan kısmını okur; bu görüntü kaydedilmez ve gönderilmez. Telefona gönderdiğin dosyalar şifresiz HTTP ile doğrudan telefona gider, bu yüzden güvendiğin bir ağ kullan.
+Ajan oturumlarını açmadığın sürece kopyaladıklarını ve yazdıklarını okumaz. Windows bildirimlerini yalnız izin verirsen ve göstermek için okur; kaydetmez, göndermez. Sıvı cam, adayı çizmek için ekranın arkada kalan kısmını okur; bu görüntü kaydedilmez ve gönderilmez. Telefona gönderdiğin dosyalar şifresiz HTTP ile doğrudan telefona gider, bu yüzden güvendiğin bir ağ kullan.
 
 Ajan oturumlarını açarsan Islora, Claude Code ve Codex'in kullanıcı profilinde tuttuğu oturum dosyalarını okur. Bu dosyalar konuşmayı içerir. Islora yalnızca oturumun durumunu, zaman bilgilerini, proje klasörünü ve oturum adını kullanır. Bu bilgileri kaydetmez ve göndermez. Dosya biçimi resmî olmadığı için bu araçlardan biri güncellendiğinde Islora uyum sağlayana kadar özellik çalışmayabilir. Tarayıcıdaki, buluttaki ve WSL'deki oturumlar görünmez.
 

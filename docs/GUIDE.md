@@ -120,6 +120,8 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `autostart` | `on` starts Islora with Windows. | `on` |
 | `update_check` | `off` stops the daily look for a new version and its notice. Islora keeps the time of the last check and the newer version it found in the same file. | `on` |
 
+A Claude or Codex installed while Islora runs is found when Settings is opened. Sessions in a terminal are listed, but a click cannot open them.
+
 ### Liquid glass
 
 ![Liquid glass on a wallpaper, a white and a dark page: pill, bubble, notch and open view](../assets/screenshots/liquid_surfaces.png)
