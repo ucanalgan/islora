@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::app::DropButton;
 use crate::i18n::{self, t, tf};
 use island_core::MediaSnapshot;
+use island_core::agents::{self, AgentApp, AgentState, AgentsView};
 use island_core::convert::Target;
 use island_core::drop::{
     CONVERT_NOTE, DropView, HEADER, Rect, SHELF_BACK, SHELF_CLEAR, SHELF_FORWARD, SHELF_TILES,
@@ -14,6 +15,7 @@ use island_core::drop::{
     thumbnail, tile_name,
 };
 use island_core::layout::LiquidLook;
+use island_core::layout::{AGENT_ROW_LIMIT, agent_more_rect, agent_row_rect};
 use island_core::layout::{
     COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, COVER_SIZE, COVER_X, COVER_Y, EVENT_HIDE_HEIGHT,
     EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE, HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y,
@@ -312,9 +314,45 @@ pub struct Scene {
     /// A view a drop opened, or the panel for files being dragged.
     pub panel: Option<PanelView>,
     pub transfer: Option<TransferView>,
+    agents: Option<AgentScene>,
     /// The alert's file is shown in its folder, which a button on it offers.
     pub reveal: bool,
     pub companion: Option<Companion>,
+}
+
+#[derive(Clone, PartialEq)]
+struct AgentScene {
+    rows: Vec<AgentRowScene>,
+    more: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct AgentRowScene {
+    app: AgentApp,
+    project: String,
+    name: String,
+    state: AgentState,
+    label: String,
+}
+
+impl AgentScene {
+    fn new(view: &AgentsView, now: Millis) -> Self {
+        Self {
+            rows: view
+                .rows
+                .iter()
+                .take(AGENT_ROW_LIMIT)
+                .map(|row| AgentRowScene {
+                    app: row.app,
+                    project: row.project.clone(),
+                    name: row.name.clone(),
+                    state: row.state,
+                    label: agents::state_text(row, now),
+                })
+                .collect(),
+            more: (view.more > 0).then(|| agents::more_text(view.more)),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -420,6 +458,7 @@ impl Scene {
                 preview: None,
                 panel: frame.panel.clone(),
                 transfer: None,
+                agents: None,
                 reveal: false,
                 companion: None,
             };
@@ -499,6 +538,11 @@ impl Scene {
             preview: activity.preview.clone(),
             panel: None,
             transfer: activity.transfer.clone(),
+            agents: activity
+                .agents
+                .as_ref()
+                .filter(|_| presentation == Presentation::Expanded && activity.kind == Kind::Agents)
+                .map(|view| AgentScene::new(view, now)),
             reveal: activity.reveal && activity.file.is_some(),
             companion,
         }
@@ -639,6 +683,13 @@ impl Scene {
                 timer.left = None;
                 scene.title.clear();
                 scene.detail.clear();
+            }
+            if let Some(agents) = &mut scene.agents {
+                // Keep the list in place as sessions appear, finish or tick.
+                agents.rows.clear();
+                agents.more = None;
+                scene.leading.clear();
+                scene.title.clear();
             }
             if let Some(clock) = &mut scene.clock {
                 clock.clear();
@@ -806,6 +857,9 @@ impl Scene {
         }
         if let (Presentation::Expanded, Some(timer)) = (self.presentation, self.timer) {
             return self.expanded_timer(timer, &canvas, glass);
+        }
+        if let Some(agents) = &self.agents {
+            return expanded_agents(agents, &canvas);
         }
         if self.presentation == Presentation::Alert && self.indicator_alert {
             return self.level_bar(&canvas);
@@ -3104,6 +3158,79 @@ fn shelf_title(total: usize, lang: Language) -> String {
     }
 }
 
+/// The sessions in the open list, with each label trimmed to its own column.
+fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas) -> Painting<'a> {
+    let mut painting = Painting::default();
+    canvas.home_shortcut(&mut painting);
+    let more = agents.more.is_some();
+    for (index, row) in agents.rows.iter().enumerate() {
+        let rect = agent_row_rect(index, agents.rows.len(), more);
+        let middle = rect.y + rect.height / 2.0;
+        let mark_x = rect.x + 7.0;
+        match row.state {
+            AgentState::Working => painting.shapes.push(ShapeRun {
+                bounds: canvas.centered_bounds(mark_x, middle, 3.0),
+                radius: 3.0 * canvas.scale,
+                fill: with_alpha(VIVID_AMBER.map(|channel| f32::from(channel) / 255.0), 1.0),
+                border: None,
+            }),
+            AgentState::Ready => painting.texts.push(canvas.icon(
+                glyph(Icon::Check),
+                canvas.centered_bounds(mark_x, middle, 7.0),
+                12.0,
+            )),
+        }
+
+        let label = |text, left, right, bold, opacity, align| {
+            canvas.text(
+                text,
+                canvas.bounds(left, rect.y, right - left, rect.height),
+                12.5,
+                bold,
+                opacity,
+                align,
+            )
+        };
+
+        painting
+            .texts
+            .push(label(row.app.name(), 41.0, 84.0, true, 1.0, Align::Leading));
+        if !row.project.is_empty() {
+            let end = if row.name.is_empty() { 261.0 } else { 164.0 };
+            painting
+                .texts
+                .push(label(&row.project, 93.0, end, false, 1.0, Align::Leading));
+        }
+        if !row.name.is_empty() {
+            painting
+                .texts
+                .push(label(&row.name, 174.0, 261.0, false, 0.7, Align::Leading));
+        }
+        painting.texts.push(TextRun {
+            even_digits: true,
+            ..label(
+                &row.label,
+                269.0,
+                rect.x + rect.width,
+                false,
+                1.0,
+                Align::Trailing,
+            )
+        });
+    }
+    if let Some(text) = &agents.more {
+        painting.texts.push(canvas.text(
+            text,
+            canvas.rect(agent_more_rect(agents.rows.len())),
+            12.5,
+            false,
+            0.6,
+            Align::Center,
+        ));
+    }
+    painting
+}
+
 /// The files kept on the shelf, a few at a time.
 fn shelf_panel<'a>(view: &'a ShelfView, canvas: &Canvas) -> Painting<'a> {
     let mut painting = Painting::default();
@@ -4715,9 +4842,141 @@ mod tests {
             preview: None,
             panel: None,
             transfer: None,
+            agents: None,
             reveal: false,
             companion: None,
         }
+    }
+
+    fn agent_row(
+        app: island_core::agents::AgentApp,
+        state: island_core::agents::AgentState,
+        since: i64,
+        project: &str,
+        name: &str,
+    ) -> island_core::agents::AgentRow {
+        island_core::agents::AgentRow {
+            app,
+            id: project.into(),
+            state,
+            since,
+            project: project.into(),
+            name: name.into(),
+            link: island_core::agents::AgentLink::None,
+        }
+    }
+
+    fn agent_frame(rows: Vec<island_core::agents::AgentRow>, more: usize) -> Frame {
+        use island_core::agents::{AgentState, AgentsView};
+
+        let mut island = island_core::Island::default();
+        island.set_agents(
+            Some(AgentsView {
+                working: rows
+                    .iter()
+                    .filter(|row| row.state == AgentState::Working)
+                    .count(),
+                private: rows
+                    .iter()
+                    .all(|row| row.project.is_empty() && row.name.is_empty()),
+                rows,
+                more,
+            }),
+            0,
+        );
+        let mut frame = island.frame(0);
+        frame.presentation = Presentation::Expanded;
+        frame
+    }
+
+    fn agent_scene(frame: &Frame, now: Millis) -> Scene {
+        let clock = ClockText {
+            time: String::new(),
+            date: String::new(),
+        };
+        Scene::new(frame, &clock, now, None, false)
+    }
+
+    #[test]
+    fn a_long_name_stays_inside_its_column() {
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        let project = "A project whose name is longer than the space provided";
+        let name = "A session whose name is also longer than the space provided";
+        let frame = agent_frame(vec![agent_row(Claude, Working, 0, project, name)], 0);
+        let scene = agent_scene(&frame, 60_000);
+        let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, Material::Black);
+        let text = |value| painting.texts.iter().find(|run| run.text == value).unwrap();
+        let app = text("Claude");
+        let project = text(project);
+        let name = text(name);
+        let state = painting.texts.last().unwrap();
+        assert!(app.bold);
+        assert_eq!(app.size, 12.5);
+        assert!(app.bounds.x + app.bounds.width < project.bounds.x);
+        assert!(project.bounds.x + project.bounds.width < name.bounds.x);
+        assert!(name.bounds.x + name.bounds.width < state.bounds.x);
+        assert_eq!(name.opacity, 0.7);
+        assert!(state.bounds.x + state.bounds.width <= 340.0);
+        assert!(matches!(state.align, Align::Trailing));
+        assert!(state.even_digits);
+    }
+
+    #[test]
+    fn a_row_without_a_name_gives_its_place_to_the_project() {
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        let rows = vec![
+            agent_row(Claude, Working, 0, "Garden", "Seeds"),
+            agent_row(Claude, Working, 0, "Orchard", ""),
+        ];
+        let scene = agent_scene(&agent_frame(rows, 0), 60_000);
+        let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, Material::Black);
+        let bounds = |value| {
+            painting
+                .texts
+                .iter()
+                .find(|run| run.text == value)
+                .unwrap()
+                .bounds
+        };
+        let wide = bounds("Orchard");
+        assert_eq!(wide.x, bounds("Garden").x);
+        assert_eq!(
+            wide.x + wide.width,
+            bounds("Seeds").x + bounds("Seeds").width
+        );
+        assert!(wide.width > bounds("Garden").width);
+    }
+
+    #[test]
+    fn a_private_row_shows_only_app_and_state() {
+        use island_core::agents::{AgentApp::Codex, AgentState::Working};
+        let frame = agent_frame(vec![agent_row(Codex, Working, 0, "", "")], 0);
+        let scene = agent_scene(&frame, 60_000);
+        for material in [Material::Black, Material::Glass, Material::Liquid] {
+            let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, material);
+            let labels: Vec<_> = painting.texts.iter().map(|run| run.text).collect();
+            assert_eq!(labels.len(), 2);
+            assert_eq!(labels[0], "Codex");
+            assert!(["1 min", "1 dk"].contains(&labels[1]));
+            assert!(!painting.shapes.is_empty() || !painting.drops.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_minute_repaints_the_list() {
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        let mut frame = agent_frame(vec![agent_row(Claude, Working, 0, "Garden", "Seeds")], 0);
+        let before = agent_scene(&frame, 59_999);
+        let after = agent_scene(&frame, 60_000);
+        assert!(before == agent_scene(&frame, 59_998));
+        assert!(before != after);
+        assert_ne!(
+            text_geometry(&before, Pill::EXPANDED),
+            text_geometry(&after, Pill::EXPANDED)
+        );
+        assert!(before.differs_only_in_value(&after));
+        frame.presentation = Presentation::Compact;
+        assert!(agent_scene(&frame, 59_999) == agent_scene(&frame, 60_000));
     }
 
     fn text_geometry(scene: &Scene, pill: Pill) -> Vec<(String, u32, u32, u32, u32)> {
@@ -5424,6 +5683,209 @@ mod tests {
         for (lang, folder) in [(Language::English, ""), (Language::Turkish, "/tr")] {
             i18n::set(lang);
             render_readme_island_screenshots(lang, folder);
+        }
+        i18n::set(Language::English);
+    }
+
+    /// Run it alone, as it changes the language of the whole process.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn agent_images() {
+        use std::path::PathBuf;
+
+        use super::super::text::Painter;
+        use island_core::activity::Activity;
+        use island_core::agents::{AgentApp::*, AgentState::*};
+
+        let Some(folder) = std::env::var_os("ISLORA_IMAGES") else {
+            return;
+        };
+        let folder = PathBuf::from(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let now = 300_000;
+        for (language, suffix) in [(Language::English, "en"), (Language::Turkish, "tr")] {
+            i18n::set(language);
+            let mut rows = vec![
+                agent_row(
+                    Claude,
+                    Working,
+                    60_000,
+                    "willow",
+                    t("Phone pickup", "Telefondan al"),
+                ),
+                agent_row(
+                    Codex,
+                    Working,
+                    240_000,
+                    "fern",
+                    t("Fix tests", "Test d\u{fc}zeltmesi"),
+                ),
+                agent_row(
+                    Claude,
+                    Ready,
+                    280_000,
+                    "paper-kite",
+                    t("References", "Kaynak\u{e7}a"),
+                ),
+            ];
+            let open = agent_frame(rows.clone(), 0);
+            let mut compact = open.clone();
+            compact.presentation = Presentation::Compact;
+            let bubble = compact.activity.as_ref().unwrap().bubble();
+            let mut music = playing_music(false);
+            music.leading = t("Morning Train", "Sabah Treni").into();
+            music.detail = "Paper Lanterns".into();
+            let mut private = rows.clone();
+            for row in &mut private {
+                row.project.clear();
+                row.name.clear();
+            }
+            rows.insert(
+                2,
+                agent_row(
+                    Codex,
+                    Working,
+                    -3_600_000,
+                    "a-project-with-a-long-name",
+                    t(
+                        "A longer session title for the preview",
+                        "G\u{f6}rsel i\u{e7}in uzun bir oturum ad\u{131}",
+                    ),
+                ),
+            );
+            let alert = Frame {
+                presentation: Presentation::Alert,
+                activity: Some(Activity {
+                    title: format!("{} \u{b7} islora", t("Ready", "Yan\u{131}t haz\u{131}r")),
+                    icon: Some(Icon::Agent),
+                    ..Activity::new(Kind::Agents)
+                }),
+                ..compact.clone()
+            };
+            let shots = [
+                ("compact", agent_scene(&compact, now), Pill::COMPACT, None),
+                ("music", music, Pill::COMPACT, Some(&bubble)),
+                ("open", agent_scene(&open, now), Pill::EXPANDED, None),
+                (
+                    "more",
+                    agent_scene(&agent_frame(rows, 2), now),
+                    Pill::EXPANDED,
+                    None,
+                ),
+                (
+                    "private",
+                    agent_scene(&agent_frame(private, 0), now),
+                    Pill::EXPANDED,
+                    None,
+                ),
+                ("ready", agent_scene(&alert, now), Pill::ALERT, None),
+            ];
+            for (name, mut scene, mut pill, bubble) in shots {
+                if scene.presentation == Presentation::Compact {
+                    scene.fit =
+                        scene.fit(|text, size, _| text.chars().count() as f32 * size * 0.54);
+                    pill.width = scene.fit.width;
+                }
+                let scale = 2.0;
+                let corner = pill.radius;
+                let pill = pill.scaled(scale);
+                let bubble_pill = Pill::BUBBLE.scaled(scale);
+                let gap = 10.0 * scale;
+                let content_width = pill.width + bubble.map_or(0.0, |_| gap + bubble_pill.width);
+                let width = (content_width + 72.0 * scale).max(460.0 * scale) as u32;
+                let height = (pill.height + 32.0 * scale) as u32;
+                let x = (width as f32 - content_width) / 2.0;
+                let y = 14.0 * scale;
+                let bubble_x = x + pill.width + gap;
+                for (material, material_name) in [
+                    (Material::Black, "black"),
+                    (Material::Glass, "glass"),
+                    (Material::Liquid, "liquid"),
+                ] {
+                    let glass = material != Material::Black;
+                    let mut background = Painting::default();
+                    if glass {
+                        for (bounds, radius, fill) in [
+                            (
+                                Bounds {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: width as f32,
+                                    height: height as f32,
+                                },
+                                0.0,
+                                [0.10, 0.14, 0.24, 1.0],
+                            ),
+                            (
+                                Bounds {
+                                    x: width as f32 * 0.18,
+                                    y: -20.0 * scale,
+                                    width: 190.0 * scale,
+                                    height: 120.0 * scale,
+                                },
+                                60.0 * scale,
+                                [0.22, 0.45, 0.78, 0.48],
+                            ),
+                            (
+                                Bounds {
+                                    x: width as f32 * 0.50,
+                                    y: -10.0 * scale,
+                                    width: 210.0 * scale,
+                                    height: 110.0 * scale,
+                                },
+                                55.0 * scale,
+                                [0.68, 0.30, 0.52, 0.42],
+                            ),
+                        ] {
+                            background.shapes.push(ShapeRun {
+                                bounds,
+                                radius,
+                                fill,
+                                border: None,
+                            });
+                        }
+                    }
+                    let shell = |pill: Pill, x| ShapeRun {
+                        bounds: Bounds {
+                            x,
+                            y,
+                            width: pill.width,
+                            height: pill.height,
+                        },
+                        radius: pill.radius,
+                        fill: if glass {
+                            [0.10, 0.11, 0.15, 0.68]
+                        } else {
+                            [0.035, 0.035, 0.042, 1.0]
+                        },
+                        border: if glass {
+                            Some(([1.0, 1.0, 1.0, 0.22], 1.2 * scale))
+                        } else {
+                            Some(([1.0, 1.0, 1.0, 0.08], scale))
+                        },
+                    };
+                    background.shapes.push(shell(pill, x));
+                    let content = scene.painting(pill, scale, corner, false, material);
+                    let bubble_paint = bubble.map(|bubble| {
+                        background.shapes.push(shell(bubble_pill, bubble_x));
+                        bubble_painting(bubble, bubble_pill.width, scale, material)
+                    });
+                    let mut layers = vec![(&background, 0.0, 0.0), (&content, x, y)];
+                    if let Some(painting) = &bubble_paint {
+                        layers.push((painting, bubble_x, y));
+                    }
+                    let path = folder.join(format!("agents-{name}-{material_name}-{suffix}.png"));
+                    Painter::render_layers_to_png(
+                        width,
+                        height,
+                        [0.095, 0.105, 0.135, 1.0],
+                        &layers,
+                        &path.to_string_lossy(),
+                    )
+                    .unwrap();
+                }
+            }
         }
         i18n::set(Language::English);
     }
