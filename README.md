@@ -49,7 +49,7 @@ You find these under **Settings → Appearance**. The colour of the cover is **A
 - **Files.** Drag them to the top of the screen to keep them at hand, send them to a phone, or convert pictures.
 - **Send to phone.** Scan a code with the phone's camera. No app, no account, and the files stay on your network.
 - **Receive from phone.** Choose it in the island's right-click menu, pick a folder and scan the code. Photos and files from the phone go into that folder.
-- **Agent sessions.** See what your local Claude Code and Codex sessions are doing.
+- **Agent sessions.** See what your local Claude Code and Codex sessions are doing, and when Claude waits for you.
 - **Timers and calendar.** Countdowns, Windows Focus sessions, and your next event from a private calendar link.
 - **Your computer.** Volume, brightness, battery, Bluetooth, network, screenshots, and when the camera or microphone is in use.
 - **Notifications.** Windows notifications appear on the island too, once you allow it.
@@ -177,7 +177,7 @@ Bunlar **Ayarlar → Görünüm** sayfasında. Kapağın rengi ise **Ayarlar →
 - **Dosyalar.** Ekranın üstüne sürükle: elinin altında tut, telefona gönder ya da resimleri dönüştür.
 - **Telefona gönder.** Kodu telefonun kamerasıyla okut. Uygulama ve hesap gerekmez, dosyalar kendi ağında kalır.
 - **Telefondan al.** Adanın sağ tık menüsünden seç, klasör belirle ve kodu okut. Telefondaki fotoğraf ve dosyalar o klasöre gelir.
-- **Ajan oturumları.** Yerel Claude Code ve Codex oturumlarının ne yaptığını gör.
+- **Ajan oturumları.** Yerel Claude Code ve Codex oturumlarının ne yaptığını ve Claude'un ne zaman seni beklediğini gör.
 - **Zamanlayıcı ve takvim.** Geri sayım, Windows odak oturumları ve özel takvim bağlantındaki sıradaki etkinlik.
 - **Bilgisayarın.** Ses, parlaklık, pil, Bluetooth, ağ, ekran görüntüsü; kamera ya da mikrofon kullanılınca da haber verir.
 - **Bildirimler.** İzin verirsen Windows bildirimleri de adada görünür.

@@ -1277,11 +1277,15 @@ fn agent_notice(
     let (title, detail, link, app) = match &notices[..] {
         [] => return None,
         [notice] => {
-            let ready = tf(language, "Ready", "Yan\u{131}t haz\u{131}r");
-            let title = if notice.project.is_empty() {
-                ready.to_owned()
+            let state = if notice.state == AgentState::Waiting {
+                tf(language, "Needs you", "Seni bekliyor")
             } else {
-                format!("{ready} \u{b7} {}", notice.project)
+                tf(language, "Ready", "Yan\u{131}t haz\u{131}r")
+            };
+            let title = if notice.subject.is_empty() {
+                state.to_owned()
+            } else {
+                format!("{state} \u{b7} {}", notice.subject)
             };
             (
                 title,
@@ -1294,7 +1298,11 @@ fn agent_notice(
             format!(
                 "{} {}",
                 notices.len(),
-                tf(language, "sessions ready", "oturum haz\u{131}r")
+                if notices.iter().any(|n| n.state == AgentState::Waiting) {
+                    tf(language, "sessions need you", "oturum seni bekliyor")
+                } else {
+                    tf(language, "sessions ready", "oturum haz\u{131}r")
+                }
             ),
             String::new(),
             AgentLink::None,
@@ -10155,6 +10163,35 @@ mod agent_tests {
             assert_eq!(activity.agent_link, Some(AgentLink::None));
             assert_eq!(target, None);
             assert!(agent_notice(&mut board, 12_001, None, false, false, language).is_none());
+        }
+    }
+
+    #[test]
+    fn a_waiting_session_asks_for_the_user() {
+        for (language, count, title) in [
+            (Language::English, 1, "Needs you \u{b7} islora"),
+            (Language::Turkish, 1, "Seni bekliyor \u{b7} islora"),
+            (Language::English, 2, "2 sessions need you"),
+            (Language::Turkish, 2, "2 oturum seni bekliyor"),
+        ] {
+            let mut board = AgentBoard::default();
+            for (state, at) in [(AgentState::Working, 0), (AgentState::Waiting, 1_000)] {
+                let records = (0..count)
+                    .map(|index| AgentRecord {
+                        app: AgentApp::Claude,
+                        id: index.to_string(),
+                        state,
+                        since_unix_ms: at,
+                        project: "islora".into(),
+                        name: "example".into(),
+                        link: AgentLink::None,
+                    })
+                    .collect();
+                board.update(records, at, at);
+            }
+            let (activity, _) =
+                agent_notice(&mut board, 3_000, None, false, false, language).unwrap();
+            assert_eq!(activity.title, title);
         }
     }
 

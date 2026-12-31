@@ -982,15 +982,20 @@ impl Island {
                 .then(|| open_kind(self))
                 .flatten();
 
-        let working = view.working;
-        let text = match working {
-            0 => t("Ready", "Yan\u{131}t haz\u{131}r").to_owned(),
-            1 => t(
+        let active = view.waiting + view.working;
+        let text = match (view.waiting, view.working) {
+            (0, 0) => t("Ready", "Yan\u{131}t haz\u{131}r").to_owned(),
+            (1, _) => t("1 session needs you", "1 oturum seni bekliyor").to_owned(),
+            (waiting @ 2.., _) => format!(
+                "{waiting} {}",
+                t("sessions need you", "oturum seni bekliyor")
+            ),
+            (0, 1) => t(
                 "1 session working",
                 "1 oturum \u{e7}al\u{131}\u{15f}\u{131}yor",
             )
             .to_owned(),
-            _ => format!(
+            (0, working) => format!(
                 "{working} {}",
                 t(
                     "sessions working",
@@ -1004,11 +1009,11 @@ impl Island {
                 title: text,
                 icon: Some(Icon::Agent),
                 badge: Some(Bubble::Count {
-                    value: working.to_string(),
+                    value: active.to_string(),
                     icon: Some(Icon::Agent),
                     ring: None,
                 }),
-                dormant_at: (working == 0).then_some(now),
+                dormant_at: (active == 0).then_some(now),
                 agents: Some(view),
                 ..Activity::new(Kind::Agents)
             },
@@ -1963,6 +1968,10 @@ mod tests {
 
     fn agents(rows: &[(AgentState, i64)]) -> Option<AgentsView> {
         Some(AgentsView {
+            waiting: rows
+                .iter()
+                .filter(|(state, _)| *state == AgentState::Waiting)
+                .count(),
             working: rows
                 .iter()
                 .filter(|(state, _)| *state == AgentState::Working)
@@ -2038,6 +2047,47 @@ mod tests {
             island.set_agents(agents(&[(AgentState::Ready, 0)]), 0);
             island.peek(0);
             assert_eq!(island.frame(0).activity.unwrap().leading, ready);
+        }
+    }
+
+    #[test]
+    fn a_waiting_session_names_the_pill_and_keeps_it() {
+        use crate::{i18n, settings::Language};
+
+        for (language, one, two) in [
+            (
+                Language::English,
+                "1 session needs you",
+                "2 sessions need you",
+            ),
+            (
+                Language::Turkish,
+                "1 oturum seni bekliyor",
+                "2 oturum seni bekliyor",
+            ),
+        ] {
+            i18n::set(language);
+            let mut island = Island::new();
+            for (rows, text, count) in [
+                (vec![(AgentState::Waiting, 0)], one, "1"),
+                (
+                    vec![(AgentState::Waiting, 0), (AgentState::Working, 0)],
+                    one,
+                    "2",
+                ),
+                (vec![(AgentState::Waiting, 0); 2], two, "2"),
+            ] {
+                island.set_agents(agents(&rows), 0);
+                let frame = island.frame(0);
+                assert_eq!(frame.presentation, Presentation::Compact);
+                let activity = frame.activity.unwrap();
+                assert_eq!(activity.leading, text);
+                assert_eq!(activity.dormant_at, None);
+                assert!(matches!(
+                    activity.badge,
+                    Some(Bubble::Count { value, .. }) if value == count
+                ));
+            }
         }
     }
 

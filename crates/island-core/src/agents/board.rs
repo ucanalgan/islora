@@ -1,4 +1,5 @@
-//! Which agent sessions the island shows, and when to announce a finished turn.
+//! Which agent sessions the island shows, and when to announce one
+//! that is ready or waits for the user.
 
 use std::collections::HashMap;
 
@@ -35,6 +36,7 @@ impl AgentRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentsView {
+    pub waiting: usize,
     pub working: usize,
     pub rows: Vec<AgentRow>,
     pub more: usize,
@@ -42,9 +44,12 @@ pub struct AgentsView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadyNotice {
+pub struct AgentNotice {
     pub app: AgentApp,
-    pub project: String,
+    /// `Ready` or `Waiting`.
+    pub state: AgentState,
+    /// The project, or the session's name when it has no project.
+    pub subject: String,
     pub link: AgentLink,
 }
 
@@ -52,6 +57,8 @@ pub struct ReadyNotice {
 struct Session {
     row: AgentRow,
     since_unix_ms: u64,
+    /// When the turn began; a question to the user does not start a new one.
+    run_started: u64,
     saw_working: bool,
     dismissed: bool,
     notice_at: Option<Millis>,
@@ -94,15 +101,31 @@ impl AgentBoard {
             let same_state = old.as_ref().filter(|session| {
                 session.row.state == record.state && session.since_unix_ms == record.since_unix_ms
             });
+            let active = record.state != AgentState::Ready;
+            let run_started = old
+                .as_ref()
+                .filter(|session| {
+                    active
+                        && session.row.state != AgentState::Ready
+                        && (session.row.state != record.state
+                            || same_state.is_some()
+                            || record.state == AgentState::Waiting)
+                })
+                .map_or(record.since_unix_ms, |session| session.run_started);
             let age = unix_now_ms.saturating_sub(record.since_unix_ms);
             let since = same_state.map_or_else(
                 || {
-                    let since = i128::from(now).saturating_sub(i128::from(age));
+                    // A running turn counts from its start, also after a question.
+                    let shown = if record.state == AgentState::Working {
+                        unix_now_ms.saturating_sub(run_started)
+                    } else {
+                        age
+                    };
+                    let since = i128::from(now).saturating_sub(i128::from(shown));
                     since.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
                 },
                 |session| session.row.since,
             );
-            let working = record.state == AgentState::Working;
             let mut session = Session {
                 row: AgentRow {
                     app: record.app,
@@ -114,28 +137,40 @@ impl AgentBoard {
                     link: record.link,
                 },
                 since_unix_ms: record.since_unix_ms,
+                run_started,
                 // A later time without a change of state is a run that was missed.
-                saw_working: working
+                saw_working: active
                     || old.as_ref().is_some_and(|session| {
                         session.saw_working || session.since_unix_ms < record.since_unix_ms
                     }),
                 dismissed: false,
-                notice_at: same_state.and_then(|session| session.notice_at),
+                // A question keeps its notice when only its time changes.
+                notice_at: old
+                    .as_ref()
+                    .filter(|session| {
+                        same_state.is_some()
+                            || (record.state == AgentState::Waiting
+                                && session.row.state == AgentState::Waiting)
+                    })
+                    .and_then(|session| session.notice_at),
             };
             if let Some(old) = old
-                && !working
+                && record.state != AgentState::Working
             {
                 // A newer Ready timestamp after Ready is a run we did not see.
-                session.dismissed = old.dismissed && record.since_unix_ms <= old.since_unix_ms;
+                session.dismissed =
+                    !active && old.dismissed && record.since_unix_ms <= old.since_unix_ms;
                 let replaced_by_windows = self
                     .windows_notices
                     .get(&record.app)
                     .is_some_and(|&time| now <= time.saturating_add(NOTICE_DELAY));
-                if old.row.state == AgentState::Working
-                    && record.since_unix_ms.saturating_sub(old.since_unix_ms) >= MIN_RUN_LENGTH
-                    && age <= MAX_NOTICE_AGE
-                    && !replaced_by_windows
-                {
+                let news = if active {
+                    old.row.state != AgentState::Waiting
+                } else {
+                    old.row.state != AgentState::Ready
+                        && record.since_unix_ms.saturating_sub(old.run_started) >= MIN_RUN_LENGTH
+                };
+                if news && age <= MAX_NOTICE_AGE && !replaced_by_windows {
                     session.notice_at = Some(now.saturating_add(NOTICE_DELAY));
                 }
             }
@@ -168,15 +203,21 @@ impl AgentBoard {
         now: Millis,
         foreground: Option<AgentApp>,
         private: bool,
-    ) -> Vec<ReadyNotice> {
+    ) -> Vec<AgentNotice> {
         let mut notices = Vec::new();
         for session in self.sessions.values_mut() {
             if session.notice_at.is_some_and(|at| at <= now) {
                 session.notice_at = None;
                 if foreground != Some(session.row.app) {
-                    notices.push(ReadyNotice {
+                    let subject = if session.row.project.is_empty() {
+                        &session.row.name
+                    } else {
+                        &session.row.project
+                    };
+                    notices.push(AgentNotice {
                         app: session.row.app,
-                        project: visible_text(&session.row.project, private),
+                        state: session.row.state,
+                        subject: visible_text(subject, private),
                         link: session.row.link.clone(),
                     });
                 }
@@ -190,7 +231,7 @@ impl AgentBoard {
             .sessions
             .values()
             .filter(|session| {
-                session.row.state == AgentState::Working
+                session.row.state != AgentState::Ready
                     || session.ready_until().is_some_and(|until| now < until)
             })
             .map(|session| &session.row)
@@ -199,16 +240,15 @@ impl AgentBoard {
             return None;
         }
         listed.sort_unstable_by(|a, b| {
-            (a.state == AgentState::Ready)
-                .cmp(&(b.state == AgentState::Ready))
+            rank(a.state)
+                .cmp(&rank(b.state))
                 .then_with(|| b.since.cmp(&a.since))
                 .then_with(|| (a.app as u8).cmp(&(b.app as u8)))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let working = listed
-            .iter()
-            .take_while(|row| row.state == AgentState::Working)
-            .count();
+        let count = |state| listed.iter().filter(|row| row.state == state).count();
+        let waiting = count(AgentState::Waiting);
+        let working = count(AgentState::Working);
         let more = listed.len().saturating_sub(ROW_LIMIT);
         let rows = listed
             .into_iter()
@@ -224,6 +264,7 @@ impl AgentBoard {
             })
             .collect();
         Some(AgentsView {
+            waiting,
             working,
             rows,
             more,
@@ -243,6 +284,15 @@ impl AgentBoard {
                 .flatten()
             })
             .min()
+    }
+}
+
+/// The sessions that need the user come first.
+fn rank(state: AgentState) -> u8 {
+    match state {
+        AgentState::Waiting => 0,
+        AgentState::Working => 1,
+        AgentState::Ready => 2,
     }
 }
 
@@ -287,7 +337,7 @@ fn visible_text(text: &str, private: bool) -> String {
 mod tests {
     use super::*;
     use AgentApp::{Claude, Codex};
-    use AgentState::{Ready, Working};
+    use AgentState::{Ready, Waiting, Working};
 
     const START: u64 = 1_000_000;
 
@@ -334,6 +384,98 @@ mod tests {
         board.dismiss(Claude, "a");
         assert_eq!(board.view(10_000, false), None);
         assert!(board.due_notices(12_000, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_session_comes_first_and_stays() {
+        let mut board = AgentBoard::default();
+        let records = vec![
+            record(Claude, "asks", Waiting, 0),
+            record(Codex, "runs", Working, 5),
+        ];
+        update(&mut board, 5, records);
+        for now in [5, 10 * READY_DURATION] {
+            let view = board.view(now, false).unwrap();
+            assert_eq!((view.waiting, view.working), (1, 1));
+            assert_eq!(view.rows[0].id, "asks");
+            board.dismiss(Claude, "asks");
+        }
+    }
+
+    #[test]
+    fn a_question_is_announced_once_after_two_seconds() {
+        let mut board = AgentBoard::default();
+        update(&mut board, 0, vec![record(Claude, "a", Working, 0)]);
+        update(&mut board, 1_000, vec![record(Claude, "a", Waiting, 1_000)]);
+        assert_eq!(board.wake_at(1_000), Some(3_000));
+        assert!(board.due_notices(2_999, None, false).is_empty());
+        // The same question with a new time does not start over.
+        update(&mut board, 2_999, vec![record(Claude, "a", Waiting, 2_000)]);
+        let notices = board.due_notices(3_000, None, false);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].state, Waiting);
+        update(&mut board, 9_000, vec![record(Claude, "a", Waiting, 9_000)]);
+        assert!(board.due_notices(20_000, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_quick_answer_or_an_app_in_front_keeps_a_question_quiet() {
+        let mut board = AgentBoard::default();
+        update(&mut board, 0, vec![record(Claude, "a", Working, 0)]);
+        update(&mut board, 1_000, vec![record(Claude, "a", Waiting, 1_000)]);
+        update(&mut board, 2_500, vec![record(Claude, "a", Working, 2_500)]);
+        assert!(board.due_notices(5_000, None, false).is_empty());
+        update(&mut board, 6_000, vec![record(Claude, "a", Waiting, 6_000)]);
+        assert!(board.due_notices(8_000, Some(Claude), false).is_empty());
+        update(&mut board, 9_000, vec![record(Claude, "a", Working, 9_000)]);
+        update(
+            &mut board,
+            10_000,
+            vec![record(Claude, "a", Waiting, 10_000)],
+        );
+        board.windows_notice(Claude, 11_000);
+        assert!(board.due_notices(12_000, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_question_found_at_the_start_is_listed_without_a_notice() {
+        let mut board = AgentBoard::default();
+        update(&mut board, 0, vec![record(Claude, "a", Waiting, 0)]);
+        assert_eq!(board.view(0, false).unwrap().waiting, 1);
+        assert!(board.due_notices(5_000, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_question_does_not_start_the_run_over() {
+        let mut board = AgentBoard::default();
+        update(&mut board, 0, vec![record(Claude, "a", Working, 0)]);
+        update(&mut board, 9_000, vec![record(Claude, "a", Waiting, 9_000)]);
+        update(&mut board, 9_500, vec![record(Claude, "a", Waiting, 9_500)]);
+        update(
+            &mut board,
+            12_000,
+            vec![record(Claude, "a", Working, 12_000)],
+        );
+        let row = &board.view(12_000, false).unwrap().rows[0];
+        assert_eq!(row.elapsed(12_000), 12_000);
+        update(&mut board, 13_000, vec![record(Claude, "a", Ready, 13_000)]);
+        let notices = board.due_notices(15_000, None, false);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].state, Ready);
+    }
+
+    #[test]
+    fn a_notice_without_a_project_has_the_name() {
+        for (private, subject) in [(false, "session"), (true, "")] {
+            let mut board = AgentBoard::default();
+            for (state, at) in [(Working, 0), (Ready, 10_000)] {
+                let mut record = record(Codex, "a", state, at);
+                record.project.clear();
+                update(&mut board, at, vec![record]);
+            }
+            let notices = board.due_notices(12_000, None, private);
+            assert_eq!(notices[0].subject, subject);
+        }
     }
 
     #[test]
@@ -490,9 +632,10 @@ mod tests {
         assert_eq!(public.rows[0].name, "session");
         assert_eq!(
             board.due_notices(12_000, None, true),
-            [ReadyNotice {
+            [AgentNotice {
                 app: Claude,
-                project: String::new(),
+                state: Ready,
+                subject: String::new(),
                 link
             }]
         );
