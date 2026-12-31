@@ -48,6 +48,7 @@ You find these under **Settings → Appearance**. The colour of the cover is **A
 - **Music and video.** Controls any player that reports to Windows, such as Spotify or YouTube in a browser. A click on the song takes you to the player, and the colours can follow the album cover.
 - **Files.** Drag them to the top of the screen to keep them at hand, send them to a phone, or convert pictures.
 - **Send to phone.** Scan a code with the phone's camera. No app, no account, and the files stay on your network.
+- **Receive from phone.** Choose it in the island's right-click menu, pick a folder and scan the code. Photos and files from the phone go into that folder.
 - **Agent sessions.** See what your local Claude Code and Codex sessions are doing.
 - **Timers and calendar.** Countdowns, Windows Focus sessions, and your next event from a private calendar link.
 - **Your computer.** Volume, brightness, battery, Bluetooth, network, screenshots, and when the camera or microphone is in use.
@@ -94,7 +95,7 @@ To show local agent sessions, open **Settings → Activities → Agent sessions*
 
 Islora has no account and no telemetry. On its own it contacts only two places: GitHub, once a day for new versions, which you can turn off, and the calendar address you set.
 
-Apart from agent sessions, if you turn them on, it does not read what you copy or type. It reads Windows notifications only if you allow it, to show them, and does not save or send them. Liquid glass reads the part of the screen behind the island to draw it bent; that picture is never saved or sent. Files you send to a phone go directly to it, over plain HTTP, so use a network you trust.
+Apart from agent sessions, if you turn them on, it does not read what you copy or type. It reads Windows notifications only if you allow it, to show them, and does not save or send them. Liquid glass reads the part of the screen behind the island to draw it bent; that picture is never saved or sent. Files you send to a phone or receive from one go directly between the two, over plain HTTP, so use a network you trust.
 
 When you turn on agent sessions, Islora reads the session files that Claude Code and Codex keep in your user profile. Those files contain the conversation. Islora uses only the state, times, project folder and session name. It saves and sends none of that information. The file format is unofficial, so an update to either tool can break this until Islora catches up. Sessions in the browser, in the cloud and in WSL do not appear.
 
@@ -175,6 +176,7 @@ Bunlar **Ayarlar → Görünüm** sayfasında. Kapağın rengi ise **Ayarlar →
 - **Müzik ve video.** Spotify ya da tarayıcıdaki YouTube gibi, Windows'a bilgi veren her oynatıcıyı yönetir. Şarkıya tıklayınca oynatıcıya gidersin; renkler albüm kapağına uyabilir.
 - **Dosyalar.** Ekranın üstüne sürükle: elinin altında tut, telefona gönder ya da resimleri dönüştür.
 - **Telefona gönder.** Kodu telefonun kamerasıyla okut. Uygulama ve hesap gerekmez, dosyalar kendi ağında kalır.
+- **Telefondan al.** Adanın sağ tık menüsünden seç, klasör belirle ve kodu okut. Telefondaki fotoğraf ve dosyalar o klasöre gelir.
 - **Ajan oturumları.** Yerel Claude Code ve Codex oturumlarının ne yaptığını gör.
 - **Zamanlayıcı ve takvim.** Geri sayım, Windows odak oturumları ve özel takvim bağlantındaki sıradaki etkinlik.
 - **Bilgisayarın.** Ses, parlaklık, pil, Bluetooth, ağ, ekran görüntüsü; kamera ya da mikrofon kullanılınca da haber verir.
@@ -221,7 +223,7 @@ Bunlar **Ayarlar → Görünüm** sayfasında. Kapağın rengi ise **Ayarlar →
 
 Islora hesap istemez ve kullanım verisi toplamaz. Kendiliğinden yalnız iki yere bağlanır: yeni sürüm için günde bir kez GitHub'a (kapatabilirsin) ve senin girdiğin takvim adresine.
 
-Ajan oturumlarını açmadığın sürece kopyaladıklarını ve yazdıklarını okumaz. Windows bildirimlerini yalnız izin verirsen ve göstermek için okur; kaydetmez, göndermez. Sıvı cam, adayı çizmek için ekranın arkada kalan kısmını okur; bu görüntü kaydedilmez ve gönderilmez. Telefona gönderdiğin dosyalar şifresiz HTTP ile doğrudan telefona gider, bu yüzden güvendiğin bir ağ kullan.
+Ajan oturumlarını açmadığın sürece kopyaladıklarını ve yazdıklarını okumaz. Windows bildirimlerini yalnız izin verirsen ve göstermek için okur; kaydetmez, göndermez. Sıvı cam, adayı çizmek için ekranın arkada kalan kısmını okur; bu görüntü kaydedilmez ve gönderilmez. Telefona gönderdiğin ya da telefondan aldığın dosyalar şifresiz HTTP ile doğrudan iki cihaz arasında gider, bu yüzden güvendiğin bir ağ kullan.
 
 Ajan oturumlarını açarsan Islora, Claude Code ve Codex'in kullanıcı profilinde tuttuğu oturum dosyalarını okur. Bu dosyalar konuşmayı içerir. Islora yalnızca oturumun durumunu, zaman bilgilerini, proje klasörünü ve oturum adını kullanır. Bu bilgileri kaydetmez ve göndermez. Dosya biçimi resmî olmadığı için bu araçlardan biri güncellendiğinde Islora uyum sağlayana kadar özellik çalışmayabilir. Tarayıcıdaki, buluttaki ve WSL'deki oturumlar görünmez.
 
