@@ -445,8 +445,79 @@ struct PhoneReceive {
 }
 
 enum AgentNoticeTarget {
-    Session(AgentApp),
+    Session(AgentApp, AgentLink),
     List,
+    Dismiss,
+}
+
+struct AgentUiaRow {
+    runtime_id: i32,
+    app: AgentApp,
+    id: String,
+}
+
+impl AgentUiaRow {
+    fn matches(&self, row: &AgentRow) -> bool {
+        self.app == row.app && self.id == row.id
+    }
+}
+
+struct AgentUiaRows {
+    rows: Vec<AgentUiaRow>,
+    next_id: i32,
+}
+
+impl Default for AgentUiaRows {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            next_id: AGENT_UIA_FIRST,
+        }
+    }
+}
+
+impl AgentUiaRows {
+    fn sync(&mut self, view: Option<&AgentsView>) {
+        let Some(view) = view else {
+            self.rows.clear();
+            return;
+        };
+        self.rows
+            .retain(|entry| view.rows.iter().any(|row| entry.matches(row)));
+        for row in &view.rows {
+            if self.id_of(row).is_none()
+                && let Some(next_id) = self.next_id.checked_add(1)
+            {
+                self.rows.push(AgentUiaRow {
+                    runtime_id: self.next_id,
+                    app: row.app,
+                    id: row.id.clone(),
+                });
+                self.next_id = next_id;
+            }
+        }
+    }
+
+    fn id_of(&self, row: &AgentRow) -> Option<i32> {
+        self.rows
+            .iter()
+            .find(|entry| entry.matches(row))
+            .map(|entry| entry.runtime_id)
+    }
+
+    fn row_index(&self, view: &AgentsView, runtime_id: i32) -> Option<usize> {
+        let entry = self
+            .rows
+            .iter()
+            .find(|entry| entry.runtime_id == runtime_id)?;
+        view.rows.iter().position(|row| entry.matches(row))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct LocalizedAgentView {
+    view: AgentsView,
+    language: Language,
 }
 
 struct AgentWatching {
@@ -528,9 +599,10 @@ struct App {
     agent_records: Vec<AgentRecord>,
     agent_watch: Option<AgentWatching>,
     agent_health: (SourceHealth, SourceHealth),
-    agent_view: Option<AgentsView>,
+    agent_view: Option<LocalizedAgentView>,
     shown_agents: Option<AgentsView>,
-    agent_notice_target: Option<AgentNoticeTarget>,
+    agent_uia_rows: AgentUiaRows,
+    discard_agent_notice: bool,
     open_agents_pending: bool,
     session_locked: bool,
     active_notification: Option<Notice>,
@@ -591,7 +663,7 @@ struct App {
     alert_reveals: bool,
     /// Whether a click on the alert on screen leads to the update button.
     alert_opens_update: bool,
-    alert_agent_link: Option<AgentLink>,
+    shown_agent_notice: Option<AgentNoticeTarget>,
     update: update::Flow,
     /// Pictures just converted, which "show" selects in their folder.
     converted: Vec<String>,
@@ -878,7 +950,8 @@ pub fn run() -> Result<()> {
         agent_health: (SourceHealth::Off, SourceHealth::Off),
         agent_view: None,
         shown_agents: None,
-        agent_notice_target: None,
+        agent_uia_rows: AgentUiaRows::default(),
+        discard_agent_notice: false,
         open_agents_pending: false,
         session_locked: false,
         active_notification: None,
@@ -924,7 +997,7 @@ pub fn run() -> Result<()> {
         seekable_ms: None,
         alert_file: None,
         alert_opens_update: false,
-        alert_agent_link: None,
+        shown_agent_notice: None,
         update: update::Flow::default(),
         shown_media: None,
         alert_reveals: false,
@@ -1211,6 +1284,106 @@ fn agent_notice(
     ))
 }
 
+fn shown_agent_notice(frame: &Frame) -> Option<AgentNoticeTarget> {
+    let activity = frame.activity.as_ref().filter(|activity| {
+        frame.presentation == Presentation::Alert && activity.kind == Kind::Notification
+    })?;
+    let link = activity.agent_link.as_ref()?;
+    Some(match link {
+        AgentLink::ClaudeSession(_) => AgentNoticeTarget::Session(AgentApp::Claude, link.clone()),
+        AgentLink::CodexThread(_) => AgentNoticeTarget::Session(AgentApp::Codex, link.clone()),
+        // A grouped notice has no app detail; a terminal session still names its app.
+        AgentLink::None if activity.detail.is_empty() => AgentNoticeTarget::List,
+        AgentLink::None => AgentNoticeTarget::Dismiss,
+    })
+}
+
+fn reconcile_agent_notice(
+    island: &mut Island,
+    mut frame: Frame,
+    discard: &mut bool,
+    now: Millis,
+) -> Frame {
+    if *discard {
+        if let Some(notice) = frame
+            .activity
+            .as_ref()
+            .filter(|a| a.kind == Kind::Notification)
+        {
+            *discard = false;
+            if notice.agent_link.is_some() {
+                island.remove(Kind::Notification);
+                let chime = frame.chime;
+                frame = island.frame(now);
+                frame.chime |= chime;
+            }
+        } else if !island.contains(Kind::Notification) {
+            *discard = false;
+        }
+    }
+    frame
+}
+
+fn holds_back_notice(
+    enabled: bool,
+    focus: FocusStatus,
+    windows_dnd: impl FnOnce() -> bool,
+) -> bool {
+    enabled && (matches!(focus, FocusStatus::Running { .. } | FocusStatus::Open) || windows_dnd())
+}
+
+fn sync_agent_view(
+    island: &mut Island,
+    current: &mut Option<LocalizedAgentView>,
+    view: Option<AgentsView>,
+    language: Language,
+    now: Millis,
+) {
+    let localized = view.map(|view| LocalizedAgentView { view, language });
+    if *current != localized {
+        island.set_agents(localized.as_ref().map(|entry| entry.view.clone()), now);
+        *current = localized;
+    }
+}
+
+fn expanded_agents(frame: &Frame) -> Option<&AgentsView> {
+    frame
+        .activity
+        .as_ref()
+        .filter(|activity| {
+            frame.presentation == Presentation::Expanded && activity.kind == Kind::Agents
+        })
+        .and_then(|activity| activity.agents.as_ref())
+}
+
+fn open_pending_agent_list(
+    island: &mut Island,
+    view: Option<&AgentsView>,
+    pending: &mut bool,
+    frame: Frame,
+    now: Millis,
+) -> Frame {
+    if !*pending {
+        return frame;
+    }
+    let Some(view) = view.filter(|_| !island.is_suppressed()) else {
+        *pending = false;
+        return frame;
+    };
+    if frame
+        .activity
+        .as_ref()
+        .is_some_and(|a| a.kind.is_transient())
+    {
+        return frame;
+    }
+    *pending = false;
+    let chime = frame.chime;
+    let mut frame = open_agent_list(island, view, frame, now);
+    frame.chime |= chime;
+    frame
+}
+
 fn open_agent_list(island: &mut Island, view: &AgentsView, mut frame: Frame, now: Millis) -> Frame {
     let is_agents = |activity: &Activity| activity.kind == Kind::Agents;
     let promote = !frame.activity.as_ref().is_some_and(is_agents)
@@ -1252,8 +1425,6 @@ impl App {
         self.started.elapsed().as_millis() as Millis
     }
 
-    /// Brings the screen in line with the state machine, then sleeps until
-    /// its next deadline. This is the only path that changes what is shown.
     fn sync_agent_watch(&mut self) -> bool {
         let activities = config_store::text().map_or_else(Default::default, |text| {
             island_core::settings::Settings::read(&text).activities
@@ -1315,9 +1486,10 @@ impl App {
     }
 
     fn clear_agent_notice(&mut self) {
-        if self.agent_notice_target.take().is_some() {
-            self.island.remove(Kind::Notification);
-        }
+        self.shown_agent_notice = None;
+        // A calendar alert can replace the agent notice inside Island::frame.
+        // If another alert covers it, wait until the notification can be checked.
+        self.discard_agent_notice = self.island.contains(Kind::Notification);
     }
 
     fn on_agents(&mut self) {
@@ -1347,14 +1519,13 @@ impl App {
         self.agent_watch.as_ref()?;
         let private = self.notification_queue.privacy_mode() || self.session_locked;
         if self.agent_board.wake_at(now) == Some(now) {
-            let suppressed = self.island.is_suppressed()
-                || (self.focus_hides_notifications && notifications::is_windows_dnd());
+            let suppressed = self.island.is_suppressed() || self.holds_back_notices();
             let foreground = if suppressed {
                 None
             } else {
                 agent_link::foreground()
             };
-            if let Some((activity, app)) = agent_notice(
+            if let Some((activity, _)) = agent_notice(
                 &mut self.agent_board,
                 now,
                 foreground,
@@ -1362,20 +1533,23 @@ impl App {
                 suppressed,
                 self.language,
             ) {
-                self.agent_notice_target =
-                    Some(app.map_or(AgentNoticeTarget::List, AgentNoticeTarget::Session));
+                self.discard_agent_notice = false;
                 self.announce_notice(&activity.title, &activity.detail, false);
                 self.island.upsert_at(activity, now);
             }
         }
-        let view = self.agent_board.view(now, private);
-        if view != self.agent_view {
-            self.island.set_agents(view.clone(), now);
-            self.agent_view = view;
-        }
+        sync_agent_view(
+            &mut self.island,
+            &mut self.agent_view,
+            self.agent_board.view(now, private),
+            self.language,
+            now,
+        );
         self.agent_board.wake_at(now)
     }
 
+    /// Brings the screen in line with the state machine, then sleeps until
+    /// its next deadline. This is the only path that changes what is shown.
     fn refresh(&mut self) {
         let now = self.now();
         if let Some(Stage::Waiting { until }) = self.island.transfer_stage()
@@ -1393,25 +1567,21 @@ impl App {
         }
         let agent_wake = self.refresh_agents(now);
         let mut frame = self.island.frame(now);
-        if self.open_agents_pending
-            && frame
-                .activity
-                .as_ref()
-                .is_none_or(|a| !a.kind.is_transient())
-        {
-            self.open_agents_pending = false;
-            if let Some(view) = &self.agent_view {
-                let chime = frame.chime;
-                frame = open_agent_list(&mut self.island, view, frame, now);
-                frame.chime |= chime;
-            }
-        }
         if self.island.take_transfer_timeout() {
             self.phone_code_timed_out();
             let chime = frame.chime;
             frame = self.island.frame(now);
             frame.chime |= chime;
         }
+        frame =
+            reconcile_agent_notice(&mut self.island, frame, &mut self.discard_agent_notice, now);
+        frame = open_pending_agent_list(
+            &mut self.island,
+            self.agent_view.as_ref().map(|entry| &entry.view),
+            &mut self.open_agents_pending,
+            frame,
+            now,
+        );
         if sync_external_notification(
             &mut self.island,
             &mut self.notification_queue,
@@ -1490,20 +1660,8 @@ impl App {
             }
             _ => OpenView::Other,
         };
-        self.shown_agents = (frame.presentation == Presentation::Expanded
-            && self.open_view == OpenView::Agents)
-            .then(|| {
-                frame
-                    .activity
-                    .as_ref()
-                    .and_then(|activity| activity.agents.clone())
-            })
-            .flatten();
-        self.alert_agent_link = frame
-            .activity
-            .as_ref()
-            .filter(|_| frame.presentation == Presentation::Alert)
-            .and_then(|activity| activity.agent_link.clone());
+        self.shown_agents = expanded_agents(frame).cloned();
+        self.shown_agent_notice = shown_agent_notice(frame);
         self.seekable_ms = media
             .filter(|media| media.can_seek && media.duration_ms > 0)
             .map(|media| media.duration_ms);
@@ -1943,16 +2101,15 @@ impl App {
             self.refresh();
             return;
         }
-        if let Some(link) = self.alert_agent_link.take()
-            && let Some(target) = self.agent_notice_target.take()
-        {
-            self.island.remove(Kind::Notification);
+        if let Some(target) = self.shown_agent_notice.take() {
+            self.clear_agent_notice();
             match target {
-                AgentNoticeTarget::Session(app) => agent_link::open(app, &link),
+                AgentNoticeTarget::Session(app, link) => agent_link::open(app, &link),
                 AgentNoticeTarget::List => {
                     self.open_agents_pending = true;
                     self.island.close_views();
                 }
+                AgentNoticeTarget::Dismiss => {}
             }
             self.refresh();
             return;
@@ -4312,7 +4469,7 @@ impl App {
         if !stored_update_check() {
             self.update.unsaid = None;
         }
-        let held_back = self.update.unsaid.is_some() && self.holds_back_update_notice();
+        let held_back = self.update.unsaid.is_some() && self.holds_back_notices();
         if let Some(version) = self.update.take_notice(held_back) {
             self.announce_update(version);
         }
@@ -4342,20 +4499,17 @@ impl App {
         self.sync_settings_window();
     }
 
-    /// Do not disturb and focus hold it back as they do Windows notifications;
-    /// the hourly timer then tries again.
-    fn holds_back_update_notice(&self) -> bool {
-        self.focus_hides_notifications
-            && (notifications::is_windows_dnd()
-                || matches!(
-                    self.focus_state.status(),
-                    FocusStatus::Running { .. } | FocusStatus::Open
-                ))
+    /// Do not disturb and focus hold these back as they do Windows notifications.
+    fn holds_back_notices(&self) -> bool {
+        holds_back_notice(
+            self.focus_hides_notifications,
+            self.focus_state.status(),
+            notifications::is_windows_dnd,
+        )
     }
 
     fn announce_update(&mut self, version: Version) {
         let now = self.now();
-        self.agent_notice_target = None;
         let activity = config_notice::update_activity(self.language, version, now);
         let announcement = format!("{}. {}", activity.title, activity.detail);
         self.island.upsert_at(activity, now);
@@ -4375,7 +4529,6 @@ impl App {
     fn announce_updated(&mut self) {
         let now = self.now();
         let version = env!("CARGO_PKG_VERSION");
-        self.agent_notice_target = None;
         let activity = config_notice::updated_activity(self.language, version, now);
         let announcement = format!("{}. {}", activity.title, activity.detail);
         self.island.upsert_at(activity, now);
@@ -5984,7 +6137,6 @@ impl App {
                                 },
                                 now,
                             );
-                            self.agent_notice_target = None;
                             self.converted = done.outputs;
                         }
                         None => {
@@ -6026,7 +6178,6 @@ impl App {
     }
 
     fn raise_notice(&mut self, title: &str, detail: &str, icon: Icon) {
-        self.agent_notice_target = None;
         let now = self.now();
         self.island.upsert_at(
             Activity {
@@ -6116,7 +6267,9 @@ impl App {
     const UIA_VOLUME_SLIDER_ID: i32 = 1001;
     const UIA_BRIGHTNESS_SLIDER_ID: i32 = 1002;
 
-    fn sync_island_uia(&self, frame: &Frame, now: Millis) {
+    fn sync_island_uia(&mut self, frame: &Frame, now: Millis) {
+        let agents = expanded_agents(frame);
+        self.agent_uia_rows.sync(agents);
         if let Some(PanelView::QuickControls(view)) = &frame.panel {
             let targets = self.quick_controls_targets(view.page, view.modes_offered);
             let focused = self.island.quick_controls().and_then(|c| c.focused);
@@ -6306,13 +6459,7 @@ impl App {
                 });
             }
             self.island_uia.update_node_snapshots(nodes);
-        } else if frame.presentation == Presentation::Expanded
-            && self.open_view == OpenView::Agents
-            && let Some(view) = frame
-                .activity
-                .as_ref()
-                .and_then(|activity| activity.agents.as_ref())
-        {
+        } else if let Some(view) = agents {
             let scale = self.placement.scale;
             let pill = self.renderer.pill_for(Presentation::Expanded);
             let pill_left = self.renderer.pill_left(pill) / scale;
@@ -6321,7 +6468,8 @@ impl App {
                 .rows
                 .iter()
                 .enumerate()
-                .map(|(index, row)| {
+                .filter_map(|(index, row)| {
+                    let runtime_id = self.agent_uia_rows.id_of(row)?;
                     let rect = agent_row_rect(index, view.rows.len(), view.more > 0);
                     let (left, top, width, height) = uia::dip_rect_to_screen(
                         self.island_window,
@@ -6331,9 +6479,9 @@ impl App {
                         rect.width,
                         rect.height,
                     );
-                    A11yNode {
-                        runtime_id: AGENT_UIA_FIRST + index as i32,
-                        automation_id: format!("agent_row_{index}"),
+                    Some(A11yNode {
+                        runtime_id,
+                        automation_id: format!("agent_row_{runtime_id}"),
                         name: agents::spoken(row, now),
                         role: if row.link == AgentLink::None {
                             A11yRole::Text
@@ -6349,7 +6497,7 @@ impl App {
                         focused: false,
                         toggled: None,
                         value_text: None,
-                    }
+                    })
                 })
                 .collect();
             self.island_uia.update_nodes(nodes);
@@ -6426,7 +6574,13 @@ impl App {
 
     fn on_island_uia_invoke(&mut self, runtime_id: i32) {
         if runtime_id >= AGENT_UIA_FIRST {
-            self.open_agent_row((runtime_id - AGENT_UIA_FIRST) as usize);
+            if let Some(index) = self
+                .shown_agents
+                .as_ref()
+                .and_then(|view| self.agent_uia_rows.row_index(view, runtime_id))
+            {
+                self.open_agent_row(index);
+            }
             return;
         }
         let now = self.now();
@@ -9877,5 +10031,254 @@ mod agent_tests {
         let view = board.view(12_000, false).unwrap();
         assert_eq!(agent_row_link(&mut board, &view.rows[0]), None);
         assert_eq!(board.view(12_000, false), Some(view));
+    }
+
+    #[test]
+    fn clearing_an_agent_notice_keeps_the_calendar_alert() {
+        let mut island = Island::new();
+        island.set_schedule(
+            vec![Upcoming {
+                start: 13_000,
+                wall_start: 13,
+                title: "Calendar event".into(),
+                location: None,
+                time: String::new(),
+                when: String::new(),
+            }],
+            12_000,
+        );
+        let mut board = finished_agents(1, AgentLink::ClaudeSession("local_example".into()));
+        let (notice, _) =
+            agent_notice(&mut board, 12_000, None, false, false, Language::English).unwrap();
+        island.upsert_at(notice, 12_000);
+        assert!(shown_agent_notice(&island.frame(12_000)).is_some());
+
+        let mut clear = true;
+        let frame = island.frame(13_000);
+        let frame = reconcile_agent_notice(&mut island, frame, &mut clear, 13_000);
+        assert!(!clear);
+        assert!(shown_agent_notice(&frame).is_none());
+        assert_eq!(frame.activity.unwrap().title, "Calendar event");
+        assert!(frame.chime);
+    }
+
+    #[test]
+    fn clearing_a_covered_agent_notice_never_restores_it() {
+        let mut island = Island::new();
+        let mut board = finished_agents(1, AgentLink::None);
+        let (notice, _) =
+            agent_notice(&mut board, 12_000, None, false, false, Language::English).unwrap();
+        island.upsert_at(notice, 12_000);
+        assert!(matches!(
+            shown_agent_notice(&island.frame(12_000)),
+            Some(AgentNoticeTarget::Dismiss)
+        ));
+        island.upsert_at(Activity::new(Kind::Critical), 12_001);
+        let mut clear = true;
+        let frame = island.frame(12_001);
+        let frame = reconcile_agent_notice(&mut island, frame, &mut clear, 12_001);
+        assert_eq!(frame.activity.unwrap().kind, Kind::Critical);
+        assert!(clear);
+        island.remove(Kind::Critical);
+        let frame = island.frame(12_002);
+        let frame = reconcile_agent_notice(&mut island, frame, &mut clear, 12_002);
+        assert!(!clear);
+        assert!(!island.contains(Kind::Notification));
+        assert!(shown_agent_notice(&frame).is_none());
+    }
+
+    #[test]
+    fn the_same_agent_rows_follow_the_new_language() {
+        let mut board = finished_agents(1, AgentLink::None);
+        board.update(
+            vec![AgentRecord {
+                app: AgentApp::Claude,
+                id: "0".into(),
+                state: AgentState::Working,
+                since_unix_ms: 11_000,
+                project: String::new(),
+                name: String::new(),
+                link: AgentLink::None,
+            }],
+            12_000,
+            12_000,
+        );
+        let view = board.view(12_000, false);
+        let previous = island_core::i18n::current();
+        let mut island = Island::new();
+        let mut shown = None;
+        for (language, title) in [
+            (Language::English, "1 session working"),
+            (
+                Language::Turkish,
+                "1 oturum \u{e7}al\u{131}\u{15f}\u{131}yor",
+            ),
+        ] {
+            island_core::i18n::set(language);
+            sync_agent_view(&mut island, &mut shown, view.clone(), language, 12_000);
+            assert_eq!(island.frame(12_000).activity.unwrap().title, title);
+        }
+        island_core::i18n::set(previous);
+    }
+
+    #[test]
+    fn focus_and_do_not_disturb_hold_back_a_ready_notice() {
+        for (focus, dnd, enabled, held) in [
+            (FocusStatus::Open, false, true, true),
+            (FocusStatus::Idle, true, true, true),
+            (FocusStatus::Open, true, false, false),
+            (FocusStatus::Idle, false, true, false),
+        ] {
+            let mut board = finished_agents(1, AgentLink::None);
+            let suppressed = holds_back_notice(enabled, focus, || dnd);
+            assert_eq!(suppressed, held);
+            assert_eq!(
+                agent_notice(
+                    &mut board,
+                    12_000,
+                    None,
+                    false,
+                    suppressed,
+                    Language::English
+                )
+                .is_none(),
+                held
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_invoke_follows_the_session_and_ignores_a_row_that_left() {
+        let mut ids = AgentUiaRows::default();
+        let mut view = finished_agents(2, AgentLink::None)
+            .view(12_000, false)
+            .unwrap();
+        view.rows[1].app = AgentApp::Codex;
+        view.rows[1].id = view.rows[0].id.clone();
+        ids.sync(Some(&view));
+        let first = ids.id_of(&view.rows[0]).unwrap();
+        let second = ids.id_of(&view.rows[1]).unwrap();
+        assert_ne!(first, second);
+        view.rows.swap(0, 1);
+        ids.sync(Some(&view));
+        assert_eq!(ids.row_index(&view, first), Some(1));
+        assert_eq!(ids.row_index(&view, second), Some(0));
+        view.rows.remove(1);
+        ids.sync(Some(&view));
+        assert_eq!(ids.row_index(&view, first), None);
+        assert_eq!(ids.row_index(&view, second), Some(0));
+        ids.sync(None);
+        ids.sync(Some(&view));
+        assert_eq!(ids.row_index(&view, second), None);
+    }
+
+    #[test]
+    fn a_newly_expanded_agent_frame_has_accessible_rows() {
+        let mut island = Island::new();
+        let view = finished_agents(2, AgentLink::None)
+            .view(12_000, false)
+            .unwrap();
+        island.set_agents(Some(view.clone()), 12_000);
+        island.upsert_media(demo_track("Track", true, 12_000), 12_000);
+        island.set_hovered(true, 12_000);
+        let frame = island.frame(12_000);
+        assert!(expanded_agents(&frame).is_none());
+        island.click_secondary(12_000);
+        assert_eq!(expanded_agents(&island.frame(12_000)), Some(&view));
+        island.close_views();
+        assert!(expanded_agents(&island.frame(12_000)).is_none());
+    }
+
+    #[test]
+    fn the_shared_notice_opens_the_list() {
+        for layout in TaskLayout::ALL {
+            for music in [false, true] {
+                for working in [false, true] {
+                    let mut island = Island::new();
+                    island.set_task_layout(layout);
+                    let mut view = finished_agents(2, AgentLink::None)
+                        .view(12_000, false)
+                        .unwrap();
+                    if working {
+                        view.rows[0].state = AgentState::Working;
+                        view.working = 1;
+                    }
+                    island.set_agents(Some(view.clone()), 12_000);
+                    if music {
+                        island.upsert_media(demo_track("Track", true, 12_000), 12_000);
+                    }
+
+                    let mut board = finished_agents(2, AgentLink::None);
+                    let (notice, _) =
+                        agent_notice(&mut board, 12_000, None, false, false, Language::English)
+                            .unwrap();
+                    island.upsert_at(notice, 12_000);
+                    let frame = island.frame(12_000);
+                    let mut pending =
+                        matches!(shown_agent_notice(&frame), Some(AgentNoticeTarget::List));
+                    assert!(pending);
+                    let mut discard = true;
+                    let frame = reconcile_agent_notice(&mut island, frame, &mut discard, 12_000);
+                    let frame = open_pending_agent_list(
+                        &mut island,
+                        Some(&view),
+                        &mut pending,
+                        frame,
+                        12_000,
+                    );
+                    assert!(!pending);
+                    assert_eq!(
+                        expanded_agents(&frame),
+                        Some(&view),
+                        "{layout:?}, music={music}, working={working}"
+                    );
+                    assert_eq!(frame.activity.unwrap().urgent_at, None);
+
+                    island.close_views();
+                    let frame = island.frame(12_001);
+                    assert_ne!(frame.presentation, Presentation::Expanded);
+                    let top = if music {
+                        Some(Kind::Media)
+                    } else {
+                        working.then_some(Kind::Agents)
+                    };
+                    assert_eq!(frame.activity.map(|a| a.kind), top);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_notice_cannot_open_a_vanished_or_suppressed_list_later() {
+        for hidden in [false, true] {
+            let mut island = Island::new();
+            let view = finished_agents(2, AgentLink::None)
+                .view(12_000, false)
+                .unwrap();
+            let mut pending = true;
+            island.upsert_at(Activity::new(Kind::Critical), 12_000);
+            if hidden {
+                island.set_agents(Some(view.clone()), 12_000);
+                island.set_suppressed(Suppression::Fullscreen, true, 12_000);
+            }
+            let frame = island.frame(12_000);
+            let frame = open_pending_agent_list(
+                &mut island,
+                hidden.then_some(&view),
+                &mut pending,
+                frame,
+                12_000,
+            );
+            assert!(!pending);
+            assert!(expanded_agents(&frame).is_none());
+
+            island.remove(Kind::Critical);
+            island.set_suppressed(Suppression::Fullscreen, false, 12_001);
+            island.set_agents(Some(view.clone()), 12_001);
+            let frame = island.frame(12_001);
+            let frame =
+                open_pending_agent_list(&mut island, Some(&view), &mut pending, frame, 12_001);
+            assert!(expanded_agents(&frame).is_none());
+        }
     }
 }
