@@ -246,7 +246,19 @@ impl AgentBoard {
     }
 }
 
+/// A project or a name is cut here, in characters.
+const MAX_TEXT: usize = 200;
+
+/// These reorder the text around them.
+fn direction_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn one_line(text: &str) -> String {
+    let text: String = text.chars().filter(|&ch| !direction_mark(ch)).collect();
     let mut line = String::with_capacity(text.len());
     for word in text.split(|ch: char| ch.is_whitespace() || ch.is_control()) {
         if !word.is_empty() {
@@ -255,6 +267,10 @@ fn one_line(text: &str) -> String {
             }
             line.push_str(word);
         }
+    }
+    if let Some((end, _)) = line.char_indices().nth(MAX_TEXT) {
+        line.truncate(end);
+        line.truncate(line.trim_end().len());
     }
     line
 }
@@ -492,6 +508,20 @@ mod tests {
         let view = board.view(0, false).unwrap();
         assert_eq!(view.rows[0].name, "first part");
         assert_eq!(view.rows[0].project, "one two");
+    }
+
+    #[test]
+    fn a_long_name_is_cut_and_direction_marks_are_dropped() {
+        let long = "\u{15f}".repeat(250);
+        assert_eq!(one_line(&long), "\u{15f}".repeat(200));
+        assert_eq!(one_line(&format!("{} b", "a".repeat(199))), "a".repeat(199));
+        let marks = [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for mark in marks {
+            assert_eq!(one_line(&format!("a{mark}b {mark} c{mark}")), "ab c");
+        }
     }
 
     #[test]

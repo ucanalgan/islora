@@ -161,6 +161,7 @@ impl Reader {
                         .metadata()
                         .and_then(|metadata| metadata.modified())
                         .ok()
+                        .filter(|&written| written <= now)
                         .or_else(|| self.claude_failures.get(&path).copied())
                         .unwrap_or(now);
                     failures.insert(path.clone(), since);
@@ -303,6 +304,7 @@ impl Reader {
             Err(_) => {
                 self.names_failed_since = modified
                     .or(self.names_stamp.map(|stamp| stamp.1))
+                    .filter(|&written| written <= now)
                     .or(self.names_failed_since)
                     .or(Some(now));
             }
@@ -604,6 +606,10 @@ impl Rollout {
     fn fail(&mut self, now: SystemTime) {
         self.pending = false;
         self.failed_at.get_or_insert(now);
+        // A write time in the future would keep the retries going for ever.
+        if self.modified.is_some_and(|written| written > now) {
+            self.modified = None;
+        }
     }
 
     fn needs_retry(&self) -> bool {
@@ -1194,6 +1200,41 @@ mod tests {
         fs::write(&file, "{").unwrap();
         reader.refresh_claude_with(|_, _| true);
         assert_eq!(reader.update().records[0].state, AgentState::Working);
+        assert_eq!(reader.retry_after(), None);
+    }
+
+    fn lock_with_a_future_time(path: &Path) -> File {
+        let file = OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(24 * 60 * 60))
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn a_future_write_time_counts_from_when_it_was_first_seen() {
+        let temp = Temp::new();
+        let claude = temp.record("42.json", claude_text("busy"));
+        let codex = temp.record("rollout-demo.jsonl", working());
+        let index = temp.0.join("session_index.jsonl");
+        fs::write(&index, "").unwrap();
+        let _locks = [&claude, &codex, &index].map(|path| lock_with_a_future_time(path));
+
+        let mut reader = temp.claude();
+        reader.refresh_claude_with(|_, _| true);
+        let first = reader.claude_failures[&claude];
+        assert!(first <= SystemTime::now());
+        reader.refresh_claude_with(|_, _| true);
+        assert_eq!(reader.claude_failures[&claude], first);
+
+        let mut reader = temp.codex();
+        let now = SystemTime::now();
+        reader.refresh_codex(None, now);
+        assert_eq!(reader.retry_after(), Some(Duration::from_secs(2)));
+        reader.refresh_codex(Some(&[]), now + CODEX_QUIET);
         assert_eq!(reader.retry_after(), None);
     }
 

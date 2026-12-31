@@ -27,6 +27,8 @@ struct Meta {
     project: String,
     /// Started by a script or by another agent, not by the user.
     hidden: bool,
+    /// Started in the desktop app, which is the one that can open a session.
+    desktop: bool,
 }
 
 /// Without the unfinished line, which may be conversation text.
@@ -114,7 +116,11 @@ impl CodexLog {
             since_unix_ms,
             project: meta.project.clone(),
             name: names.0.get(&meta.id).cloned().unwrap_or_default(),
-            link: AgentLink::CodexThread(meta.id.clone()),
+            link: if meta.desktop {
+                AgentLink::CodexThread(meta.id.clone())
+            } else {
+                AgentLink::None
+            },
         })
     }
 
@@ -132,6 +138,7 @@ impl CodexLog {
                 self.meta = Some(Meta {
                     hidden: payload.originator.as_deref() == Some("codex_exec")
                         || payload.source.is_some_and(|source| source.is_object()),
+                    desktop: payload.originator.as_deref() == Some("Codex Desktop"),
                     project: last_folder(&payload.cwd),
                     id: payload.id,
                 });
@@ -237,6 +244,26 @@ mod tests {
             let ready = entry(&log);
             assert_eq!(ready.state, AgentState::Ready);
             assert_eq!(ready.since_unix_ms, STARTED_AT + 1_000);
+        }
+    }
+
+    #[test]
+    fn only_a_desktop_session_gets_a_link() {
+        let none =
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"cwd\":\"demo\"}}\n";
+        for (line, link) in [
+            (
+                meta("Codex Desktop", "\"vscode\""),
+                AgentLink::CodexThread("thread-1".into()),
+            ),
+            (meta("codex_cli_rs", "\"cli\""), AgentLink::None),
+            (meta("codex desktop", "\"cli\""), AgentLink::None),
+            (none.to_owned(), AgentLink::None),
+        ] {
+            let mut log = CodexLog::default();
+            log.feed(line.as_bytes());
+            log.feed(event("task_started", 54).as_bytes());
+            assert_eq!(entry(&log).link, link);
         }
     }
 
