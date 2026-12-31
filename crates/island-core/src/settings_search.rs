@@ -366,6 +366,36 @@ pub const ENTRIES: &[SearchEntry] = &[
         description: "Hızlı Kontroller panelinin etkileşimsiz kapanma süresi",
     },
     SearchEntry {
+        key: "claude_sessions",
+        section: Section::Activities,
+        name: "Claude",
+        aliases: &[
+            "ajan",
+            "oturum",
+            "codex",
+            "session",
+            "agent",
+            "yapay zeka",
+            "ai",
+        ],
+        description: "Claude Code oturumlarını adada göster",
+    },
+    SearchEntry {
+        key: "codex_sessions",
+        section: Section::Activities,
+        name: "Codex",
+        aliases: &[
+            "ajan",
+            "oturum",
+            "claude",
+            "session",
+            "agent",
+            "yapay zeka",
+            "ai",
+        ],
+        description: "Codex oturumlarını adada göster",
+    },
+    SearchEntry {
         key: "autostart",
         section: Section::General,
         name: "Windows ile başlat",
@@ -504,6 +534,30 @@ mod tests {
         let alias_hits = search("json");
         assert_eq!(alias_hits[0].entry.key, "backup_restore");
         assert_eq!(alias_hits[0].rank, MatchRank::Alias);
+    }
+
+    #[test]
+    fn search_finds_the_agent_sessions() {
+        for query in [
+            "ajan",
+            "oturum",
+            "claude",
+            "codex",
+            "session",
+            "agent",
+            "yapay zeka",
+            "ai",
+        ] {
+            let hits = search(query);
+            for key in ["claude_sessions", "codex_sessions"] {
+                assert!(
+                    hits.iter().any(|hit| {
+                        hit.entry.key == key && hit.entry.section == Section::Activities
+                    }),
+                    "{query}: {key}"
+                );
+            }
+        }
     }
 
     #[test]

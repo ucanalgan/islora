@@ -1225,6 +1225,34 @@ fn agent_switches(
     }
 }
 
+fn stored_agent_sessions() -> (bool, bool) {
+    let activities = config_store::text().map_or_else(Default::default, |text| {
+        island_core::settings::Settings::read(&text).activities
+    });
+    (activities.claude_sessions(), activities.codex_sessions())
+}
+
+fn agent_watch_needs_restart(
+    wanted: (bool, bool),
+    current: (bool, bool),
+    settings_shown: bool,
+) -> bool {
+    // The worker can lose a directory watch even while its records are still readable.
+    wanted != current || (settings_shown && wanted != (false, false))
+}
+
+fn save_agent_switch(
+    on: bool,
+    save: impl FnOnce(&str) -> std::io::Result<()>,
+    apply: impl FnOnce(),
+) -> std::result::Result<(), settings::SaveFailure> {
+    let value = if on { "off" } else { "on" };
+    // The window and the watch both follow the saved preference.
+    settings::save_with_rollback(|| save(value), || true)?;
+    apply();
+    Ok(())
+}
+
 fn watches_agent(switches: (bool, bool), app: AgentApp) -> bool {
     match app {
         AgentApp::Claude => switches.0,
@@ -1426,10 +1454,11 @@ impl App {
     }
 
     fn sync_agent_watch(&mut self) -> bool {
-        let activities = config_store::text().map_or_else(Default::default, |text| {
-            island_core::settings::Settings::read(&text).activities
-        });
-        let wanted = (activities.claude_sessions(), activities.codex_sessions());
+        self.sync_agent_watch_with_retry(false)
+    }
+
+    fn sync_agent_watch_with_retry(&mut self, settings_shown: bool) -> bool {
+        let wanted = stored_agent_sessions();
         let (claude, codex) = if self.quiet && wanted != (false, false) {
             (
                 std::env::var_os("CLAUDE_CONFIG_DIR"),
@@ -1439,17 +1468,23 @@ impl App {
             (None, None)
         };
         let switches = agent_switches(wanted, self.quiet, claude.as_deref(), codex.as_deref());
-        if switches
-            == self
-                .agent_watch
-                .as_ref()
-                .map_or((false, false), |watch| watch.switches)
-        {
+        let current = self
+            .agent_watch
+            .as_ref()
+            .map_or((false, false), |watch| watch.switches);
+        if !agent_watch_needs_restart(switches, current, settings_shown) {
             return false;
         }
-        self.clear_agent_notice();
+        if switches != current {
+            self.clear_agent_notice();
+        }
         self.agent_watch = None;
-        self.agent_health = (SourceHealth::Off, SourceHealth::Off);
+        if !switches.0 {
+            self.agent_health.0 = SourceHealth::Off;
+        }
+        if !switches.1 {
+            self.agent_health.1 = SourceHealth::Off;
+        }
         if switches == (false, false) {
             self.agent_board = AgentBoard::default();
             self.agent_records = Vec::new();
@@ -1499,7 +1534,17 @@ impl App {
         let Some(update) = watch.updates.try_iter().last() else {
             return;
         };
-        self.agent_health = (update.claude, update.codex);
+        let health = (update.claude, update.codex);
+        if self.agent_health != health {
+            self.agent_health = health;
+            if let Some(window) = &mut self.settings
+                && window.state().page == Page::Activities
+            {
+                let mut state = window.state().clone();
+                state.agent_health = health;
+                window.update(state);
+            }
+        }
         self.agent_records = update.records;
         self.update_agent_board(self.now());
         self.refresh();
@@ -3309,6 +3354,9 @@ impl App {
                 .and_then(|page| Page::ALL.get(page).copied())
                 .unwrap_or(self.last_settings_page)
         });
+        if self.sync_agent_watch_with_retry(true) {
+            self.refresh();
+        }
         let state = self.settings_state(page);
         match SettingsWindow::open(
             self.island_window,
@@ -3342,6 +3390,8 @@ impl App {
             album_artwork_color: self.album_artwork_color,
             artwork_accent: self.artwork_accent.current().map(|(_, rgb)| rgb),
             airpods_ear_pause: self.airpods_ear_pause,
+            agent_sessions: stored_agent_sessions(),
+            agent_health: self.agent_health,
             reduced_motion: self.reduced_motion,
             visible_idle: self.visible_idle,
             suppress_native_osd: self.suppress_native_osd,
@@ -3437,8 +3487,16 @@ impl App {
             return;
         }
         self.clear_settings_preview();
+        let search_was_shown = !self.search_query.trim().is_empty();
         self.search_query = query;
         if let Some(page) = self.settings.as_ref().map(|w| w.state().page) {
+            if page == Page::Activities
+                && search_was_shown
+                && self.search_query.trim().is_empty()
+                && self.sync_agent_watch_with_retry(true)
+            {
+                self.refresh();
+            }
             let state = self.settings_state(page);
             if let Some(window) = &mut self.settings {
                 window.update(state);
@@ -3555,10 +3613,17 @@ impl App {
             return true;
         };
         if window.search_has_focus() || !self.search_query.is_empty() {
+            let search_was_shown = !self.search_query.trim().is_empty();
             self.search_query.clear();
             window.clear_search();
             window.leave_search_focus();
             let page = window.state().page;
+            if page == Page::Activities
+                && search_was_shown
+                && self.sync_agent_watch_with_retry(true)
+            {
+                self.refresh();
+            }
             let state = self.settings_state(page);
             if let Some(window) = &mut self.settings {
                 window.update(state);
@@ -3627,6 +3692,8 @@ impl App {
             wave_style: preference_source(parsed.music.wave_style.is_some(), false),
             task_layout: preference_source(parsed.activities.task_layout.is_some(), false),
             progress_style: preference_source(parsed.activities.progress_style.is_some(), false),
+            claude_sessions: preference_source(parsed.activities.claude_sessions.is_some(), false),
+            codex_sessions: preference_source(parsed.activities.codex_sessions.is_some(), false),
             quick_timeout: preference_source(
                 parsed.quick_controls.timeout_seconds.is_some(),
                 false,
@@ -3933,6 +4000,23 @@ impl App {
                             "Ses dalgas\u{131} uygulanamad\u{131} ve \u{f6}nceki g\u{f6}r\u{fc}n\u{fc}m geri y\u{fc}klenemedi. Ayar\u{131} kontrol edin.",
                         )
                     });
+                }
+            }
+            Action::AgentSessions(app) => {
+                let key = match app {
+                    AgentApp::Claude => "claude_sessions",
+                    AgentApp::Codex => "codex_sessions",
+                };
+                if let Err(failure) = save_agent_switch(
+                    watches_agent(stored_agent_sessions(), app),
+                    |value| settings::try_remember(key, value),
+                    || {
+                        if self.sync_agent_watch() {
+                            self.refresh();
+                        }
+                    },
+                ) {
+                    settings::report_persistence_failure(failure);
                 }
             }
             Action::AirPodsEarPause => {
@@ -4333,9 +4417,14 @@ impl App {
                 return;
             }
         }
+        let activities_shown = page == Page::Activities
+            && matches!(
+                action,
+                Action::Open(_) | Action::SearchJump { .. } | Action::ClearSearch
+            );
         if config_store::take_reload_request() {
             self.reload();
-        } else if self.sync_agent_watch() {
+        } else if self.sync_agent_watch_with_retry(activities_shown) {
             self.refresh();
         }
         let state = SettingsState {
@@ -9115,6 +9204,48 @@ mod tests {
 
     use super::*;
     use crate::platform::config_migrate::FallbackReason;
+
+    mod agent_settings {
+        use super::*;
+
+        #[test]
+        fn a_failed_save_turns_the_switch_back() {
+            for before in [false, true] {
+                let mut switch = before;
+                let mut watch = before;
+                let result = save_agent_switch(
+                    before,
+                    |value| {
+                        assert_eq!(value, if before { "off" } else { "on" });
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "locked",
+                        ))
+                    },
+                    || {
+                        switch = !before;
+                        watch = !before;
+                    },
+                );
+                assert!(result.is_err());
+                assert_eq!((switch, watch), (before, before));
+            }
+        }
+
+        #[test]
+        fn a_missing_source_is_looked_for_again() {
+            for wanted in [(true, false), (false, true), (true, true)] {
+                assert!(agent_watch_needs_restart(wanted, wanted, true));
+                assert!(agent_watch_needs_restart(wanted, (false, false), true));
+                assert!(!agent_watch_needs_restart(wanted, wanted, false));
+            }
+            assert!(!agent_watch_needs_restart(
+                (false, false),
+                (false, false),
+                true
+            ));
+        }
+    }
 
     #[test]
     fn high_contrast_allows_no_glass() {
