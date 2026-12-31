@@ -763,7 +763,25 @@ impl Scene {
         notch: bool,
         material: Material,
     ) -> Painting<'_> {
-        let mut painting = self.paint_scene(pill, scale, corner, notch, material);
+        let text_scale = if self.agents.is_some() {
+            use crate::platform::accessibility;
+            accessibility::text_scale_factor().clamp(1.0, accessibility::ISLAND_MAX_TEXT_SCALE)
+        } else {
+            1.0
+        };
+        self.painting_at_text_scale(pill, scale, corner, notch, material, text_scale)
+    }
+
+    fn painting_at_text_scale(
+        &self,
+        pill: Pill,
+        scale: f32,
+        corner: f32,
+        notch: bool,
+        material: Material,
+        text_scale: f32,
+    ) -> Painting<'_> {
+        let mut painting = self.paint_scene(pill, scale, corner, notch, material, text_scale);
         if material == Material::Liquid {
             use_filled_icons(&mut painting);
         }
@@ -815,6 +833,7 @@ impl Scene {
         corner: f32,
         notch: bool,
         material: Material,
+        text_scale: f32,
     ) -> Painting<'_> {
         let glass = material != Material::Black;
         let canvas = Canvas {
@@ -859,7 +878,7 @@ impl Scene {
             return self.expanded_timer(timer, &canvas, glass);
         }
         if let Some(agents) = &self.agents {
-            return expanded_agents(agents, &canvas);
+            return expanded_agents(agents, &canvas, text_scale);
         }
         if self.presentation == Presentation::Alert && self.indicator_alert {
             return self.level_bar(&canvas);
@@ -3158,13 +3177,98 @@ fn shelf_title(total: usize, lang: Language) -> String {
     }
 }
 
+const AGENT_TEXT_SIZE: f32 = 12.5;
+const AGENT_APP_WIDTH: f32 = 43.0;
+const AGENT_STATE_WIDTH: f32 = 71.0;
+
+/// Measure the two columns that must show the whole label, and fit the footer
+/// to its shorter line. Use the same font and tabular digits as the painter.
+fn measure_agent_text(
+    agents: &AgentScene,
+    text_scale: f32,
+) -> windows::core::Result<(f32, f32, f32)> {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::core::w;
+
+    let size = AGENT_TEXT_SIZE * text_scale;
+    let mut app_width = AGENT_APP_WIDTH;
+    let mut state_width = AGENT_STATE_WIDTH;
+    let mut footer_size = AGENT_TEXT_SIZE;
+    // SAFETY: The shared DirectWrite factory owns the formats and layouts.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let format = |weight| {
+            factory.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("tr-tr"),
+            )
+        };
+        let app = format(DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let state = format(DWRITE_FONT_WEIGHT_NORMAL)?;
+        let digits = factory.CreateTypography()?;
+        digits.AddFontFeature(DWRITE_FONT_FEATURE {
+            nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+            parameter: 1,
+        })?;
+        let measure = |text: &str, format: &IDWriteTextFormat, tabular| {
+            let utf16: Vec<_> = text.encode_utf16().collect();
+            let layout = factory.CreateTextLayout(&utf16, format, 4096.0, 4096.0)?;
+            if tabular {
+                layout.SetTypography(
+                    &digits,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: utf16.len() as u32,
+                    },
+                )?;
+            }
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            Ok::<_, windows::core::Error>(metrics)
+        };
+        for row in &agents.rows {
+            let app = measure(row.app.name(), &app, false)?;
+            let state = measure(&row.label, &state, true)?;
+            app_width = app_width.max(app.widthIncludingTrailingWhitespace.ceil());
+            state_width = state_width.max(state.widthIncludingTrailingWhitespace.ceil());
+        }
+        if let Some(text) = &agents.more {
+            let height = measure(text, &state, false)?.height;
+            let available = agent_more_rect(agents.rows.len()).height;
+            if height > available {
+                footer_size *= (available - 0.5) / height;
+            }
+        }
+    }
+    Ok((app_width, state_width, footer_size))
+}
+
 /// The sessions in the open list, with each label trimmed to its own column.
-fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas) -> Painting<'a> {
+fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas, text_scale: f32) -> Painting<'a> {
     let mut painting = Painting::default();
     canvas.home_shortcut(&mut painting);
     let more = agents.more.is_some();
+    let (app_width, state_width, footer_size) = measure_agent_text(agents, text_scale).unwrap_or((
+        AGENT_APP_WIDTH * text_scale,
+        AGENT_STATE_WIDTH * text_scale,
+        AGENT_TEXT_SIZE / text_scale,
+    ));
+    let app_left = 41.0;
+    let app_right = app_left + app_width;
+    let project_left = app_right + 9.0;
     for (index, row) in agents.rows.iter().enumerate() {
         let rect = agent_row_rect(index, agents.rows.len(), more);
+        let row_right = rect.x + rect.width;
+        let state_left = row_right - state_width;
+        let name_right = state_left - 8.0;
+        let names_width = name_right - project_left - 10.0;
+        let project_right = project_left + names_width * 71.0 / 158.0;
+        let name_left = project_right + 10.0;
         let middle = rect.y + rect.height / 2.0;
         let mark_x = rect.x + 7.0;
         match row.state {
@@ -3185,33 +3289,52 @@ fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas) -> Painting<'a> 
             canvas.text(
                 text,
                 canvas.bounds(left, rect.y, right - left, rect.height),
-                12.5,
+                AGENT_TEXT_SIZE,
                 bold,
                 opacity,
                 align,
             )
         };
 
-        painting
-            .texts
-            .push(label(row.app.name(), 41.0, 84.0, true, 1.0, Align::Leading));
+        painting.texts.push(label(
+            row.app.name(),
+            app_left,
+            app_right,
+            true,
+            1.0,
+            Align::Leading,
+        ));
         if !row.project.is_empty() {
-            let end = if row.name.is_empty() { 261.0 } else { 164.0 };
-            painting
-                .texts
-                .push(label(&row.project, 93.0, end, false, 1.0, Align::Leading));
+            let end = if row.name.is_empty() {
+                name_right
+            } else {
+                project_right
+            };
+            painting.texts.push(label(
+                &row.project,
+                project_left,
+                end,
+                false,
+                1.0,
+                Align::Leading,
+            ));
         }
         if !row.name.is_empty() {
-            painting
-                .texts
-                .push(label(&row.name, 174.0, 261.0, false, 0.7, Align::Leading));
+            painting.texts.push(label(
+                &row.name,
+                name_left,
+                name_right,
+                false,
+                0.7,
+                Align::Leading,
+            ));
         }
         painting.texts.push(TextRun {
             even_digits: true,
             ..label(
                 &row.label,
-                269.0,
-                rect.x + rect.width,
+                state_left,
+                row_right,
                 false,
                 1.0,
                 Align::Trailing,
@@ -3222,7 +3345,7 @@ fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas) -> Painting<'a> 
         painting.texts.push(canvas.text(
             text,
             canvas.rect(agent_more_rect(agents.rows.len())),
-            12.5,
+            footer_size,
             false,
             0.6,
             Align::Center,
@@ -4898,27 +5021,84 @@ mod tests {
     }
 
     #[test]
+    fn app_and_state_are_never_cut_at_any_text_scale() {
+        use super::super::text::Painter;
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        use windows::UI::Composition::Compositor;
+        use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
+
+        // The painter only creates offscreen resources for this test.
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+        let _queue = crate::render::create_dispatcher_queue().unwrap();
+        let painter = Painter::new(&Compositor::new().unwrap()).unwrap();
+        let mut cut = Vec::new();
+        for text_scale in [1.0, 1.15, 1.35] {
+            painter.set_text_scale(text_scale);
+            for labels in [
+                ["23 h 59 min", "365 d 23 h", "ready"],
+                ["23 sa 59 dk", "365 g 23 sa", "yan\u{131}t haz\u{131}r"],
+            ] {
+                let rows = vec![agent_row(Claude, Working, 0, "Garden", "Seeds"); labels.len()];
+                let mut scene = agent_scene(&agent_frame(rows, 0), 0);
+                for (row, label) in scene.agents.as_mut().unwrap().rows.iter_mut().zip(labels) {
+                    row.label = label.into();
+                }
+                let painting = scene.painting_at_text_scale(
+                    Pill::EXPANDED,
+                    1.0,
+                    42.0,
+                    false,
+                    Material::Black,
+                    text_scale,
+                );
+                for run in &painting.texts {
+                    if run.bold || run.even_digits {
+                        let width = painter.measure(run.text, run.size, run.bold).unwrap();
+                        if width > run.bounds.width {
+                            cut.push((text_scale, run.text.to_owned(), width, run.bounds.width));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "text wider than its column: {cut:?}");
+    }
+
+    #[test]
     fn a_long_name_stays_inside_its_column() {
         use island_core::agents::{AgentApp::Claude, AgentState::Working};
         let project = "A project whose name is longer than the space provided";
         let name = "A session whose name is also longer than the space provided";
         let frame = agent_frame(vec![agent_row(Claude, Working, 0, project, name)], 0);
-        let scene = agent_scene(&frame, 60_000);
-        let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, Material::Black);
-        let text = |value| painting.texts.iter().find(|run| run.text == value).unwrap();
-        let app = text("Claude");
-        let project = text(project);
-        let name = text(name);
-        let state = painting.texts.last().unwrap();
-        assert!(app.bold);
-        assert_eq!(app.size, 12.5);
-        assert!(app.bounds.x + app.bounds.width < project.bounds.x);
-        assert!(project.bounds.x + project.bounds.width < name.bounds.x);
-        assert!(name.bounds.x + name.bounds.width < state.bounds.x);
-        assert_eq!(name.opacity, 0.7);
-        assert!(state.bounds.x + state.bounds.width <= 340.0);
-        assert!(matches!(state.align, Align::Trailing));
-        assert!(state.even_digits);
+        let scene = agent_scene(&frame, 86_399_999);
+        for text_scale in [1.0, 1.35] {
+            let painting = scene.painting_at_text_scale(
+                Pill::EXPANDED,
+                1.0,
+                42.0,
+                false,
+                Material::Black,
+                text_scale,
+            );
+            let text = |value| painting.texts.iter().find(|run| run.text == value).unwrap();
+            let app = text("Claude");
+            let project = text(project);
+            let name = text(name);
+            let state = painting.texts.last().unwrap();
+            assert!(app.bold);
+            assert_eq!(app.size, 12.5);
+            assert!(app.bounds.x + app.bounds.width < project.bounds.x);
+            assert!(project.bounds.x + project.bounds.width < name.bounds.x);
+            assert!(name.bounds.x + name.bounds.width < state.bounds.x);
+            assert_eq!(name.opacity, 0.7);
+            assert!(state.bounds.x + state.bounds.width <= 340.0);
+            assert!(matches!(state.align, Align::Trailing));
+            assert!(state.even_digits);
+            if text_scale == 1.0 {
+                assert_eq!(app.bounds.width, 43.0);
+                assert_eq!(state.bounds.width, 71.0);
+            }
+        }
     }
 
     #[test]
@@ -5700,7 +5880,9 @@ mod tests {
         let Some(folder) = std::env::var_os("ISLORA_IMAGES") else {
             return;
         };
-        let folder = PathBuf::from(folder);
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(folder);
         std::fs::create_dir_all(&folder).unwrap();
 
         let now = 300_000;
@@ -5798,11 +5980,19 @@ mod tests {
                 let x = (width as f32 - content_width) / 2.0;
                 let y = 14.0 * scale;
                 let bubble_x = x + pill.width + gap;
-                for (material, material_name) in [
-                    (Material::Black, "black"),
-                    (Material::Glass, "glass"),
-                    (Material::Liquid, "liquid"),
-                ] {
+                let large = (name == "more" && language == Language::Turkish).then_some((
+                    Material::Black,
+                    "large-black",
+                    1.35,
+                ));
+                for (material, material_name, text_scale) in [
+                    (Material::Black, "black", 1.0),
+                    (Material::Glass, "glass", 1.0),
+                    (Material::Liquid, "liquid", 1.0),
+                ]
+                .into_iter()
+                .chain(large)
+                {
                     let glass = material != Material::Black;
                     let mut background = Painting::default();
                     if glass {
@@ -5866,7 +6056,14 @@ mod tests {
                         },
                     };
                     background.shapes.push(shell(pill, x));
-                    let content = scene.painting(pill, scale, corner, false, material);
+                    let mut content = scene
+                        .painting_at_text_scale(pill, scale, corner, false, material, text_scale);
+                    // PNG rendering uses a painter with Windows text scaled to 1.0.
+                    for run in &mut content.texts {
+                        if matches!(run.font, Font::Text) {
+                            run.size *= text_scale;
+                        }
+                    }
                     let bubble_paint = bubble.map(|bubble| {
                         background.shapes.push(shell(bubble_pill, bubble_x));
                         bubble_painting(bubble, bubble_pill.width, scale, material)
