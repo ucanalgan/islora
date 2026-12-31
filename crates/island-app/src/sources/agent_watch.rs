@@ -813,6 +813,27 @@ mod tests {
     }
 
     #[test]
+    fn steady_changes_do_not_put_off_the_update() {
+        let temp = Temp::new();
+        let record = temp.sessions().join("demo.json");
+        fs::write(&record, own_record("busy", 0)).unwrap();
+        let (_watch, updates) = temp.watch(false);
+        state(&update(&updates), AgentState::Working);
+
+        let start = Instant::now();
+        let mut at = 1;
+        let next = loop {
+            fs::write(&record, own_record("idle", at)).unwrap();
+            at += 1;
+            match updates.recv_timeout(Duration::from_millis(100)) {
+                Ok(next) => break next,
+                Err(_) => assert!(start.elapsed() < TIMEOUT, "expected an update meanwhile"),
+            }
+        };
+        state(&next, AgentState::Ready);
+    }
+
+    #[test]
     fn many_quick_changes_give_few_updates() {
         let temp = Temp::new();
         let record = temp.sessions().join("demo.json");
