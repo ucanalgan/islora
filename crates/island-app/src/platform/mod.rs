@@ -1,4 +1,5 @@
 pub mod accessibility;
+pub mod agent_link;
 pub mod autostart;
 pub mod browser;
 pub mod config_commit;

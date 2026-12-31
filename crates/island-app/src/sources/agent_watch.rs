@@ -34,7 +34,6 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use super::agents::{AgentUpdate, Reader, SourceHealth};
 
 // The app handles this message when it drains the updates.
-#[allow(dead_code)]
 pub const MSG_AGENTS: u32 = WM_APP + 33;
 
 const COALESCE: Duration = Duration::from_secs(1);
@@ -46,7 +45,6 @@ const MAX_PROCESSES: usize = 32;
 const BUFFER_WORDS: usize = 8192;
 
 // The app owns the watch while either session source is enabled.
-#[allow(dead_code)]
 pub struct AgentWatch {
     stop: Option<Arc<OwnedHandle>>,
     worker: Option<JoinHandle<()>>,
@@ -54,7 +52,6 @@ pub struct AgentWatch {
 
 impl AgentWatch {
     // The app starts the watch with the enabled session folders.
-    #[allow(dead_code)]
     pub fn start(
         hwnd: HWND,
         claude: Option<PathBuf>,

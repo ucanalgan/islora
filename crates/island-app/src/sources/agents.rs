@@ -47,7 +47,6 @@ pub struct AgentUpdate {
 }
 
 // The session watch uses this to locate Claude's records.
-#[allow(dead_code)]
 pub fn claude_folder() -> Option<PathBuf> {
     choose_folder(
         std::env::var_os("CLAUDE_CONFIG_DIR"),
@@ -57,7 +56,6 @@ pub fn claude_folder() -> Option<PathBuf> {
 }
 
 // The session watch uses this to locate Codex's records.
-#[allow(dead_code)]
 pub fn codex_folder() -> Option<PathBuf> {
     choose_folder(
         std::env::var_os("CODEX_HOME"),
