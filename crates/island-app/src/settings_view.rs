@@ -2,6 +2,8 @@
 //! layout and what each click means can be tested without a window.
 
 use crate::i18n::tf;
+use crate::sources::agents::SourceHealth;
+use island_core::agents::AgentApp;
 pub use island_core::geometry::Rect;
 use island_core::layout::LiquidLook;
 use island_core::layout::{
@@ -188,6 +190,8 @@ pub struct OverrideBadges {
     pub task_layout: PreferenceSource,
     pub progress_style: PreferenceSource,
     pub quick_timeout: PreferenceSource,
+    pub claude_sessions: PreferenceSource,
+    pub codex_sessions: PreferenceSource,
 }
 
 impl Default for OverrideBadges {
@@ -207,6 +211,8 @@ impl Default for OverrideBadges {
             task_layout: PreferenceSource::Default,
             progress_style: PreferenceSource::Default,
             quick_timeout: PreferenceSource::Default,
+            claude_sessions: PreferenceSource::Default,
+            codex_sessions: PreferenceSource::Default,
         }
     }
 }
@@ -239,6 +245,7 @@ pub enum Action {
     SoundWave,
     AlbumArtworkColor,
     AirPodsEarPause,
+    AgentSessions(AgentApp),
     ReducedMotion,
     VisibleIdle,
     QuickTimeout {
@@ -348,6 +355,8 @@ pub struct SettingsState {
     pub album_artwork_color: bool,
     pub artwork_accent: Option<[u8; 3]>,
     pub airpods_ear_pause: bool,
+    pub agent_sessions: (bool, bool),
+    pub agent_health: (SourceHealth, SourceHealth),
     pub reduced_motion: bool,
     pub visible_idle: bool,
     pub suppress_native_osd: bool,
@@ -620,6 +629,8 @@ impl View {
                         | ("wave_pattern", Action::WavePattern(_))
                         | ("wave_style", Action::WaveStyle(_))
                         | ("airpods_ear_pause", Action::AirPodsEarPause)
+                        | ("claude_sessions", Action::AgentSessions(AgentApp::Claude))
+                        | ("codex_sessions", Action::AgentSessions(AgentApp::Codex))
                         | ("task_layout", Action::Layout(_))
                         | ("progress_style", Action::Progress(_))
                         | ("timer_presets", Action::Preset { .. })
@@ -1205,12 +1216,17 @@ impl<'a> Group<'a> {
     }
 
     fn switch(&mut self, action: Action, on: bool, label: String, detail: &str) {
-        let y = self.row(SWITCH_ROW);
+        let height = if matches!(action, Action::AgentSessions(_)) {
+            54.0
+        } else {
+            SWITCH_ROW
+        };
+        let y = self.row(height);
         let bounds = Rect {
             x: self.m.left,
             y,
             width: self.m.width,
-            height: SWITCH_ROW,
+            height,
         };
         self.view
             .control(action, Look::Switch { on }, bounds, label);
@@ -1376,9 +1392,9 @@ impl<'a> Group<'a> {
         text(value, x + STEP_SIZE, right - x - STEP_SIZE * 2.0, true);
     }
 
-    /// A line that explains the row above it, in the same row.
+    /// Text that explains the row above it.
     fn hint(&mut self, text: &str) {
-        const HEIGHT: f32 = 22.0;
+        let height = if text.contains('\n') { 48.0 } else { 18.0 };
         let y = self.y;
         self.view.labels.push(Label {
             text: text.to_owned(),
@@ -1386,14 +1402,14 @@ impl<'a> Group<'a> {
                 x: self.m.left + GROUP_INSET,
                 y,
                 width: self.m.width - GROUP_INSET * 2.0,
-                height: 18.0,
+                height,
             },
             size: 12.0,
             bold: false,
             opacity: 0.65,
             centered: false,
         });
-        self.more(HEIGHT);
+        self.more(height + 4.0);
     }
 
     /// Makes the last row higher.
@@ -1851,6 +1867,59 @@ fn activities(view: &mut View, state: &SettingsState, m: Metrics) {
         "Right-click Wi-Fi or Bluetooth there for Windows Settings.",
         "Wi-Fi ve Bluetooth'a sağ tıklayınca Windows Ayarları açılır.",
     ));
+    let y = group.y + gap;
+
+    let mut group = Group::new(view, m, y, tf(lang, "Agent sessions", "Ajan oturumları"));
+    for (app, name, on, health, source) in [
+        (
+            AgentApp::Claude,
+            "Claude",
+            state.agent_sessions.0,
+            state.agent_health.0,
+            state.overrides.claude_sessions,
+        ),
+        (
+            AgentApp::Codex,
+            "Codex",
+            state.agent_sessions.1,
+            state.agent_health.1,
+            state.overrides.codex_sessions,
+        ),
+    ] {
+        let health = if on { health } else { SourceHealth::Off };
+        group.switch(
+            Action::AgentSessions(app),
+            on,
+            caption_with_source_in(name, source, lang),
+            agent_state_line(health, lang),
+        );
+    }
+    group.hint(tf(
+        lang,
+        "Reads only the session records on this computer.\nNo account needed, nothing is sent.",
+        "Yalnız bu bilgisayardaki oturum kayıtlarını okur.\nHesap gerekmez, veri gönderilmez.",
+    ));
+}
+
+fn agent_state_line(health: SourceHealth, lang: Language) -> &'static str {
+    match health {
+        SourceHealth::Off => tf(
+            lang,
+            "Shows its sessions in the island",
+            "Oturumlarını adada gösterir",
+        ),
+        SourceHealth::Found => tf(lang, "Found on this computer", "Bu bilgisayarda bulundu"),
+        SourceHealth::Missing => tf(
+            lang,
+            "Not found on this computer",
+            "Bu bilgisayarda bulunamadı",
+        ),
+        SourceHealth::Unreadable => tf(
+            lang,
+            "The records of this version cannot be read",
+            "Bu sürümün kayıtları okunamıyor",
+        ),
+    }
 }
 
 /// One line on what the chosen layout does.
@@ -2302,6 +2371,8 @@ mod tests {
             album_artwork_color: false,
             artwork_accent: None,
             airpods_ear_pause: true,
+            agent_sessions: (false, false),
+            agent_health: (SourceHealth::Off, SourceHealth::Off),
             reduced_motion: false,
             visible_idle: false,
             suppress_native_osd: false,
@@ -2798,6 +2869,92 @@ mod tests {
         }
     }
 
+    fn agent_row(view: &View, app: AgentApp) -> &Control {
+        view.controls
+            .iter()
+            .find(|row| row.action == Action::AgentSessions(app))
+            .unwrap()
+    }
+
+    #[test]
+    fn agent_sessions_are_off_at_first() {
+        let view = view(&state(Page::Activities));
+        for (key, app) in [
+            ("claude_sessions", AgentApp::Claude),
+            ("codex_sessions", AgentApp::Codex),
+        ] {
+            assert_eq!(
+                view.focus_for_key(key),
+                Some(Focus::Control(Action::AgentSessions(app)))
+            );
+            assert_eq!(agent_row(&view, app).look, Look::Switch { on: false });
+        }
+    }
+
+    #[test]
+    fn the_state_line_says_what_was_found() {
+        for (health, english, turkish) in [
+            (
+                SourceHealth::Off,
+                "Shows its sessions in the island",
+                "Oturumlarını adada gösterir",
+            ),
+            (
+                SourceHealth::Found,
+                "Found on this computer",
+                "Bu bilgisayarda bulundu",
+            ),
+            (
+                SourceHealth::Missing,
+                "Not found on this computer",
+                "Bu bilgisayarda bulunamadı",
+            ),
+            (
+                SourceHealth::Unreadable,
+                "The records of this version cannot be read",
+                "Bu sürümün kayıtları okunamıyor",
+            ),
+        ] {
+            for (language, expected) in [(Language::English, english), (Language::Turkish, turkish)]
+            {
+                let mut current = state(Page::Activities);
+                current.language = language;
+                current.agent_sessions = (health != SourceHealth::Off, health != SourceHealth::Off);
+                current.agent_health = (health, health);
+                let view = view(&current);
+                for app in [AgentApp::Claude, AgentApp::Codex] {
+                    let row = agent_row(&view, app);
+                    assert_eq!(
+                        row.look,
+                        Look::Switch {
+                            on: health != SourceHealth::Off
+                        }
+                    );
+                    assert_eq!(row.detail.as_deref(), Some(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_the_page_turns_them_off() {
+        use island_core::settings::{Settings, reset_all, reset_feature};
+
+        let text = "config_version = \"2\"\nclaude_sessions = \"on\"\ncodex_sessions = \"on\"\n";
+        for reset in [
+            reset_feature(text, Page::Activities.feature()),
+            reset_all(text),
+        ] {
+            let activities = Settings::read(&reset).activities;
+            let mut current = state(Page::Activities);
+            current.agent_sessions = (activities.claude_sessions(), activities.codex_sessions());
+            let view = view(&current);
+            for app in [AgentApp::Claude, AgentApp::Codex] {
+                assert_eq!(agent_row(&view, app).look, Look::Switch { on: false });
+            }
+        }
+    }
+
     #[test]
     fn the_address_box_comes_before_its_save_button_on_activities() {
         let current = state(Page::Activities);
@@ -2995,7 +3152,7 @@ mod tests {
             (Page::SystemNotifications, 2),
             (Page::General, 3),
             (Page::Appearance, 2),
-            (Page::Activities, 4),
+            (Page::Activities, 5),
             // The test state has a problem to show.
             (Page::Updates, 5),
         ];

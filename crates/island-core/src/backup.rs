@@ -21,6 +21,8 @@ pub const MAX_BACKUP_BYTES: usize = 64 * 1024;
 /// and `autostart` (machine-local startup registration).
 const PORTABLE_KEYS: &[&str] = &[
     "album_artwork_color",
+    "claude_sessions",
+    "codex_sessions",
     "focus_hides_notifications",
     "high_priority_apps",
     "indicator_style",
@@ -549,6 +551,21 @@ wave_shape = \"pulse_dots\"
         assert_eq!(
             parsed.settings.get("wave_shape").map(String::as_str),
             Some("pulse_dots")
+        );
+    }
+
+    #[test]
+    fn session_settings_survive_backup_roundtrip() {
+        let source = "claude_sessions = \"on\"\ncodex_sessions = \"off\"\n";
+        let backup = parse_and_verify(export_json(source).as_bytes()).unwrap();
+        let restored = apply_merge("codex_sessions = \"on\"\n", &backup);
+        assert_eq!(
+            config::read_value(&restored, "claude_sessions").as_deref(),
+            Some("on")
+        );
+        assert_eq!(
+            config::read_value(&restored, "codex_sessions").as_deref(),
+            Some("off")
         );
     }
 

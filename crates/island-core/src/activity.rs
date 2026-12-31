@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::agents::{AgentLink, AgentsView};
 use crate::media::MediaSnapshot;
 use crate::transfer::TransferView;
 
@@ -24,6 +25,7 @@ pub enum Kind {
     Focus,
     TimerRunning,
     ClockTimer,
+    Agents,
     Upcoming,
     /// Files kept on the shelf. Only ever a bubble, never the pill.
     Shelf,
@@ -97,6 +99,7 @@ pub enum Icon {
     Message,
     Cpu,
     Memory,
+    Agent,
 }
 
 /// What an activity shows when it only gets the small bubble beside the pill.
@@ -168,6 +171,8 @@ pub struct Activity {
     pub transfer: Option<TransferView>,
     /// A small confirmation, which uses the compact pill instead of an alert.
     pub brief: bool,
+    pub agents: Option<AgentsView>,
+    pub agent_link: Option<AgentLink>,
 }
 
 impl Activity {
@@ -194,6 +199,8 @@ impl Activity {
             opens_update: false,
             transfer: None,
             brief: false,
+            agents: None,
+            agent_link: None,
         }
     }
 

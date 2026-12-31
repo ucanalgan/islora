@@ -107,6 +107,8 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `progress_style` | How the open view shows a send to a phone: `ring`, `edge` or `fill`. | `ring` |
 | `timer_presets` | The four durations in the home view, in minutes. | `5, 10, 15, 25` |
 | `start_mode` | What those buttons start: `focus` for a Windows Focus session, `timer` for Islora's own countdown. | `focus` |
+| `claude_sessions` | Show local Claude Code sessions in the island. | `off` |
+| `codex_sessions` | Show local Codex sessions in the island. | `off` |
 | `calendar_ics_url` | Private iCal address of your calendar. Treat it like a password. | empty |
 | `windows_notifications` | `on` shows Windows notifications on the island. Windows asks for access the first time. | `on` |
 | `suppress_native_toast` | `on` hides the Windows notification banner while the island can show notifications. Without access, the banners stay. | `on` |
@@ -117,6 +119,8 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `quick_controls_timeout` | Seconds before Quick Controls closes by itself: `5`, `8`, `15`, `30` or `60`; `0` keeps it open. | `8` |
 | `autostart` | `on` starts Islora with Windows. | `on` |
 | `update_check` | `off` stops the daily look for a new version and its notice. Islora keeps the time of the last check and the newer version it found in the same file. | `on` |
+
+A Claude or Codex installed while Islora runs is found when Settings is opened. Sessions in a terminal are listed, but a click cannot open them.
 
 ### Liquid glass
 
