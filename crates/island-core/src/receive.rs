@@ -1,18 +1,34 @@
 //! Pair one phone browser with an explicitly opened local receive session.
 
+use crate::activity::Millis;
 use crate::http::{Method, Request, html_page};
 use crate::i18n::tf;
 use crate::settings::Language;
 
-pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_SESSION_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-pub const MAX_FILES: usize = 200;
+pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+pub const MAX_SESSION_BYTES: u64 = 200 * 1024 * 1024 * 1024;
+pub const MAX_FILES: usize = 5000;
+/// How long the code waits for a phone to be allowed.
+pub const CODE_WAIT_MS: Millis = 10 * 60_000;
+/// How long the session stays for more once everything chosen has come.
+pub const REST_MS: Millis = 2 * 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Waiting,
     Pending,
     Connected,
+}
+
+/// What the phone says of the files it has yet to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// None, and the session can close.
+    Done,
+    /// None for now.
+    Rest,
+    /// The user is choosing some.
+    More,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +40,7 @@ pub enum Reply {
     Connected,
     Upload,
     Script,
+    Next(Next),
     NotFound,
     MethodNotAllowed,
 }
@@ -74,8 +91,13 @@ impl Pairing {
             (Some("status"), Method::Get | Method::Head, Status::Connected) => Reply::Connected,
             (Some("receive.js"), Method::Get | Method::Head, Status::Connected) => Reply::Script,
             (Some("upload"), Method::Post, Status::Connected) => Reply::Upload,
+            (Some("done"), Method::Post, Status::Connected) => Reply::Next(Next::Done),
+            (Some("rest"), Method::Post, Status::Connected) => Reply::Next(Next::Rest),
+            (Some("more"), Method::Post, Status::Connected) => Reply::Next(Next::More),
             (Some("status"), _, Status::Pending | Status::Connected)
-            | (Some("upload" | "receive.js"), _, Status::Connected) => Reply::MethodNotAllowed,
+            | (Some("upload" | "receive.js" | "done" | "rest" | "more"), _, Status::Connected) => {
+                Reply::MethodNotAllowed
+            }
             _ => Reply::NotFound,
         }
     }
@@ -83,6 +105,18 @@ impl Pairing {
 
 pub fn title(lang: Language) -> &'static str {
     tf(lang, "Receive from phone", "Telefondan al")
+}
+
+/// How many files have come, if any.
+pub fn received(lang: Language, count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(tf(lang, "1 file received", "1 dosya alındı").into()),
+        _ => Some(format!(
+            "{count} {}",
+            tf(lang, "files received", "dosya alındı")
+        )),
+    }
 }
 
 pub fn page(lang: Language, reply: &Reply) -> Option<String> {
@@ -156,7 +190,7 @@ pub fn page(lang: Language, reply: &Reply) -> Option<String> {
 
 /// On top of the style that every page of Islora has.
 const STYLE: &str = "\
-body{-webkit-text-size-adjust:100%}main{padding-bottom:150px}h1{font-size:26px;line-height:1.2}\
+body{-webkit-text-size-adjust:100%}main{padding-bottom:210px}[hidden]{display:none!important}h1{font-size:26px;line-height:1.2}\
 button,.pick{font:inherit;-webkit-tap-highlight-color:transparent;cursor:pointer}\
 .main{width:100%;min-height:54px;border:0;border-radius:16px;background:#2fbf71;color:#04170c;font-size:17px;font-weight:600}\
 .main:disabled{background:#232327;color:#8b8b93;cursor:default}\
@@ -181,6 +215,7 @@ li.sending progress{display:block}\
 .sending .drop,.done .drop,.busy .drop{display:none}\
 .bar{position:fixed;left:0;right:0;bottom:0;padding:12px 20px calc(12px + env(safe-area-inset-bottom));background:#0b0b0d;border-top:1px solid #222}\
 .bar>*{max-width:520px;margin-left:auto;margin-right:auto}.bar .main{display:block}\
+#done{width:100%;min-height:48px;margin-top:10px;border-radius:16px;font-weight:600}\
 #summary{margin:0 auto 10px;text-align:center;font-size:15px;color:#f2f2f4}#summary:empty{margin:0}\
 @media(prefers-reduced-motion:reduce){.spinner{animation-duration:4s}}";
 
@@ -217,30 +252,49 @@ fn upload_form(lang: Language) -> String {
             "too-large",
             tf(
                 lang,
-                "Too large. A file can have up to 2 GiB.",
-                "Çok büyük. Bir dosya en çok 2 GiB olabilir.",
+                "Too large. A file can have up to 100 GiB.",
+                "Çok büyük. Bir dosya en çok 100 GiB olabilir.",
             ),
         ),
         ("retry", tf(lang, "Try again", "Yeniden dene")),
         ("remove", tf(lang, "Remove", "Kaldır")),
+        ("closed", tf(lang, "All done", "Tamamlandı")),
+        (
+            "closed-hint",
+            tf(
+                lang,
+                "The connection is closed. You can close this page.",
+                "Bağlantı kapandı. Bu sayfayı kapatabilirsin.",
+            ),
+        ),
     ]
     .map(|(name, text)| format!(" data-{name}=\"{text}\""))
     .concat();
     let send = tf(lang, "Send", "Gönder");
+    let done = tf(lang, "Done", "Bitti");
     format!(
-        r#"<form id="upload"{labels} data-max-bytes="{MAX_FILE_BYTES}"><div class="picks">
+        r#"<form id="upload"{labels} data-max-bytes="{MAX_FILE_BYTES}" data-rest-ms="{REST_MS}"><div class="picks">
 <label class="pick"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M3.5 17l5-4.5 3.5 3 3.5-4 5 5"/></svg>{photos}<input type="file" accept="image/*,video/*" multiple></label>
 <label class="pick"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/></svg>{files}<input type="file" multiple></label>
-</div><ul id="list"></ul><div class="bar"><p id="summary" role="status"></p><button class="main" disabled>{send}</button></div></form><script src="receive.js" defer></script>"#
+</div><ul id="list"></ul><div class="bar"><p id="summary" role="status"></p><button class="main" disabled>{send}</button><button type="button" class="quiet" id="done" hidden>{done}</button></div></form><script src="receive.js" defer></script>"#
     )
 }
 
 /// How much a request says will follow its head.
 pub fn content_length(head: &str) -> Option<u64> {
+    number(head, "content-length")
+}
+
+/// The size of a file the phone only asks about, before it sends a large one.
+pub fn asked_size(head: &str) -> Option<u64> {
+    number(head, "x-islora-size")
+}
+
+fn number(head: &str, name: &str) -> Option<u64> {
     head.split("\r\n")
         .skip(1)
         .filter_map(|line| line.split_once(':'))
-        .find(|(header, _)| header.eq_ignore_ascii_case("content-length"))
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
@@ -443,5 +497,49 @@ mod tests {
                 .count()
                 <= 255
         );
+    }
+
+    #[test]
+    fn the_page_names_the_largest_file() {
+        let limit = format!("{} GiB", MAX_FILE_BYTES >> 30);
+        for lang in [Language::English, Language::Turkish] {
+            assert!(page(lang, &Reply::Connected).unwrap().contains(&limit));
+        }
+    }
+
+    #[test]
+    fn a_question_about_a_file_is_told_from_the_file() {
+        let head = "POST /upload HTTP/1.1\r\nContent-Length: 0\r\nX-Islora-Size: 42\r\n\r\n";
+        assert_eq!(asked_size(head), Some(42));
+        assert_eq!(content_length(head), Some(0));
+        assert_eq!(
+            asked_size("POST /upload HTTP/1.1\r\nContent-Length: 42\r\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_allowed_phone_can_say_what_comes_next() {
+        let mut pairing = Pairing::new("invite".into(), "private".into());
+        pairing.reply(&parse_request("POST /invite HTTP/1.1").unwrap());
+        let done = parse_request("POST /private/done HTTP/1.1").unwrap();
+        assert_eq!(pairing.reply(&done), Reply::NotFound);
+        pairing.approve();
+        for (path, next) in [
+            ("done", Next::Done),
+            ("rest", Next::Rest),
+            ("more", Next::More),
+        ] {
+            let mut ask = |line: String| pairing.reply(&parse_request(&line).unwrap());
+            assert_eq!(
+                ask(format!("POST /private/{path} HTTP/1.1")),
+                Reply::Next(next)
+            );
+            assert_eq!(
+                ask(format!("GET /private/{path} HTTP/1.1")),
+                Reply::MethodNotAllowed
+            );
+            assert_eq!(ask(format!("POST /other/{path} HTTP/1.1")), Reply::NotFound);
+        }
     }
 }

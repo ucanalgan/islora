@@ -25,6 +25,7 @@ const PORTABLE_KEYS: &[&str] = &[
     "claude_sessions",
     "codex_sessions",
     "focus_hides_notifications",
+    "fullscreen_levels",
     "high_priority_apps",
     "indicator_style",
     "island_style",

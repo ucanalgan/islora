@@ -109,6 +109,10 @@ fn minutes_and_seconds(ms: Millis) -> String {
 }
 
 impl Transfer {
+    fn phone_allowed(&self) -> bool {
+        self.receive == Some(receive::Status::Connected)
+    }
+
     pub fn permille(&self) -> u16 {
         match self.stage {
             Stage::Sending { sent } if self.total > 0 => {
@@ -122,6 +126,10 @@ impl Transfer {
     pub fn activity(&self, now: Millis, style: ProgressStyle) -> Activity {
         let shown = match self.stage {
             Stage::Preparing => Shown::Preparing,
+            // An allowed phone may take its time, so no clock runs down for it.
+            Stage::Waiting { .. } if self.phone_allowed() => Shown::Waiting {
+                left: String::new(),
+            },
             Stage::Waiting { until } => Shown::Waiting {
                 left: minutes_and_seconds(until.saturating_sub(now)),
             },
@@ -145,17 +153,7 @@ impl Transfer {
             warning: self.warning.clone(),
             shown: shown.clone(),
             finished: if self.receive.is_some() {
-                (self.finished > 0).then(|| {
-                    if self.finished == 1 {
-                        tf(self.lang, "1 file received", "1 dosya alındı").into()
-                    } else {
-                        format!(
-                            "{} {}",
-                            self.finished,
-                            tf(self.lang, "files received", "dosya alındı")
-                        )
-                    }
-                })
+                receive::received(self.lang, self.finished)
             } else {
                 (0 < self.finished && self.finished < self.count).then(|| {
                     format!(
@@ -184,7 +182,11 @@ impl Transfer {
             ),
             Shown::Waiting { left } => (
                 self.name.clone(),
-                left,
+                if self.phone_allowed() {
+                    tf(self.lang, "Connected", "Bağlı").into()
+                } else {
+                    left
+                },
                 Icon::Phone,
                 Bubble::Symbol(Icon::Phone),
                 None,
@@ -235,6 +237,7 @@ impl Transfer {
     /// When the screen has to change next without anything else happening.
     pub fn next_moment(&self, now: Millis, counting_down: bool) -> Option<Millis> {
         match self.stage {
+            Stage::Waiting { .. } if self.phone_allowed() => None,
             Stage::Waiting { until } if self.receive.is_some() && until <= now => None,
             // The suggestion only changes the open view, which counts down anyway.
             Stage::Waiting { until } if counting_down => {
@@ -418,5 +421,23 @@ mod tests {
             sent: 3 * 1024 * 1024,
         });
         assert_eq!(over.permille(), 1000);
+    }
+
+    #[test]
+    fn no_clock_runs_down_for_an_allowed_phone() {
+        let mut receiving = transfer(Stage::Waiting { until: WAIT_MS });
+        receiving.receive = Some(receive::Status::Pending);
+        assert!(receiving.next_moment(0, true).is_some());
+        receiving.receive = Some(receive::Status::Connected);
+        assert_eq!(receiving.next_moment(0, true), None);
+        let activity = receiving.activity(0, ProgressStyle::Ring);
+        assert!(matches!(activity.trailing.as_str(), "Connected" | "Bağlı"));
+        let shown = activity.transfer.unwrap().shown;
+        assert_eq!(
+            shown,
+            Shown::Waiting {
+                left: String::new()
+            }
+        );
     }
 }
