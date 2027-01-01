@@ -6,9 +6,9 @@ use crate::http::{Method, Request, html_page};
 use crate::i18n::tf;
 use crate::settings::Language;
 
-pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-pub const MAX_SESSION_BYTES: u64 = 50 * 1024 * 1024 * 1024;
-pub const MAX_FILES: usize = 200;
+pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+pub const MAX_SESSION_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+pub const MAX_FILES: usize = 500;
 
 const SLOWEST_BYTES_PER_SECOND: u64 = 1024 * 1024;
 
@@ -227,8 +227,8 @@ fn upload_form(lang: Language) -> String {
             "too-large",
             tf(
                 lang,
-                "Too large. A file can have up to 20 GiB.",
-                "Çok büyük. Bir dosya en çok 20 GiB olabilir.",
+                "Too large. A file can have up to 50 GiB.",
+                "Çok büyük. Bir dosya en çok 50 GiB olabilir.",
             ),
         ),
         ("retry", tf(lang, "Try again", "Yeniden dene")),
