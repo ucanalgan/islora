@@ -1221,9 +1221,11 @@ impl Scene {
                     canvas.width - TRANSFER_TEXT_LEFT - 26.0,
                     18.0,
                 );
-                painting
-                    .texts
-                    .push(canvas.text(left, time, 12.0, false, 0.6, Align::Trailing));
+                if !left.is_empty() {
+                    painting
+                        .texts
+                        .push(canvas.text(left, time, 12.0, false, 0.6, Align::Trailing));
+                }
                 match (transfer.receive, &transfer.direct) {
                     (Some(status), _) => {
                         match status {

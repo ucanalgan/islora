@@ -1153,10 +1153,11 @@ fn stream_zip(
     stream.flush()
 }
 
-struct Awake;
+/// Keeps the computer from falling asleep, on the thread that holds it.
+pub(super) struct Awake;
 
 impl Awake {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
         Self
     }

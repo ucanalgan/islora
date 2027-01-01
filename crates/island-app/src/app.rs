@@ -5648,9 +5648,9 @@ impl App {
             return;
         };
         let snapshot = receiving.server.snapshot();
-        let remaining = snapshot
-            .deadline
-            .saturating_duration_since(std::time::Instant::now());
+        let remaining = snapshot.deadline.map_or(std::time::Duration::MAX, |end| {
+            end.saturating_duration_since(std::time::Instant::now())
+        });
         if remaining.is_zero() {
             self.phone_code_timed_out();
             self.refresh();
@@ -5659,7 +5659,8 @@ impl App {
             receiving.snapshot = snapshot;
             self.island.receive_status(
                 snapshot.status,
-                self.now() + remaining.as_millis() as u64,
+                self.now()
+                    .saturating_add(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)),
                 snapshot.count,
             );
             if status_changed {

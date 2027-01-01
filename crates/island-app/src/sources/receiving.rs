@@ -16,14 +16,19 @@ use island_core::settings::Language;
 use island_core::transfer::WAIT_MS;
 
 use super::sharing::{
-    RequestHead, answer, connection_waits, random_bytes, read_head_with_deadline,
+    Awake, RequestHead, answer, connection_waits, random_bytes, read_head_with_deadline,
 };
 use crate::platform::config_fs::{ConfigDir, Draft};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 const BODY_POLL: Duration = Duration::from_millis(250);
-const BODY_IDLE: Duration = Duration::from_secs(10);
-const SESSION_IDLE: Duration = Duration::from_millis(WAIT_MS);
+/// How long the phone may be silent in the middle of a file, as when its Wi-Fi
+/// drops. While bytes come, a file may take as long as it needs.
+const BODY_IDLE: Duration = Duration::from_secs(30);
+/// How long the code waits for a phone to be allowed.
+const CODE_WAIT: Duration = Duration::from_millis(WAIT_MS);
+/// How long an allowed phone may send nothing before a forgotten session closes.
+const QUIET_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 pub struct Receiving {
     pub url: String,
@@ -38,7 +43,8 @@ struct Session {
 
 struct State {
     pairing: Pairing,
-    deadline: Instant,
+    /// When the session closes by itself: never while a file comes in.
+    deadline: Option<Instant>,
     count: usize,
     bytes: u64,
     uploading: bool,
@@ -47,9 +53,15 @@ struct State {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
     pub status: Status,
-    pub deadline: Instant,
+    pub deadline: Option<Instant>,
     pub count: usize,
     pub uploading: bool,
+}
+
+impl State {
+    fn is_over(&self) -> bool {
+        self.deadline.is_some_and(|at| at <= Instant::now())
+    }
 }
 
 impl Receiving {
@@ -62,7 +74,7 @@ impl Receiving {
         let shared = Arc::new(Session {
             state: Mutex::new(State {
                 pairing: Pairing::new(invitation, browser),
-                deadline: Instant::now() + SESSION_IDLE,
+                deadline: Some(Instant::now() + CODE_WAIT),
                 count: 0,
                 bytes: 0,
                 uploading: false,
@@ -89,9 +101,9 @@ impl Receiving {
 
     pub fn approve(&self) {
         let mut state = self.shared.state.lock().unwrap();
-        if Instant::now() < state.deadline && state.pairing.status() == Status::Pending {
+        if !state.is_over() && state.pairing.status() == Status::Pending {
             state.pairing.approve();
-            state.deadline = Instant::now() + SESSION_IDLE;
+            state.deadline = Some(Instant::now() + QUIET_LIMIT);
         }
     }
 }
@@ -103,9 +115,7 @@ impl Drop for Receiving {
 }
 
 fn listen(listener: TcpListener, session: &Session, language: Language) {
-    while !session.stop.load(Ordering::Relaxed)
-        && Instant::now() < session.state.lock().unwrap().deadline
-    {
+    while !session.stop.load(Ordering::Relaxed) && !session.state.lock().unwrap().is_over() {
         if connection_waits(&listener)
             && !session.stop.load(Ordering::Relaxed)
             && let Ok((mut stream, _)) = listener.accept()
@@ -118,14 +128,16 @@ fn listen(listener: TcpListener, session: &Session, language: Language) {
 fn serve(stream: &mut TcpStream, session: &Session, language: Language) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(REQUEST_LIMIT))?;
-    let deadline = (Instant::now() + REQUEST_LIMIT).min(session.state.lock().unwrap().deadline);
+    let head_limit = Instant::now() + REQUEST_LIMIT;
+    let session_end = session.state.lock().unwrap().deadline;
+    let deadline = session_end.map_or(head_limit, |end| end.min(head_limit));
     let head = read_head_with_deadline(stream, deadline, &session.stop)?;
     let Some(request) = http::parse_request(&head.text) else {
         return answer(stream, 400, "text/plain", &[], Method::Get, b"");
     };
     let reply = {
         let mut state = session.state.lock().unwrap();
-        if session.stop.load(Ordering::Relaxed) || Instant::now() >= state.deadline {
+        if session.stop.load(Ordering::Relaxed) || state.is_over() {
             return Ok(());
         }
         state.pairing.reply(&request)
@@ -187,9 +199,8 @@ fn let_go_of_body(stream: &mut TcpStream, session: &Session, head: &RequestHead)
         return;
     }
     let mut buffer = vec![0; 128 * 1024];
-    let deadline = Instant::now() + receive::time_limit(remaining);
     let mut idle_until = Instant::now() + REQUEST_LIMIT;
-    while remaining > 0 && !session.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+    while remaining > 0 && !session.stop.load(Ordering::Relaxed) {
         match stream.read(&mut buffer) {
             Ok(0) => return,
             Ok(read) => {
@@ -246,9 +257,9 @@ fn upload(
             "Bilgisayarda yeterli boş alan yok.",
         )
     };
-    let deadline = {
+    {
         let mut state = session.state.lock().unwrap();
-        if session.stop.load(Ordering::Relaxed) || Instant::now() >= state.deadline {
+        if session.stop.load(Ordering::Relaxed) || state.is_over() {
             return Ok(true);
         }
         if size > MAX_FILE_BYTES
@@ -277,10 +288,10 @@ fn upload(
             };
         }
         state.uploading = true;
-        state.deadline = Instant::now() + receive::time_limit(length);
-        state.deadline
-    };
-    let result = store(stream, session, deadline, &head.body_prefix, length, &name);
+        state.deadline = None;
+    }
+    let awake = Awake::new();
+    let result = store(stream, session, &head.body_prefix, length, &name);
     {
         let mut state = session.state.lock().unwrap();
         if result.is_ok() {
@@ -288,10 +299,9 @@ fn upload(
             state.bytes += length;
         }
         state.uploading = false;
-        if Instant::now() < state.deadline && !session.stop.load(Ordering::Relaxed) {
-            state.deadline = Instant::now() + SESSION_IDLE;
-        }
+        state.deadline = Some(Instant::now() + QUIET_LIMIT);
     }
+    drop(awake);
     match result {
         Ok(saved) => respond(stream, 201, &saved),
         Err(error)
@@ -339,7 +349,6 @@ fn new_draft(session: &Session, length: u64) -> io::Result<Draft> {
 fn store(
     stream: &mut TcpStream,
     session: &Session,
-    deadline: Instant,
     prefix: &[u8],
     length: u64,
     name: &str,
@@ -347,8 +356,6 @@ fn store(
     let check = || {
         if session.stop.load(Ordering::Relaxed) {
             Err(io::Error::from(io::ErrorKind::Interrupted))
-        } else if Instant::now() >= deadline {
-            Err(io::Error::from(io::ErrorKind::TimedOut))
         } else {
             Ok(())
         }
@@ -455,7 +462,10 @@ mod tests {
         let meta = "Content-Length: 4\r\nX-Islora-Filename: Photo.jpg\r\n";
         assert!(request("POST", &upload, meta, b"test").starts_with("HTTP/1.1 404"));
         assert_eq!(server.snapshot().status, Status::Pending);
+        let code_ends = server.snapshot().deadline.unwrap();
         server.approve();
+        let quiet_ends = server.snapshot().deadline.unwrap();
+        assert!(quiet_ends > code_ends + Duration::from_secs(20 * 60));
         assert!(page("GET", private).contains("accept=\"image/*,video/*\" multiple"));
         assert!(page("GET", &script).contains("XMLHttpRequest"));
         assert!(page("POST", &path).contains("Already in use"));
@@ -485,6 +495,8 @@ mod tests {
             assert!(Instant::now() < deadline, "upload did not start");
             thread::sleep(Duration::from_millis(10));
         }
+        // A file under way is never cut off for taking long.
+        assert_eq!(server.snapshot().deadline, None);
 
         drop(server);
         let mut response = String::new();
