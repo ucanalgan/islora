@@ -183,6 +183,7 @@ pub struct Appearance {
 pub struct SystemIndicators {
     pub indicator_style: Option<IndicatorStyle>,
     pub suppress_native_osd: Option<bool>,
+    pub fullscreen_levels: Option<bool>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MusicPlayer {
@@ -288,6 +289,7 @@ impl Settings {
                     .into_iter()
                     .find(|v| indicator.as_deref() == Some(v.setting())),
                 suppress_native_osd: boolean(text, "suppress_native_osd"),
+                fullscreen_levels: boolean(text, "fullscreen_levels"),
             },
             music: MusicPlayer {
                 media_layout: MediaLayout::ALL
@@ -388,6 +390,9 @@ impl Appearance {
 impl SystemIndicators {
     pub fn suppress_native_osd(&self) -> bool {
         self.suppress_native_osd.unwrap_or(true)
+    }
+    pub fn fullscreen_levels(&self) -> bool {
+        self.fullscreen_levels.unwrap_or(true)
     }
 }
 impl MusicPlayer {
@@ -585,7 +590,12 @@ impl Feature {
                 "reduced_motion",
                 "visible_idle",
             ],
-            Self::SystemIndicators => &["indicator_style", "suppress_native_osd", "notices_off"],
+            Self::SystemIndicators => &[
+                "indicator_style",
+                "suppress_native_osd",
+                "fullscreen_levels",
+                "notices_off",
+            ],
             Self::MusicPlayer => &[
                 "media_layout",
                 "album_artwork_color",
@@ -1073,5 +1083,14 @@ unknown = \"keep\"
         };
         let clamped_tiny = offscreen.clamp_to_work_area(tiny_work, 520, 420);
         assert_eq!(clamped_tiny, tiny_work);
+    }
+
+    #[test]
+    fn levels_show_in_full_screen_unless_turned_off() {
+        let shown = |text: &str| Settings::read(text).indicators.fullscreen_levels();
+        let off = "fullscreen_levels = \"off\"\n";
+        assert!(shown(""));
+        assert!(!shown(off));
+        assert!(shown(&reset_feature(off, Feature::SystemIndicators)));
     }
 }

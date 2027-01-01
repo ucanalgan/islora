@@ -240,6 +240,13 @@ pub fn fullscreen_now() -> bool {
     )
 }
 
+/// Whether a game has a screen for itself alone. A window shown over it can make
+/// Windows minimize the game, so nothing may come up then.
+pub fn exclusive_now() -> bool {
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
 /// The window that fills the island's screen in front of the island. Windows
 /// reports full screen for the whole session, so an app on another screen, an
 /// invisible overlay spanning one, or the bare desktop would hide the island

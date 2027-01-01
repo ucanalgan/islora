@@ -97,6 +97,23 @@ pub fn let_clicks_through(edge: HWND, on: bool) {
     }
 }
 
+/// While on, the island is only there to be seen: every click goes to the window
+/// below, as with a level over a game.
+pub fn let_island_be_clicked_through(island: HWND, on: bool) {
+    let flags = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+    unsafe {
+        let style = GetWindowLongPtrW(island, GWL_EXSTYLE);
+        let wanted = if on { style | flags } else { style & !flags };
+        if style == wanted {
+            return;
+        }
+        SetWindowLongPtrW(island, GWL_EXSTYLE, wanted);
+        if on {
+            let _ = SetLayeredWindowAttributes(island, COLORREF(0), 255, LWA_ALPHA);
+        }
+    }
+}
+
 fn register_class(name: PCWSTR, wnd_proc: WNDPROC) -> Result<()> {
     unsafe {
         let class = WNDCLASSW {

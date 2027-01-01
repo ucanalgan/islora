@@ -235,6 +235,7 @@ pub enum Action {
     SettingsTheme(SettingsTheme),
     IndicatorStyle(IndicatorStyle),
     SuppressNativeOsd,
+    FullscreenLevels,
     MediaLayout(MediaLayout),
     Style(IslandStyle),
     Layout(TaskLayout),
@@ -361,6 +362,7 @@ pub struct SettingsState {
     pub visible_idle: bool,
     pub suppress_native_osd: bool,
     pub native_osd_status: Option<String>,
+    pub fullscreen_levels: bool,
     pub quick_timeout: u64,
     pub battery_saver: bool,
     pub wave_style: WaveStyle,
@@ -621,6 +623,7 @@ impl View {
                         | ("settings_theme", Action::SettingsTheme(_))
                         | ("indicator_style", Action::IndicatorStyle(_))
                         | ("suppress_native_osd", Action::SuppressNativeOsd)
+                        | ("fullscreen_levels", Action::FullscreenLevels)
                         | ("notices_off", Action::Notice(_))
                         | ("media_layout", Action::MediaLayout(_))
                         | ("album_artwork_color", Action::AlbumArtworkColor)
@@ -1128,6 +1131,21 @@ fn system_indicators(view: &mut View, state: &SettingsState, m: Metrics) {
             "Works only on Windows 11 builds where it was checked",
             "Yalnızca denendiği Windows 11 sürümlerinde çalışır",
         )),
+    );
+    group.switch(
+        Action::FullscreenLevels,
+        state.fullscreen_levels,
+        tf(
+            lang,
+            "Show volume and brightness in full screen",
+            "Tam ekranda ses ve parlaklığı adada göster",
+        )
+        .to_owned(),
+        tf(
+            lang,
+            "When off, and in some games, the Windows flyout shows.",
+            "Kapalıyken ve bazı oyunlarda Windows'un kutusu çıkar.",
+        ),
     );
     let mut y = group.y + gap;
 
@@ -2360,6 +2378,7 @@ mod tests {
             visible_idle: false,
             suppress_native_osd: false,
             native_osd_status: None,
+            fullscreen_levels: true,
             quick_timeout: 8,
             battery_saver: false,
             wave_style: WaveStyle::Normal,

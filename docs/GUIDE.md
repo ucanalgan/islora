@@ -96,6 +96,7 @@ Before replacing settings, Islora keeps the previous complete version in `config
 | `monitor` | The display that shows the island. | primary display |
 | `indicator_style` | How volume, battery and other levels look: `ring`, `edge` or `context`. | `edge` |
 | `suppress_native_osd` | `on` hides the Windows volume and brightness flyout on Windows builds where that was checked. If anything fails, the flyout comes back. | `on` |
+| `fullscreen_levels` | `on` shows volume and brightness on the island for a moment over full screen apps, and nothing else. The Windows flyout shows instead when this is `off`, and in games that have the screen for themselves alone. | `on` |
 | `notices_off` | Islora notices to hide, separated by commas, including `volume` and `brightness`. The file lists the names. | `cpu, memory` |
 | `media_layout` | Music view: `compact`, `standard` or `informative`. | `standard` |
 | `album_artwork_color` | `on` colours the sound wave and the progress bar like the album cover. Covers without a clear colour stay white. | `off` |

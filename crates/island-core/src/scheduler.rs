@@ -168,6 +168,8 @@ pub struct Frame {
 pub struct Island {
     activities: Vec<Activity>,
     suppressed: u8,
+    /// Whether volume and brightness still show over a full screen app.
+    fullscreen_levels: bool,
     now: Millis,
     held: Vec<(Kind, Millis)>,
     hover_kind: Option<Kind>,
@@ -1119,6 +1121,21 @@ impl Island {
         self.sync_holds(now);
     }
 
+    pub fn set_fullscreen_levels(&mut self, on: bool) {
+        self.fullscreen_levels = on;
+    }
+
+    /// Only a full screen app is in the way, and levels may show over it.
+    fn shows_only_levels(&self) -> bool {
+        self.fullscreen_levels && self.suppressed == Suppression::Fullscreen as u8
+    }
+
+    /// Whether a changed volume or brightness would be seen on the island now.
+    /// Where not, Windows has to show it.
+    pub fn can_show_levels(&self) -> bool {
+        !self.is_suppressed() || self.shows_only_levels()
+    }
+
     fn advance_holds(&mut self, now: Millis) {
         self.now = now;
         if self.hover_guard.is_some_and(|at| at <= now) {
@@ -1329,15 +1346,27 @@ impl Island {
             || self.panel.is_some()
             || self.quick_controls.is_some()
             || (self.expanded && lasting.first().is_some_and(|a| a.kind == Kind::Transfer));
-        let (mut top, level) = match top {
+        let (top, level) = match top {
             Some(level) if level.level.is_some() && task_open => {
                 (lasting.first().cloned(), Some(level))
             }
             top => (top, None),
         };
+        // Over a full screen app a level stands alone, whatever else waits.
+        let lone_level = self
+            .shows_only_levels()
+            .then(|| self.activities.iter().find(|a| a.level.is_some()).cloned())
+            .flatten();
+        let alone = lone_level.is_some();
+        let (mut top, level) = if alone {
+            (lone_level, None)
+        } else {
+            (top, level)
+        };
         let interrupted = top.as_ref().is_some_and(|a| a.kind.is_transient());
 
         let presentation = match &top {
+            _ if alone => Presentation::Level,
             _ if self.is_suppressed() => Presentation::Hidden,
             // Nothing may cover the zones while something is carried to them.
             _ if self.dragging.is_some() => Presentation::Expanded,
@@ -1407,12 +1436,13 @@ impl Island {
         // An interruption covers the pill only. Keeping the bubble means it does
         // not vanish and return on every volume step. The open code keeps what
         // lasts in view beside it, unless music already shows under it.
-        let shows_bubble = level.is_some()
-            || (transfer_open && companion.is_none())
-            || matches!(
-                presentation,
-                Presentation::Compact | Presentation::Level | Presentation::Alert
-            );
+        let shows_bubble = !alone
+            && (level.is_some()
+                || (transfer_open && companion.is_none())
+                || matches!(
+                    presentation,
+                    Presentation::Compact | Presentation::Level | Presentation::Alert
+                ));
         let secondary = match &level {
             _ if !shows_bubble => None,
             Some(level) => Some(level_bubble(level)),
@@ -4772,5 +4802,72 @@ mod tests {
         island.frame(1_000 + DONE_MS);
         assert_eq!(island.transfer_stage(), None);
         assert!(island.quick_controls().is_some());
+    }
+
+    fn volume(percent: u8, now: Millis) -> Activity {
+        crate::Indicator::Volume {
+            percent,
+            muted: false,
+        }
+        .into_activity(now)
+    }
+
+    #[test]
+    fn only_a_level_shows_over_a_full_screen_app() {
+        let mut island = Island::new();
+        island.set_fullscreen_levels(true);
+        island.upsert(activity(Kind::Media));
+        island.start_transfer(transfer());
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        assert_eq!(island.frame(0).presentation, Presentation::Hidden);
+        assert!(island.can_show_levels());
+
+        island.upsert_at(volume(40, 0), 0);
+        let shown = island.frame(0);
+        assert_eq!(shown.presentation, Presentation::Level);
+        assert_eq!(shown.activity.and_then(|a| a.level), Some(40));
+        assert!(shown.secondary.is_none() && shown.companion.is_none());
+        assert!(shown.panel.is_none() && shown.home.is_none());
+
+        // It goes by itself, as on the desktop, and the rest comes back later.
+        let end = shown.wake_at.unwrap();
+        assert_eq!(island.frame(end).presentation, Presentation::Hidden);
+        island.set_suppressed(Suppression::Fullscreen, false, end);
+        assert_ne!(island.frame(end).presentation, Presentation::Hidden);
+    }
+
+    #[test]
+    fn a_level_over_a_full_screen_app_passes_waiting_notices_and_open_views() {
+        let mut island = Island::new();
+        island.set_fullscreen_levels(true);
+        island.open_quick_controls(0, None);
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        island.upsert_at(
+            Activity {
+                expires_at: Some(5_000),
+                ..activity(Kind::ExternalNotification)
+            },
+            0,
+        );
+        assert_eq!(island.frame(0).presentation, Presentation::Hidden);
+        island.upsert_at(volume(40, 0), 0);
+        let shown = island.frame(0);
+        assert_eq!(shown.presentation, Presentation::Level);
+        assert_eq!(shown.activity.and_then(|a| a.level), Some(40));
+        assert!(shown.panel.is_none() && shown.secondary.is_none());
+    }
+
+    #[test]
+    fn levels_stay_away_where_they_are_off_or_something_else_hides_the_island() {
+        let mut island = Island::new();
+        island.set_suppressed(Suppression::Fullscreen, true, 0);
+        island.upsert_at(volume(40, 0), 0);
+        assert_eq!(island.frame(0).presentation, Presentation::Hidden);
+        assert!(!island.can_show_levels());
+
+        island.set_fullscreen_levels(true);
+        island.set_suppressed(Suppression::SessionLocked, true, 0);
+        assert_eq!(island.frame(0).presentation, Presentation::Hidden);
+        assert!(!island.can_show_levels());
     }
 }

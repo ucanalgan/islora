@@ -44,6 +44,7 @@ const POST_HIDE_VERIFY_MS: u32 = 50;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SELF_DISABLED: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 static HIDE_FAILURES: AtomicU8 = AtomicU8::new(0);
 static WORKER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static PENDING_VERIFY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -70,6 +71,11 @@ pub fn check_support() -> OsdSupport {
 
 pub fn is_self_disabled() -> bool {
     SELF_DISABLED.load(Ordering::Relaxed)
+}
+
+/// While the island cannot show a level itself, Windows' flyout has to stay.
+pub fn set_paused(paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
 }
 
 pub struct NativeOsd {
@@ -255,6 +261,7 @@ unsafe extern "system" fn on_show(
     _time: u32,
 ) {
     if !ENABLED.load(Ordering::Relaxed)
+        || PAUSED.load(Ordering::Relaxed)
         || SELF_DISABLED.load(Ordering::Relaxed)
         || hwnd.0.is_null()
         || object != 0

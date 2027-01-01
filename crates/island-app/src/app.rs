@@ -542,6 +542,8 @@ struct App {
     presence: Option<Presence>,
     native_osd: Option<native_osd::NativeOsd>,
     suppress_native_osd: bool,
+    /// Whether volume and brightness show over full screen apps.
+    fullscreen_levels: bool,
     native_toast: Option<native_toast::NativeToast>,
     suppress_native_toast: bool,
     language: island_core::settings::Language,
@@ -886,6 +888,7 @@ pub fn run() -> Result<()> {
         presence,
         native_osd,
         suppress_native_osd,
+        fullscreen_levels: stored_fullscreen_levels(),
         native_toast,
         suppress_native_toast,
         language,
@@ -1035,6 +1038,7 @@ pub fn run() -> Result<()> {
     app.island.set_visible_idle(app.visible_idle);
     app.sync_load_timer();
     app.update_native_osd();
+    app.sync_levels();
     app.update_native_toast();
     app.sync_agent_watch();
     app.sync_focus_notification_setting();
@@ -1784,6 +1788,9 @@ impl App {
             return Ok(());
         }
 
+        if self.out_for_fullscreen && presentation != Presentation::Hidden {
+            window::let_island_be_clicked_through(self.island_window, true);
+        }
         let next_bottom = self.frame_island_bottom(frame);
         let growth = (next_bottom - self.island_target_bottom).max(0);
         // Allow 2% of travel for the growing spring's overshoot.
@@ -1798,6 +1805,9 @@ impl App {
         }
 
         if appearing {
+            if self.out_for_fullscreen {
+                self.apply_material();
+            }
             self.renderer.snap_to_hidden()?;
             if tray::menu_is_open() {
                 self.raise_pending = true;
@@ -1919,6 +1929,7 @@ impl App {
                 self.cancel_timer(TIMER_FULLSCREEN);
                 self.look_again_for_fullscreen();
                 self.apply_fullscreen();
+                self.sync_levels();
                 self.schedule_fullscreen_check(self.fullscreen_checks + 1);
             }
             TIMER_DROP_PRESS => {
@@ -3287,6 +3298,8 @@ impl App {
         }
         self.suppress_native_osd = stored_suppress_native_osd();
         self.update_native_osd();
+        self.fullscreen_levels = stored_fullscreen_levels();
+        self.sync_levels();
         self.suppress_native_toast = stored_suppress_native_toast();
         self.update_native_toast();
         let language = stored_language();
@@ -3336,8 +3349,9 @@ impl App {
     }
 
     /// Puts the chosen material on, unless Windows has a reason against it now.
+    /// Over a full screen app it is black: glass would work on every frame of it.
     fn apply_material(&mut self) {
-        let transparency = transparency_allowed();
+        let transparency = transparency_allowed() && !self.out_for_fullscreen;
         let material = self
             .material
             .in_effect(transparency, self.tracker.strict_saver_on());
@@ -3422,6 +3436,7 @@ impl App {
             visible_idle: self.visible_idle,
             suppress_native_osd: self.suppress_native_osd,
             native_osd_status: Some(self.native_osd_status_text()),
+            fullscreen_levels: self.fullscreen_levels,
             quick_timeout: self.quick_timeout,
             battery_saver: self.tracker.strict_saver_on(),
             wave_style: self.wave_style,
@@ -3928,6 +3943,19 @@ impl App {
                     || {
                         self.suppress_native_osd = previous;
                         self.update_native_osd();
+                        true
+                    },
+                );
+            }
+            Action::FullscreenLevels => {
+                self.fullscreen_levels = !self.fullscreen_levels;
+                self.sync_levels();
+                settings::persist_or_rollback(
+                    "fullscreen_levels",
+                    if self.fullscreen_levels { "on" } else { "off" },
+                    || {
+                        self.fullscreen_levels = !self.fullscreen_levels;
+                        self.sync_levels();
                         true
                     },
                 );
@@ -4888,6 +4916,13 @@ impl App {
         } else {
             self.native_osd = None;
         }
+    }
+
+    /// Decides who shows a level: the island, or Windows where the island is away.
+    fn sync_levels(&mut self) {
+        let over_fullscreen = self.fullscreen_levels && !fullscreen::exclusive_now();
+        self.island.set_fullscreen_levels(over_fullscreen);
+        native_osd::set_paused(!self.island.can_show_levels());
     }
 
     /// One line under the switch that hides the Windows flyout.
@@ -6868,6 +6903,9 @@ impl App {
         if cfg!(debug_assertions) {
             eprintln!("{} ms: {indicator:?}", self.now());
         }
+        if self.out_for_fullscreen {
+            self.sync_levels();
+        }
         let is_volume = matches!(&indicator, Indicator::Volume { .. });
         let is_low_battery = matches!(&indicator, Indicator::LowBattery { .. });
         let now = self.now();
@@ -7105,8 +7143,13 @@ impl App {
         self.sync_agent_suppression(active, now);
         self.island
             .set_suppressed(Suppression::Fullscreen, active, now);
+        self.sync_levels();
         if active {
             self.clear_pointer_hover();
+        }
+        if !active {
+            window::let_island_be_clicked_through(self.island_window, false);
+            self.apply_material();
         }
         if active {
             window::hide(self.edge_window);
@@ -7128,6 +7171,7 @@ impl App {
         }
         self.sync_agent_suppression(active, now);
         self.island.set_suppressed(reason, active, now);
+        self.sync_levels();
         if active {
             self.clear_pointer_hover();
         }
@@ -7747,6 +7791,13 @@ fn stored_visible_idle() -> bool {
             .appearance
             .visible_idle()
     })
+}
+
+fn stored_fullscreen_levels() -> bool {
+    let text = config_store::text().unwrap_or_default();
+    island_core::settings::Settings::read(&text)
+        .indicators
+        .fullscreen_levels()
 }
 
 fn stored_suppress_native_osd() -> bool {
