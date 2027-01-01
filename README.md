@@ -99,7 +99,7 @@ Apart from agent sessions, if you turn them on, it does not read what you copy o
 
 When you turn on agent sessions, Islora reads the session files that Claude Code and Codex keep in your user profile. Those files contain the conversation. Islora uses only the state, times, project folder and session name. It saves and sends none of that information. The file format is unofficial, so an update to either tool can break this until Islora catches up. Sessions in the browser, in the cloud and in WSL do not appear.
 
-Islora hides during full screen apps, and stays out of screenshots, recordings and screen sharing. The [guide](docs/GUIDE.md#privacy-in-detail) has the details.
+Islora hides during full screen apps, except for a moment when the volume or brightness changes (you can turn that off), and stays out of screenshots, recordings and screen sharing. The [guide](docs/GUIDE.md#privacy-in-detail) has the details.
 
 </details>
 

@@ -199,6 +199,15 @@ pub const ENTRIES: &[SearchEntry] = &[
         english_description: "Works only on Windows 11 builds where it was checked",
     },
     SearchEntry {
+        key: "fullscreen_levels",
+        section: Section::SystemIndicators,
+        name: "Tam ekranda ses ve parlaklığı adada göster",
+        english_name: "Show volume and brightness in full screen",
+        aliases: &["tam ekran", "fullscreen", "oyun", "game", "video", "film"],
+        description: "Ada tam ekranda yalnızca bu ikisi için kısa süre görünür",
+        english_description: "In full screen the island shows briefly for these two only",
+    },
+    SearchEntry {
         key: "media_layout",
         section: Section::MusicPlayer,
         name: "Müzik düzeni",
