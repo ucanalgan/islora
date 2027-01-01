@@ -9,9 +9,10 @@ use island_core::Indicator;
 use island_core::indicator::is_image_file;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_RENAMED_NEW_NAME, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+    CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    ReadDirectoryChangesW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -139,15 +140,19 @@ fn new_image(changes: &[u32], written: u32) -> Option<String> {
         return None;
     }
     let mut found = None;
+    // A picture that only got another name is not a new one.
+    let mut was_image = false;
     let mut entry = changes.as_ptr().cast::<FILE_NOTIFY_INFORMATION>();
     loop {
         let current = unsafe { &*entry };
         let units = current.FileNameLength as usize / size_of::<u16>();
         let name = unsafe { std::slice::from_raw_parts(current.FileName.as_ptr(), units) };
         let name = String::from_utf16_lossy(name);
-        let is_new =
-            current.Action == FILE_ACTION_ADDED || current.Action == FILE_ACTION_RENAMED_NEW_NAME;
-        if is_new && is_image_file(&name) {
+        let is_image = is_image_file(&name);
+        let is_new = current.Action == FILE_ACTION_ADDED
+            || current.Action == FILE_ACTION_RENAMED_NEW_NAME && !was_image;
+        was_image = current.Action == FILE_ACTION_RENAMED_OLD_NAME && is_image;
+        if is_new && is_image {
             found = Some(name);
         }
         if current.NextEntryOffset == 0 {
@@ -168,4 +173,60 @@ fn read_image(path: &Path) -> Option<Arc<[u8]>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Entries as Windows packs them: what happened, and the name.
+    fn changes(entries: &[(windows::Win32::Storage::FileSystem::FILE_ACTION, &str)]) -> Vec<u32> {
+        let mut words = Vec::new();
+        for (index, (action, name)) in entries.iter().enumerate() {
+            let mut units: Vec<u16> = name.encode_utf16().collect();
+            let length = units.len() as u32 * 2;
+            units.resize(units.len().next_multiple_of(2), 0);
+            let next = if index + 1 == entries.len() {
+                0
+            } else {
+                12 + units.len() as u32 * 2
+            };
+            words.extend([next, action.0, length]);
+            words.extend(
+                units
+                    .chunks(2)
+                    .map(|pair| u32::from(pair[0]) | u32::from(pair[1]) << 16),
+            );
+        }
+        words
+    }
+
+    #[test]
+    fn only_a_new_picture_counts_as_a_screenshot() {
+        let found = |entries: &[_]| {
+            let words = changes(entries);
+            new_image(&words, words.len() as u32 * 4)
+        };
+        assert_eq!(
+            found(&[(FILE_ACTION_ADDED, "Shot 1.png")]).as_deref(),
+            Some("Shot 1.png")
+        );
+        // A program may write under another name first.
+        assert_eq!(
+            found(&[
+                (FILE_ACTION_RENAMED_OLD_NAME, "shot.tmp"),
+                (FILE_ACTION_RENAMED_NEW_NAME, "Shot 2.png"),
+            ])
+            .as_deref(),
+            Some("Shot 2.png")
+        );
+        // The user gave an old picture another name.
+        assert_eq!(
+            found(&[
+                (FILE_ACTION_RENAMED_OLD_NAME, "Shot 2.png"),
+                (FILE_ACTION_RENAMED_NEW_NAME, "Holiday.png"),
+            ]),
+            None
+        );
+    }
 }

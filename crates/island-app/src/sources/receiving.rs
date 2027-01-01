@@ -1,7 +1,7 @@
 //! Receives one file at a time from the approved browser over Wi-Fi.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -135,7 +135,12 @@ fn serve(stream: &mut TcpStream, session: &Session, language: Language) -> io::R
     match reply {
         Reply::NotFound => answer(stream, 404, "text/plain", &[], method, b""),
         Reply::MethodNotAllowed => answer(stream, 405, "text/plain", &[], method, b""),
-        Reply::Upload => upload(stream, session, &head, language),
+        Reply::Upload => {
+            if !upload(stream, session, &head, language)? {
+                let_go_of_body(stream, session, &head);
+            }
+            Ok(())
+        }
         Reply::Script => answer(
             stream,
             200,
@@ -172,12 +177,43 @@ fn serve(stream: &mut TcpStream, session: &Session, language: Language) -> io::R
     }
 }
 
+/// Takes what the phone still sends after its answer and lets it go. Closing
+/// with bytes unread resets the connection, and the phone never sees the answer.
+fn let_go_of_body(stream: &mut TcpStream, session: &Session, head: &RequestHead) {
+    let length = receive::content_length(&head.text).unwrap_or(0);
+    let mut remaining = length.saturating_sub(head.body_prefix.len() as u64);
+    if stream.shutdown(Shutdown::Write).is_err()
+        || stream.set_read_timeout(Some(BODY_POLL)).is_err()
+    {
+        return;
+    }
+    let mut buffer = vec![0; 128 * 1024];
+    let deadline = Instant::now() + FILE_TIME_LIMIT;
+    let mut idle_until = Instant::now() + REQUEST_LIMIT;
+    while remaining > 0 && !session.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+        match stream.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) => {
+                remaining = remaining.saturating_sub(read as u64);
+                idle_until = Instant::now() + REQUEST_LIMIT;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && Instant::now() < idle_until => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Returns whether the whole file was taken, rather than refused on the way.
 fn upload(
     stream: &mut TcpStream,
     session: &Session,
     head: &RequestHead,
     lang: Language,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let respond = |stream: &mut TcpStream, status, message: &str| {
         answer(
             stream,
@@ -187,6 +223,7 @@ fn upload(
             Method::Post,
             message.as_bytes(),
         )
+        .map(|()| status == 201)
     };
     let Some((length, name)) = receive::upload_metadata(&head.text)
         .filter(|(length, _)| head.body_prefix.len() as u64 <= *length)
@@ -204,7 +241,7 @@ fn upload(
     let deadline = {
         let mut state = session.state.lock().unwrap();
         if session.stop.load(Ordering::Relaxed) || Instant::now() >= state.deadline {
-            return Ok(());
+            return Ok(true);
         }
         if length > MAX_FILE_BYTES
             || state.count >= MAX_FILES
@@ -336,7 +373,6 @@ fn store(
 mod tests {
     use super::*;
     use std::fs;
-    use std::net::Shutdown;
     use std::path::PathBuf;
 
     struct TempFolder(PathBuf);
@@ -431,5 +467,56 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 3);
+    }
+
+    /// A phone hears why only if its whole file is taken first: closing with bytes
+    /// unread resets the connection, and the answer is lost with it.
+    #[test]
+    fn a_refused_upload_still_tells_the_phone_why() {
+        let folder = TempFolder(std::env::temp_dir().join(format!(
+            "islora-refuse-test-{}",
+            http::token(&random_bytes().unwrap())
+        )));
+        fs::create_dir(&folder.0).unwrap();
+        let dir = ConfigDir::open(&folder.0).unwrap();
+        let server = Receiving::start(Ipv4Addr::LOCALHOST, Language::English, dir).unwrap();
+        let (address, invitation) = server
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let address: std::net::SocketAddr = address.parse().unwrap();
+        let send = |path: &str, meta: &str, body: &[u8]| -> io::Result<String> {
+            let mut stream = TcpStream::connect(address)?;
+            stream.set_read_timeout(Some(REQUEST_LIMIT))?;
+            let length = body.len();
+            write!(
+                stream,
+                "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {length}\r\n{meta}\r\n"
+            )?;
+            for part in body.chunks(64 * 1024) {
+                stream.write_all(part)?;
+            }
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply)?;
+            Ok(reply)
+        };
+        let joined = send(&format!("/{invitation}"), "", b"").unwrap();
+        let private = joined
+            .lines()
+            .find_map(|line| line.strip_prefix("Location: "))
+            .unwrap();
+        server.approve();
+        let upload = private.replace("/status", "/upload");
+        let body = vec![7; 8 * 1024 * 1024];
+        let reply = send(&upload, "X-Islora-Filename: CON.txt\r\n", &body);
+        assert!(
+            reply
+                .as_ref()
+                .is_ok_and(|reply| reply.starts_with("HTTP/1.1 400")),
+            "{reply:?}"
+        );
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
     }
 }

@@ -37,7 +37,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
-use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::GUID;
 
@@ -762,8 +762,13 @@ fn dos_time(modified: Option<SystemTime>) -> DosTime {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
-    let mut time = SYSTEMTIME::default();
-    if unsafe { FileTimeToSystemTime(&file_time, &mut time) }.is_err() {
+    // A ZIP holds the time as the clock showed it, without a time zone.
+    let (mut utc, mut time) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let read = unsafe {
+        FileTimeToSystemTime(&file_time, &mut utc)
+            .and_then(|()| SystemTimeToTzSpecificLocalTime(None, &utc, &mut time))
+    };
+    if read.is_err() {
         return DosTime::new(2108, 1, 1, 0, 0, 0);
     }
     DosTime::new(
@@ -2461,5 +2466,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = client.join();
+    }
+
+    /// Unpacked files would otherwise be off by the computer's time zone.
+    #[test]
+    fn a_zip_tells_the_time_as_the_clock_shows_it() {
+        let clock = || {
+            let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            DosTime::new(
+                now.wYear,
+                now.wMonth as u8,
+                now.wDay as u8,
+                now.wHour as u8,
+                now.wMinute as u8,
+                now.wSecond as u8,
+            )
+        };
+        let before = clock();
+        let told = dos_time(Some(SystemTime::now()));
+        assert!([before, clock()].contains(&told));
     }
 }

@@ -964,27 +964,8 @@ fn search_results(view: &mut View, state: &SettingsState, m: Metrics) {
     for (index, item) in matches.into_iter().take(max_rows).enumerate() {
         let y = TOP + index as f32 * 60.0;
         let sec = Page::from_section(item.entry.section).label_in(lang);
-        let (name, description) = if item.entry.key == "album_artwork_color" {
-            (
-                tf(lang, "Album artwork color", "Albüm kapağı rengi"),
-                tf(
-                    lang,
-                    "Matches the sound wave and progress bar to the album artwork.",
-                    "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
-                ),
-            )
-        } else if item.entry.key == "liquid_look" {
-            (
-                tf(lang, "Buttons", item.entry.name),
-                tf(
-                    lang,
-                    "Clear or vivid buttons on liquid glass.",
-                    item.entry.description,
-                ),
-            )
-        } else {
-            (item.entry.name, item.entry.description)
-        };
+        let name = item.entry.name_in(lang);
+        let description = item.entry.description_in(lang);
         let label = format!("{name}  ·  {sec}");
         view.control(
             Action::SearchJump {
@@ -2347,7 +2328,9 @@ pub fn toggled_notice(off: &[String], name: &str) -> Vec<String> {
 /// Whether this can be a calendar address. Blank clears the setting.
 pub fn is_calendar_address(text: &str) -> bool {
     text.is_empty()
-        || (text.starts_with("https://") || text.starts_with("http://"))
+        || ["https://", "http://", "webcal://"]
+            .iter()
+            .any(|scheme| text.starts_with(scheme))
             && !text.contains(|c: char| c == '"' || c.is_whitespace() || c.is_control())
 }
 
@@ -3468,6 +3451,8 @@ mod tests {
     fn a_calendar_address_must_be_one_line_on_the_web() {
         assert!(is_calendar_address(""));
         assert!(is_calendar_address("https://example.com/basic.ics"));
+        // What calendars offer for subscribing, and the calendar source reads.
+        assert!(is_calendar_address("webcal://example.com/basic.ics"));
         assert!(!is_calendar_address("example.com/basic.ics"));
         assert!(!is_calendar_address("https://example.com/a b.ics"));
         assert!(!is_calendar_address("https://example.com/a\".ics"));
@@ -3659,6 +3644,39 @@ mod tests {
                 .expect("search must return album_artwork_color in MusicPlayer");
             assert!(hit.label.starts_with(expected_title), "{}", hit.label);
             assert!(sv.labels.iter().any(|l| l.text == expected_desc));
+        }
+    }
+
+    #[test]
+    fn search_results_follow_the_settings_language() {
+        for entry in island_core::settings_search::ENTRIES {
+            let mut current = state(Page::General);
+            current.language = Language::English;
+            current.search_query = entry.name.to_owned();
+            let results = view(&current);
+            let index = results
+                .controls
+                .iter()
+                .position(|control| {
+                    matches!(control.action, Action::SearchJump { key, .. } if key == entry.key)
+                })
+                .unwrap();
+            let label = &results.controls[index].label;
+            let texts =
+                std::iter::once(label).chain(results.labels.iter().map(|label| &label.text));
+            for text in texts {
+                let text = text.replace("Türkçe", "");
+                assert!(
+                    !text.contains(|c| "çğıöşüÇĞİÖŞÜ".contains(c)),
+                    "{}: {text}",
+                    entry.key
+                );
+            }
+            let name = label.split("  ·  ").next().unwrap();
+            assert!(
+                search(name).iter().any(|hit| hit.entry.key == entry.key),
+                "{name}"
+            );
         }
     }
 }

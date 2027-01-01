@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::platform::http_get;
+use island_core::CalendarState;
 use island_core::ics::{self, Event};
 use windows::Foundation::Uri;
 use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage};
@@ -44,6 +45,29 @@ pub enum CalendarUpdate {
     NoAddress,
     /// The events from before stay valid until a download works again.
     Failed,
+    /// The same, but the events from before are those of another address.
+    FailedAnew,
+}
+
+impl CalendarUpdate {
+    /// Brings `events` in line with this, and says how the calendar is doing.
+    pub fn apply(self, events: &mut Vec<Event>) -> CalendarState {
+        match self {
+            Self::Events(loaded) => {
+                *events = loaded;
+                CalendarState::Ready
+            }
+            Self::NoAddress => {
+                events.clear();
+                CalendarState::NotSet
+            }
+            Self::Failed => CalendarState::Unreachable,
+            Self::FailedAnew => {
+                events.clear();
+                CalendarState::Unreachable
+            }
+        }
+    }
 }
 
 enum Request {
@@ -121,6 +145,8 @@ fn run_worker(
     let mut next = Instant::now() + REFRESH_EVERY;
     let mut fresh_since: Option<Instant> = None;
     let mut failures = 0;
+    // The address the events on show came from.
+    let mut loaded = None;
     loop {
         match inbox.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Request::IfStale) if fresh_since.is_some_and(|at| at.elapsed() < STALE_AFTER) => {
@@ -131,11 +157,15 @@ fn run_worker(
             Err(RecvTimeoutError::Disconnected) => return,
         }
 
-        let update = fetch(address.as_deref());
+        let mut update = fetch(address.as_deref());
         if matches!(update, CalendarUpdate::Failed) {
+            if loaded != address {
+                update = CalendarUpdate::FailedAnew;
+            }
             next = Instant::now() + RETRY_AFTER.get(failures).copied().unwrap_or(REFRESH_EVERY);
             failures += 1;
         } else {
+            loaded.clone_from(&address);
             fresh_since = Some(Instant::now());
             next = Instant::now() + REFRESH_EVERY;
             failures = 0;
@@ -318,6 +348,53 @@ mod tests {
         drop(updates);
         sender.send(Request::IfStale).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn events_go_with_the_address_they_came_from() {
+        let (sender, receiver) = mpsc::channel();
+        let (publish, updates) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_worker(
+                receiver,
+                publish,
+                |address| match address {
+                    Some("works") => CalendarUpdate::Events(vec![Event {
+                        start: 1,
+                        end: 2,
+                        title: "Lesson".into(),
+                        location: None,
+                    }]),
+                    Some(_) => CalendarUpdate::Failed,
+                    None => CalendarUpdate::NoAddress,
+                },
+                || {},
+            )
+        });
+        let mut events = Vec::new();
+        let mut after = |address: Option<&str>| {
+            sender
+                .send(Request::Address(address.map(str::to_owned)))
+                .unwrap();
+            let update = updates.recv_timeout(Duration::from_secs(1)).unwrap();
+            (update.apply(&mut events), events.len())
+        };
+        assert_eq!(after(Some("works")), (CalendarState::Ready, 1));
+        assert_eq!(after(Some("down")), (CalendarState::Unreachable, 0));
+        assert_eq!(after(Some("works")), (CalendarState::Ready, 1));
+        assert_eq!(after(None), (CalendarState::NotSet, 0));
+        drop(sender);
+        worker.join().unwrap();
+
+        // The same address out of reach for a while keeps what it gave.
+        let mut events = vec![Event {
+            start: 1,
+            end: 2,
+            title: "Lesson".into(),
+            location: None,
+        }];
+        let state = CalendarUpdate::Failed.apply(&mut events);
+        assert_eq!((state, events.len()), (CalendarState::Unreachable, 1));
     }
 
     #[test]

@@ -93,7 +93,7 @@ use crate::sources::agent_watch::{AgentWatch, MSG_AGENTS};
 use crate::sources::agents::{AgentUpdate, SourceHealth, claude_folder, codex_folder};
 use crate::sources::audio::{AudioWatch, DEVICE_MICROPHONE, MSG_AUDIO_DEVICE};
 use crate::sources::bluetooth::BluetoothWatch;
-use crate::sources::calendar::{CalendarSource, CalendarUpdate, MSG_CALENDAR, unix_now};
+use crate::sources::calendar::{CalendarSource, MSG_CALENDAR, unix_now};
 use crate::sources::clock_timers::{ClockTimerWatch, MSG_CLOCK_TIMERS};
 use crate::sources::direct_link::{self, DirectEvent, DirectLink, MSG_DIRECT};
 use crate::sources::drives::Drives;
@@ -932,7 +932,7 @@ pub fn run() -> Result<()> {
         quick_radios: QuickRadios::new(island_window),
         quick_brightness: QuickBrightness::start(island_window),
         quick_previous_window: None,
-        drives: Drives::default(),
+        drives: Drives::new(),
         notices_off,
         windows_notifications,
         focus_hides_notifications: stored_focus_hides_notifications(),
@@ -2907,14 +2907,7 @@ impl App {
         let Some(update) = self.calendar.latest() else {
             return;
         };
-        let state = match update {
-            CalendarUpdate::Events(events) => {
-                self.events = events;
-                CalendarState::Ready
-            }
-            CalendarUpdate::NoAddress => CalendarState::NotSet,
-            CalendarUpdate::Failed => CalendarState::Unreachable,
-        };
+        let state = update.apply(&mut self.events);
         self.island.set_calendar_state(state);
         self.load_schedule();
     }
@@ -4240,9 +4233,11 @@ impl App {
                     };
                     if let Err(error) = source.request_access() {
                         eprintln!("notification access request failed: {error}");
-                        settings::report_error(
+                        settings::report_error(tf(
+                            self.language,
                             "Windows notification access could not be requested. Check Windows settings and try again.",
-                        );
+                            "Windows bildirim eri\u{15f}imi istenemedi. Windows ayarlar\u{131}n\u{131} kontrol edip yeniden deneyin.",
+                        ));
                     } else {
                         self.notification_source = Some(source);
                         self.windows_notifications = true;
@@ -8032,13 +8027,13 @@ fn calendar_save_note(lang: Language, error: &std::io::Error) -> &'static str {
         tf(
             lang,
             "The calendar address couldn't be saved because another program changed config.toml.",
-            "Takvim adresi kaydedilemedi; config.toml baska bir program tarafindan degistirildi",
+            "Takvim adresi kaydedilemedi; config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi",
         )
     } else {
         tf(
             lang,
             "The calendar address couldn't be saved. Check your file permissions.",
-            "Takvim adresi kaydedilemedi; dosya erisimini kontrol edin",
+            "Takvim adresi kaydedilemedi; dosya eri\u{15f}imini kontrol edin",
         )
     }
 }
@@ -9505,12 +9500,12 @@ mod tests {
         let conflict = std::io::Error::other(crate::platform::config_fs::PrimaryChanged);
         assert_eq!(
             calendar_save_note(Language::Turkish, &conflict),
-            "Takvim adresi kaydedilemedi; config.toml baska bir program tarafindan degistirildi"
+            "Takvim adresi kaydedilemedi; config.toml ba\u{15f}ka bir program taraf\u{131}ndan de\u{11f}i\u{15f}tirildi"
         );
         let ordinary = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert_eq!(
             calendar_save_note(Language::Turkish, &ordinary),
-            "Takvim adresi kaydedilemedi; dosya erisimini kontrol edin"
+            "Takvim adresi kaydedilemedi; dosya eri\u{15f}imini kontrol edin"
         );
     }
 

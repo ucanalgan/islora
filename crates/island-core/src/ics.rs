@@ -96,12 +96,19 @@ fn read_events(ics: &str) -> Vec<RawEvent> {
 
     let mut events = Vec::new();
     let mut current: Option<RawEvent> = None;
+    // A reminder is a block inside the event, with a name of its own.
+    let mut nested = 0_usize;
     for line in unfolded.lines() {
         match line {
-            "BEGIN:VEVENT" => current = Some(RawEvent::default()),
+            "BEGIN:VEVENT" => {
+                current = Some(RawEvent::default());
+                nested = 0;
+            }
             "END:VEVENT" => events.extend(current.take()),
+            _ if line.starts_with("BEGIN:") => nested += 1,
+            _ if line.starts_with("END:") => nested = nested.saturating_sub(1),
             _ => {
-                if let Some(event) = &mut current {
+                if let Some(event) = current.as_mut().filter(|_| nested == 0) {
                     read_property(event, line);
                 }
             }
@@ -110,8 +117,19 @@ fn read_events(ics: &str) -> Vec<RawEvent> {
     events
 }
 
+/// Splits a line at the colon before its value. Quoted parameters, such as
+/// `TZID="(UTC+03:00) Istanbul"`, may hold colons of their own.
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    let colon = line.find(|character| {
+        quoted ^= character == '"';
+        character == ':' && !quoted
+    })?;
+    Some((&line[..colon], &line[colon + 1..]))
+}
+
 fn read_property(event: &mut RawEvent, line: &str) {
-    let Some((head, value)) = line.split_once(':') else {
+    let Some((head, value)) = split_line(line) else {
         return;
     };
     let name = head.split(';').next().unwrap_or(head);
@@ -132,7 +150,7 @@ fn read_property(event: &mut RawEvent, line: &str) {
 /// Reads a line such as `DTSTART;TZID=Europe/Istanbul:20261030T120000`.
 /// Returns `None` for dates without a time, which mark all-day events.
 fn moment_of(line: &str) -> Option<i64> {
-    let (head, value) = line.split_once(':')?;
+    let (head, value) = split_line(line)?;
     if value.len() < 15 {
         return None;
     }
@@ -141,11 +159,7 @@ fn moment_of(line: &str) -> Option<i64> {
         return Some(moment.and_utc().timestamp_millis());
     }
     let moment = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
-    let zone = head
-        .split(';')
-        .find_map(|part| part.strip_prefix("TZID="))
-        .and_then(|name| name.trim_matches('"').parse::<chrono_tz::Tz>().ok());
-    match zone {
+    match head.split(';').find_map(zone_of) {
         Some(zone) => Some(
             zone.from_local_datetime(&moment)
                 .earliest()?
@@ -162,11 +176,44 @@ fn moment_of(line: &str) -> Option<i64> {
     }
 }
 
+/// The time zone a parameter such as `TZID=Europe/Istanbul` names, if it is on
+/// the IANA list.
+fn zone_of(parameter: &str) -> Option<chrono_tz::Tz> {
+    let name = parameter.strip_prefix("TZID=")?;
+    name.trim_matches('"').parse().ok()
+}
+
+/// The same line for the rule parser, which refuses the whole rule over a time
+/// zone it does not know. Without one it takes the user's own time, as
+/// `moment_of` does.
+fn with_known_zone(line: &str) -> String {
+    let Some((head, value)) = split_line(line) else {
+        return line.to_owned();
+    };
+    let mut known = String::with_capacity(line.len());
+    for (index, part) in head.split(';').enumerate() {
+        if index > 0 && part.starts_with("TZID=") {
+            if let Some(zone) = zone_of(part) {
+                known.push_str(";TZID=");
+                known.push_str(zone.name());
+            }
+            continue;
+        }
+        if index > 0 {
+            known.push(';');
+        }
+        known.push_str(part);
+    }
+    known.push(':');
+    known.push_str(value);
+    known
+}
+
 fn expand(start_line: &str, rule: &str, exceptions: &[String], from: i64, to: i64) -> Vec<i64> {
-    let mut text = format!("{start_line}\nRRULE:{rule}");
+    let mut text = format!("{}\nRRULE:{rule}", with_known_zone(start_line));
     for exception in exceptions {
         text.push('\n');
-        text.push_str(exception);
+        text.push_str(&with_known_zone(exception));
     }
     let Ok(set) = text.parse::<RRuleSet>() else {
         return Vec::new();
@@ -564,5 +611,60 @@ mod tests {
             "20 Nov 08:45"
         );
         assert_eq!(describe_day(&now), "Monday, 2 November");
+    }
+
+    /// Outlook names time zones as Windows does, which no IANA list knows.
+    #[test]
+    fn a_repeating_event_with_a_windows_time_zone_still_repeats() {
+        let local = |text: &str| {
+            let moment = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap();
+            let moment = Local.from_local_datetime(&moment).earliest().unwrap();
+            moment.timestamp_millis()
+        };
+        let weekly = |start: &str, skipped: &str| {
+            calendar(&format!(
+                "BEGIN:VEVENT\r\nUID:lesson\r\n{start}:20261102T090000\r\n\
+                 RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261231T205959Z\r\n\
+                 {skipped}:20261116T090000\r\nSUMMARY:Ders\r\nEND:VEVENT\r\n"
+            ))
+        };
+        for (start, skipped) in [
+            (
+                "DTSTART;TZID=Turkey Standard Time",
+                "EXDATE;TZID=Turkey Standard Time",
+            ),
+            (
+                "DTSTART;TZID=\"Turkey Standard Time\"",
+                "EXDATE;TZID=\"Turkey Standard Time\"",
+            ),
+            (
+                "DTSTART;TZID=\"(UTC+03:00) Istanbul\"",
+                "EXDATE;TZID=\"(UTC+03:00) Istanbul\"",
+            ),
+            ("DTSTART", "EXDATE"),
+        ] {
+            let events = parse(
+                &weekly(start, skipped),
+                utc("2026-11-07 00:00"),
+                utc("2026-11-28 00:00"),
+            );
+            let starts: Vec<i64> = events.iter().map(|event| event.start).collect();
+            assert_eq!(
+                starts,
+                [local("2026-11-09 09:00"), local("2026-11-23 09:00")],
+                "{start}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reminder_inside_an_event_does_not_rename_it() {
+        let ics = calendar(
+            "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261105T090000Z\r\nDTEND:20261105T120000Z\r\nSUMMARY:Sınav\r\n\
+             BEGIN:VALARM\r\nUID:alarm\r\nACTION:EMAIL\r\nSUMMARY:Alarm notification\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n\
+             END:VEVENT\r\n",
+        );
+        let events = parse(&ics, utc("2026-11-01 00:00"), utc("2026-11-10 00:00"));
+        assert_eq!(titles(&events), ["Sınav"]);
     }
 }

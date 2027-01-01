@@ -471,7 +471,10 @@ impl Scene {
                         let position = (media.duration_ms as f32 * progress) as u64;
                         Timing {
                             elapsed: format_time(position),
-                            remaining: format!("-{}", format_time(media.duration_ms - position)),
+                            remaining: format!(
+                                "-{}",
+                                format_time(media.duration_ms.saturating_sub(position))
+                            ),
                             permille: (progress * 1000.0) as u16,
                             scrubbing: scrub.is_some(),
                         }
@@ -2866,7 +2869,9 @@ fn quick_controls_panel<'a>(
                 fill: [0.6, 0.6, 0.65, 1.0],
                 border: None,
             });
-            painting.owned_labels.push((format!("{value}%"), bounds));
+            painting
+                .owned_labels
+                .push((i18n::percent_in(lang, value), bounds));
         } else {
             let bounds = canvas.rect(SLIDER_BOUNDS);
             painting.bars.push(BarRun {
@@ -3043,10 +3048,10 @@ fn quick_controls_panel<'a>(
                 if muted {
                     tf(lang, "Muted", "Sessiz").to_owned()
                 } else {
-                    format!("{level}%")
+                    i18n::percent_in(lang, level)
                 }
             }),
-            QuickControl::Brightness => view.brightness.map(|level| format!("{level}%")),
+            QuickControl::Brightness => view.brightness.map(|level| i18n::percent_in(lang, level)),
             _ => None,
         };
         if let Some(value) = value {
@@ -6605,5 +6610,78 @@ mod tests {
             false,
             None,
         );
+    }
+
+    /// Past about four and a half hours a length in milliseconds no longer fits an
+    /// `f32` exactly, and may be rounded up.
+    #[test]
+    fn a_very_long_video_at_its_end_has_nothing_left() {
+        for duration_ms in [36_000_003, 16_777_219] {
+            let media = MediaSnapshot {
+                duration_ms,
+                position_ms: duration_ms,
+                playing: false,
+                ..long_video()
+            };
+            let mut island = island_core::Island::new();
+            island.upsert_media(media, 0);
+            island.click(0);
+            let frame = island.frame(0);
+            let clock = ClockText {
+                time: String::new(),
+                date: String::new(),
+            };
+            let scene = Scene::new(&frame, &clock, 0, Some(1.0), false);
+            let timing = scene.media.unwrap().timing.unwrap();
+            assert_eq!(timing.remaining, "-0:00");
+        }
+    }
+
+    fn long_video() -> MediaSnapshot {
+        MediaSnapshot {
+            new_position: true,
+            shuffle: None,
+            repeat: None,
+            title: "Long".into(),
+            artist: String::new(),
+            playing: false,
+            position_ms: 0,
+            duration_ms: 0,
+            rate: 1.0,
+            sampled_at: 0,
+            can_seek: true,
+            artwork: None,
+            is_music: false,
+            can_previous: false,
+            can_next: false,
+        }
+    }
+
+    #[test]
+    fn quick_controls_write_percentages_as_the_language_does() {
+        let canvas = Canvas {
+            scale: 1.0,
+            width: Pill::EXPANDED.width,
+            height: Pill::EXPANDED.height,
+            corner: Pill::EXPANDED.radius,
+            notch: false,
+            liquid: false,
+            vivid: false,
+        };
+        for (language, volume, brightness) in [
+            (Language::English, "42%", "75%"),
+            (Language::Turkish, "%42", "%75"),
+        ] {
+            let mut view = quick_view(QuickPage::Main);
+            view.volume = Some((42, false));
+            view.brightness = Some(75);
+            let main = quick_controls_panel(&view, &canvas, language, false);
+            for wanted in [volume, brightness] {
+                assert!(main.owned_texts.iter().any(|text| text.0 == wanted));
+            }
+            view.page = QuickPage::Volume;
+            let slider = quick_controls_panel(&view, &canvas, language, false);
+            assert_eq!(slider.owned_labels[0].0, volume);
+        }
     }
 }

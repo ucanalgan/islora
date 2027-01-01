@@ -6,6 +6,9 @@
 //! 3. Known aliases / keywords match
 //! 4. Setting description match
 
+use crate::i18n::tf;
+use crate::settings::Language;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
     #[default]
@@ -67,8 +70,20 @@ pub struct SearchEntry {
     pub key: &'static str,
     pub section: Section,
     pub name: &'static str,
+    pub english_name: &'static str,
     pub aliases: &'static [&'static str],
     pub description: &'static str,
+    pub english_description: &'static str,
+}
+
+impl SearchEntry {
+    pub fn name_in(&self, language: Language) -> &'static str {
+        tf(language, self.english_name, self.name)
+    }
+
+    pub fn description_in(&self, language: Language) -> &'static str {
+        tf(language, self.english_description, self.description)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,15 +105,18 @@ pub const ENTRIES: &[SearchEntry] = &[
         key: "material",
         section: Section::Appearance,
         name: "Tasarım",
+        english_name: "Surface",
         aliases: &[
             "material", "siyah", "cam", "glass", "black", "yüzey", "liquid", "sıvı",
         ],
         description: "Adanın siyah, buzlu cam veya sıvı cam yüzey malzemesi",
+        english_description: "Black, glass or liquid glass",
     },
     SearchEntry {
         key: "liquid_look",
         section: Section::Appearance,
         name: "D\u{fc}\u{11f}meler",
+        english_name: "Buttons",
         aliases: &[
             "buttons",
             "colour",
@@ -110,39 +128,49 @@ pub const ENTRIES: &[SearchEntry] = &[
             "berrak",
         ],
         description: "S\u{131}v\u{131} camda d\u{fc}\u{11f}melerin berrak veya canl\u{131} g\u{f6}r\u{fc}n\u{fc}m\u{fc}",
+        english_description: "Clear or vivid buttons on liquid glass",
     },
     SearchEntry {
         key: "island_style",
         section: Section::Appearance,
         name: "Biçim",
+        english_name: "Shape",
         aliases: &["island", "notch", "çentik", "şekil", "style"],
         description: "Yüzen Island veya üst kenara bitişik Notch görünümü",
+        english_description: "A floating island, or a notch at the top edge",
     },
     SearchEntry {
         key: "reduced_motion",
         section: Section::Appearance,
         name: "Hareketi azalt",
+        english_name: "Reduce motion",
         aliases: &["animasyon", "motion", "reduced", "durağan"],
         description: "Geçişleri kısaltır ve ses dalgasını durağan tutar",
+        english_description: "Shorter transitions and a still sound wave",
     },
     SearchEntry {
         key: "visible_idle",
         section: Section::Appearance,
         name: "Boşta saat göster",
+        english_name: "Show a clock when idle",
         aliases: &["boşta görünür", "idle", "saat", "visible", "bekleme"],
         description: "Etkinlik yokken kompakt saat hapını ekranda tutar",
+        english_description: "The island stays on screen as a small clock",
     },
     SearchEntry {
         key: "settings_theme",
         section: Section::General,
         name: "Ayarlar teması",
+        english_name: "Settings window theme",
         aliases: &["tema", "theme", "koyu", "açık", "sistem", "dark", "light"],
         description: "Ayarlar penceresi için Sistem, Koyu veya Açık tema",
+        english_description: "System, dark or light",
     },
     SearchEntry {
         key: "indicator_style",
         section: Section::SystemIndicators,
         name: "Sistem göstergesi görünümü",
+        english_name: "Indicator style",
         aliases: &[
             "halka",
             "kenar",
@@ -153,11 +181,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "gösterge",
         ],
         description: "Ses, parlaklık ve pil göstergelerinin görsel stili",
+        english_description: "How volume, brightness and battery look",
     },
     SearchEntry {
         key: "suppress_native_osd",
         section: Section::SystemIndicators,
         name: "Windows OSD gizleme",
+        english_name: "Hide Windows volume & brightness flyout",
         aliases: &[
             "osd",
             "flyout",
@@ -166,11 +196,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "suppress",
         ],
         description: "Doğrulanmış Windows 11 sürümlerinde korumalı yerel çubuk gizleme",
+        english_description: "Works only on Windows 11 builds where it was checked",
     },
     SearchEntry {
         key: "media_layout",
         section: Section::MusicPlayer,
         name: "Müzik düzeni",
+        english_name: "Music layout",
         aliases: &[
             "müzik",
             "müzik görünümü",
@@ -181,11 +213,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "şarkı",
         ],
         description: "Müzik oynatıcının kompakt, standart veya bilgi odaklı düzeni",
+        english_description: "Compact, standard or informative",
     },
     SearchEntry {
         key: "album_artwork_color",
         section: Section::MusicPlayer,
         name: "Albüm kapağı rengi",
+        english_name: "Album artwork color",
         aliases: &[
             "Album artwork color",
             "kapak",
@@ -195,42 +229,52 @@ pub const ENTRIES: &[SearchEntry] = &[
             "color",
             "album",
         ],
-        description: "Albüm kapağındaki rengi müzik çalarda kullanır",
+        description: "Ses dalgasını ve ilerleme çubuğunu kapaktaki renge uyarlar.",
+        english_description: "Matches the sound wave and progress bar to the album artwork.",
     },
     SearchEntry {
         key: "sound_wave",
         section: Section::MusicPlayer,
         name: "Ses dalgası",
+        english_name: "Sound wave",
         aliases: &["dalga", "wave", "ekolayzer", "müzik dalgası"],
         description: "Müzik çalarken görünen dekoratif hareket (ses analizi yapmaz)",
+        english_description: "Decorative playback indicator; does not analyze audio",
     },
     SearchEntry {
         key: "wave_shape",
         section: Section::MusicPlayer,
         name: "Dalga şekli",
+        english_name: "Wave shape",
         aliases: &[
             "klasik", "akıcı", "nokta", "spektrum", "fluid", "pulse", "spectrum",
         ],
         description: "Klasik Çubuklar, Akıcı Dalga, Nabız Noktaları veya Mikro Spektrum",
+        english_description: "Classic Bars, Fluid Wave, Pulse Dots or Micro Spectrum",
     },
     SearchEntry {
         key: "wave_pattern",
         section: Section::MusicPlayer,
         name: "Dalga deseni",
+        english_name: "Wave pattern",
         aliases: &["nefes", "akış", "dalga", "breathe", "drift", "ripple"],
         description: "Dalga öğelerinin Nefes, Akış veya Dalgalanma faz düzeni",
+        english_description: "Breathe, Drift or Ripple",
     },
     SearchEntry {
         key: "wave_style",
         section: Section::MusicPlayer,
         name: "Dalga hareketi",
+        english_name: "Wave motion",
         aliases: &["sakin", "normal", "canlı", "hız", "calm", "lively"],
         description: "Dalga hareketinin hız ve genlik yoğunluğu",
+        english_description: "Calm, normal or lively",
     },
     SearchEntry {
         key: "airpods_ear_pause",
         section: Section::MusicPlayer,
         name: "Kulaklık çıkınca duraklat",
+        english_name: "Pause when earbud removed",
         aliases: &[
             "airpods",
             "kulaklık",
@@ -239,11 +283,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "otomatik duraklat",
         ],
         description: "AirPods kulaklığı çıkınca müziği duraklatır, takınca devam ettirir",
+        english_description: "The music goes on when you put it back",
     },
     SearchEntry {
         key: "task_layout",
         section: Section::Activities,
         name: "Görev yerleşimi",
+        english_name: "Activity layout",
         aliases: &[
             "baloncuk",
             "ortak",
@@ -254,11 +300,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "müzik ile iş",
         ],
         description: "Müzik ile Odak, zamanlayıcı veya gönderim birlikteyken yerleşim",
+        english_description: "Where a timer, focus session or send goes while music plays",
     },
     SearchEntry {
         key: "progress_style",
         section: Section::Activities,
         name: "İlerleme görünümü",
+        english_name: "Sending progress",
         aliases: &[
             "halka",
             "kenar",
@@ -269,32 +317,40 @@ pub const ENTRIES: &[SearchEntry] = &[
             "gönderim",
         ],
         description: "Telefona gönderirken açık görünümde ilerleme stili",
+        english_description: "How the island shows a file on its way to your phone",
     },
     SearchEntry {
         key: "timer_presets",
         section: Section::Activities,
         name: "Zamanlayıcı süreleri",
+        english_name: "Timer durations",
         aliases: &["süre", "dakika", "timer", "preset", "odak"],
         description: "Ana görünümde sunulan dört hızlı zamanlayıcı süresi",
+        english_description: "The four durations in the home view",
     },
     SearchEntry {
         key: "start_mode",
         section: Section::Activities,
         name: "Başlangıç modu",
+        english_name: "Start mode",
         aliases: &["odak", "zamanlayıcı", "focus", "timer"],
         description: "Hızlı başlatmada Odak oturumu veya Islora zamanlayıcısı",
+        english_description: "Whether a duration starts a focus session or a timer",
     },
     SearchEntry {
         key: "calendar_ics_url",
         section: Section::Activities,
         name: "Takvim adresi",
+        english_name: "Calendar address",
         aliases: &["takvim", "ics", "ical", "etkinlik", "calendar"],
         description: "Yaklaşan etkinlikleri okumak için özel iCal adresi",
+        english_description: "Your private iCal link for upcoming events",
     },
     SearchEntry {
         key: "notices_off",
         section: Section::SystemIndicators,
         name: "Göstergeler",
+        english_name: "Indicators",
         aliases: &[
             "sistem bildirimleri",
             "indicators",
@@ -310,18 +366,22 @@ pub const ENTRIES: &[SearchEntry] = &[
             "usb",
         ],
         description: "Hangi sistem göstergelerinin adada görüneceğini açıp kapatın",
+        english_description: "Choose which system indicators show in the island",
     },
     SearchEntry {
         key: "windows_notifications",
         section: Section::SystemNotifications,
         name: "Windows bildirimleri",
+        english_name: "Windows notifications",
         aliases: &["bildirim", "toast", "notification", "mesaj"],
         description: "Windows uygulama bildirimlerini adada göster",
+        english_description: "Show them in the island",
     },
     SearchEntry {
         key: "suppress_native_toast",
         section: Section::SystemNotifications,
         name: "Windows bildirim kartlarını gizle",
+        english_name: "Hide Windows' own banners",
         aliases: &[
             "toast",
             "banner",
@@ -331,11 +391,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "hide native notification",
         ],
         description: "DND açmadan yalnızca Islora çalışırken Windows toast kartlarını gizle",
+        english_description: "So nothing shows twice while Islora runs",
     },
     SearchEntry {
         key: "focus_hides_notifications",
         section: Section::SystemNotifications,
         name: "Odak / Rahats\u{131}z etmeyin a\u{e7}\u{131}kken gizle",
+        english_name: "Hide during Focus and Do not disturb",
         aliases: &[
             "odak",
             "focus",
@@ -344,18 +406,22 @@ pub const ENTRIES: &[SearchEntry] = &[
             "Hide during Focus / Do not disturb",
         ],
         description: "Odak oturumu veya Rahats\u{131}z etmeyin a\u{e7}\u{131}kken ada bildirimlerini gizle",
+        english_description: "Indicators such as volume and battery still show",
     },
     SearchEntry {
         key: "muted_apps",
         section: Section::SystemNotifications,
         name: "Sessiz uygulamalar",
+        english_name: "Muted apps",
         aliases: &["sessiz", "mute", "sustur", "uygulama"],
         description: "Adada susturulan Windows uygulamalarını sıfırla",
+        english_description: "Unmute the apps you muted in the island",
     },
     SearchEntry {
         key: "quick_controls_timeout",
         section: Section::Activities,
         name: "Hızlı Kontroller kapanma süresi",
+        english_name: "Quick Controls: close after",
         aliases: &[
             "hızlı kontroller",
             "timeout",
@@ -364,11 +430,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "gizlilik",
         ],
         description: "Hızlı Kontroller panelinin etkileşimsiz kapanma süresi",
+        english_description: "How long they stay open without the pointer",
     },
     SearchEntry {
         key: "claude_sessions",
         section: Section::Activities,
         name: "Claude",
+        english_name: "Claude",
         aliases: &[
             "ajan",
             "oturum",
@@ -379,11 +447,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "ai",
         ],
         description: "Claude Code oturumlarını adada göster",
+        english_description: "Show Claude Code sessions in the island",
     },
     SearchEntry {
         key: "codex_sessions",
         section: Section::Activities,
         name: "Codex",
+        english_name: "Codex",
         aliases: &[
             "ajan",
             "oturum",
@@ -394,34 +464,42 @@ pub const ENTRIES: &[SearchEntry] = &[
             "ai",
         ],
         description: "Codex oturumlarını adada göster",
+        english_description: "Show Codex sessions in the island",
     },
     SearchEntry {
         key: "autostart",
         section: Section::General,
         name: "Windows ile başlat",
+        english_name: "Start with Windows",
         aliases: &["otomatik başlat", "startup", "autostart", "açılış"],
         description: "Oturum açıldığında Islora'yı otomatik başlat",
+        english_description: "Islora is ready as soon as you sign in",
     },
     SearchEntry {
         key: "language",
         section: Section::General,
         name: "Dil / Language",
+        english_name: "Language",
         aliases: &[
             "dil", "language", "english", "türkçe", "turkish", "tr", "en",
         ],
         description: "Arayüz dilini seçin (English / Türkçe)",
+        english_description: "The language of Islora (English / Türkçe)",
     },
     SearchEntry {
         key: "monitor",
         section: Section::General,
         name: "Ekran seçimi",
+        english_name: "Display",
         aliases: &["monitör", "monitor", "ekran", "display"],
         description: "Adanın görüneceği monitörü seçin",
+        english_description: "Choose the display the island is on",
     },
     SearchEntry {
         key: "update_check",
         section: Section::Updates,
         name: "Güncellemeler",
+        english_name: "Updates",
         aliases: &[
             "güncelle",
             "güncelleme",
@@ -431,11 +509,13 @@ pub const ENTRIES: &[SearchEntry] = &[
             "yeni sürüm",
         ],
         description: "Yeni sürümleri denetle, haber ver ve yükle",
+        english_description: "Look for new versions, hear about them and install them",
     },
     SearchEntry {
         key: "backup_restore",
         section: Section::Updates,
         name: "Yedekleme ve Kurtarma",
+        english_name: "Backup and recovery",
         aliases: &[
             "yedek",
             "backup",
@@ -447,6 +527,7 @@ pub const ENTRIES: &[SearchEntry] = &[
             "sıfırla",
         ],
         description: "Ayarları JSON olarak dışa/içe aktarın ve yapılandırma sağlığını görün",
+        english_description: "Export or import the settings, and see their health",
     },
 ];
 
@@ -471,11 +552,11 @@ pub fn search(query: &str) -> Vec<SearchHit> {
 }
 
 fn match_entry(entry: &SearchEntry, q: &str) -> Option<MatchRank> {
-    let name = fold_turkish(entry.name);
-    if name == q {
+    let names = [entry.name, entry.english_name].map(fold_turkish);
+    if names.iter().any(|name| name == q) {
         return Some(MatchRank::ExactName);
     }
-    if name.contains(q) {
+    if names.iter().any(|name| name.contains(q)) {
         return Some(MatchRank::PartialName);
     }
     if entry
@@ -486,7 +567,10 @@ fn match_entry(entry: &SearchEntry, q: &str) -> Option<MatchRank> {
     {
         return Some(MatchRank::Alias);
     }
-    if fold_turkish(entry.description).contains(q) {
+    if [entry.description, entry.english_description]
+        .iter()
+        .any(|description| fold_turkish(description).contains(q))
+    {
         return Some(MatchRank::Description);
     }
     None
