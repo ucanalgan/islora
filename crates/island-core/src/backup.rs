@@ -20,6 +20,7 @@ pub const MAX_BACKUP_BYTES: usize = 64 * 1024;
 /// Explicitly excludes `calendar_ics_url` (secret), `monitor` (device-specific),
 /// and `autostart` (machine-local startup registration).
 const PORTABLE_KEYS: &[&str] = &[
+    "airpods_ear_pause",
     "album_artwork_color",
     "claude_sessions",
     "codex_sessions",
@@ -732,5 +733,16 @@ visible_idle = \"on\"
             parse_and_verify(json.as_bytes()),
             Err(BackupError::InvalidValue("material".to_owned()))
         );
+    }
+
+    /// A setting left out of this list would be lost without a word when a backup is restored.
+    #[test]
+    fn a_backup_carries_every_setting_but_the_ones_kept_on_this_computer() {
+        for feature in crate::settings::Feature::ALL {
+            for key in feature.keys() {
+                let stays = matches!(*key, "monitor" | "autostart");
+                assert_eq!(PORTABLE_KEYS.contains(key), !stays, "{key}");
+            }
+        }
     }
 }

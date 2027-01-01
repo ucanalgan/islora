@@ -1515,7 +1515,12 @@ impl Island {
             if over {
                 self.transfer = None;
                 self.transfer_timed_out = !finished;
-                if finished || self.focused == Some(Kind::Transfer) {
+                // Only what shows the send closes, not a view opened meanwhile.
+                let on_top = self.focused.is_none()
+                    && self.quick_controls.is_none()
+                    && self.panel.is_none()
+                    && !self.home;
+                if self.focused == Some(Kind::Transfer) || (finished && on_top) {
                     self.close_expanded();
                 }
             }
@@ -4755,5 +4760,17 @@ mod tests {
         let after = island.frame(1_000 + KEYBOARD_EXPAND_MS);
         assert_eq!(after.presentation, Presentation::Compact);
         assert!(after.home.is_none());
+    }
+
+    #[test]
+    fn a_finished_send_leaves_quick_controls_open() {
+        let mut island = music_and_a_closed_code(TaskLayout::Bubble);
+        island.transfer_progress(500);
+        island.transfer_done(1_000);
+        island.open_quick_controls(1_100, None);
+        island.frame(1_100);
+        island.frame(1_000 + DONE_MS);
+        assert_eq!(island.transfer_stage(), None);
+        assert!(island.quick_controls().is_some());
     }
 }
