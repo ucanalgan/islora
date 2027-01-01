@@ -7,8 +7,34 @@ const labels = form.dataset;
 const numbers = new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: 1 });
 // Small pictures of a few photos only: each one costs the phone memory.
 const MAX_THUMBS = 12;
+const done = document.getElementById("done");
 let items = [];
 let busy = false;
+let anySent = false;
+let closing = 0;
+let told = Promise.resolve();
+
+// Tells the computer what comes next, so that it can close once all has come.
+function tell(next) {
+    told = told.then(() => fetch(next, { method: "POST" })).catch(() => {});
+    clearTimeout(closing);
+    if (next === "rest") {
+        closing = setTimeout(close, Number(labels.restMs));
+    }
+    return told;
+}
+
+function close() {
+    document.querySelector("h1").textContent = labels.closed;
+    document.querySelectorAll("main > p").forEach((text) => text.remove());
+    form.replaceWith(element("p", "", labels.closedHint));
+}
+
+function restIfAllCame() {
+    if (!busy && anySent && waiting().length === 0) {
+        tell("rest");
+    }
+}
 
 function size(bytes) {
     const units = ["B", "KB", "MB", "GB"];
@@ -75,6 +101,7 @@ function add(file) {
         (next ? next.row.querySelector(".drop") : inputs[0]).focus();
         summary.textContent = "";
         update();
+        restIfAllCame();
     });
     if (file.size > Number(labels.maxBytes)) {
         show(item, "refused", labels.tooLarge);
@@ -98,6 +125,7 @@ function update() {
     form.classList.toggle("busy", busy);
     inputs.forEach((input) => { input.disabled = busy; });
     button.disabled = busy || next.length === 0;
+    done.hidden = busy || !anySent;
     if (busy) {
         return;
     }
@@ -146,6 +174,20 @@ function send(item) {
     });
 }
 
+inputs.forEach((input) => input.addEventListener("click", () => {
+    if (anySent) {
+        tell("more");
+    }
+}));
+
+inputs.forEach((input) => input.addEventListener("cancel", restIfAllCame));
+
+done.addEventListener("click", async () => {
+    done.disabled = true;
+    await tell("done");
+    close();
+});
+
 inputs.forEach((input) => input.addEventListener("change", () => {
     // What was sent makes room for the new choice; the rest stays.
     items.filter((item) => item.state === "done").forEach((item) => item.row.remove());
@@ -178,6 +220,7 @@ form.addEventListener("submit", async (event) => {
         }
         if (result.saved) {
             sent += 1;
+            anySent = true;
             const renamed = result.message && result.message !== item.file.name;
             show(item, "done", renamed ? labels.savedAs + " " + result.message : labels.saved);
         } else {
@@ -191,4 +234,5 @@ form.addEventListener("submit", async (event) => {
         failed > 0 ? counted(failed, labels.failedOne, labels.failedMany) : "",
     ].filter(Boolean).join(" \u00b7 ");
     update();
+    restIfAllCame();
 });

@@ -5652,7 +5652,11 @@ impl App {
             end.saturating_duration_since(std::time::Instant::now())
         });
         if remaining.is_zero() {
-            self.phone_code_timed_out();
+            if snapshot.finished {
+                self.phone_receive_finished(snapshot.count);
+            } else {
+                self.phone_code_timed_out();
+            }
             self.refresh();
         } else if snapshot != receiving.snapshot {
             let status_changed = snapshot.status != receiving.snapshot.status;
@@ -5667,6 +5671,15 @@ impl App {
                 self.phone_got_through();
             }
             self.refresh();
+        }
+    }
+
+    /// The phone has sent all it wanted, so nothing stays open.
+    fn phone_receive_finished(&mut self, count: usize) {
+        self.island.cancel_transfer();
+        self.clear_phone_transfer();
+        if let Some(received) = receive::received(self.language, count) {
+            self.raise_notice(receive::title(self.language), &received, Icon::Check);
         }
     }
 

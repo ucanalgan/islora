@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use island_core::http::{self, Method};
 use island_core::i18n::tf;
 use island_core::receive::{
-    self, CODE_WAIT_MS, MAX_FILE_BYTES, MAX_FILES, MAX_SESSION_BYTES, Pairing, Reply, Status,
+    self, CODE_WAIT_MS, MAX_FILE_BYTES, MAX_FILES, MAX_SESSION_BYTES, Next, Pairing, REST_MS,
+    Reply, Status,
 };
 use island_core::settings::Language;
 
@@ -46,6 +47,8 @@ struct State {
     count: usize,
     bytes: u64,
     uploading: bool,
+    /// The phone has nothing more to send.
+    finished: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +57,8 @@ pub struct Snapshot {
     pub deadline: Option<Instant>,
     pub count: usize,
     pub uploading: bool,
+    /// Whether the end of the session is no surprise, as everything has come.
+    pub finished: bool,
 }
 
 impl State {
@@ -76,6 +81,7 @@ impl Receiving {
                 count: 0,
                 bytes: 0,
                 uploading: false,
+                finished: false,
             }),
             folder,
             stop: AtomicBool::new(false),
@@ -94,6 +100,7 @@ impl Receiving {
             deadline: state.deadline,
             count: state.count,
             uploading: state.uploading,
+            finished: state.finished,
         }
     }
 
@@ -149,6 +156,18 @@ fn serve(stream: &mut TcpStream, session: &Session, language: Language) -> io::R
                 let_go_of_body(stream, session, &head);
             }
             Ok(())
+        }
+        Reply::Next(next) => {
+            let wait = match next {
+                Next::Done => Duration::ZERO,
+                Next::Rest => Duration::from_millis(REST_MS),
+                Next::More => QUIET_LIMIT,
+            };
+            let answered = answer(stream, 200, "text/plain", &[], method, b"");
+            let mut state = session.state.lock().unwrap();
+            state.finished = next != Next::More;
+            state.deadline = Some(Instant::now() + wait);
+            answered
         }
         Reply::Script => answer(
             stream,
@@ -286,6 +305,7 @@ fn upload(
             };
         }
         state.uploading = true;
+        state.finished = false;
         state.deadline = None;
     }
     let awake = Awake::new();
@@ -582,5 +602,66 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{error}");
         drop(draft);
         assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_session_closes_by_itself_once_the_phone_is_done() {
+        let folder = TempFolder(std::env::temp_dir().join(format!(
+            "islora-done-test-{}",
+            http::token(&random_bytes().unwrap())
+        )));
+        fs::create_dir(&folder.0).unwrap();
+        let dir = ConfigDir::open(&folder.0).unwrap();
+        let server = Receiving::start(Ipv4Addr::LOCALHOST, Language::English, dir).unwrap();
+        let (address, invitation) = server
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let address: std::net::SocketAddr = address.parse().unwrap();
+        let post = |path: &str, name: &str| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(REQUEST_LIMIT)).unwrap();
+            write!(
+                stream,
+                "POST {path} HTTP/1.1\r\nContent-Length: 0\r\n{name}\r\n"
+            )
+            .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let joined = post(&format!("/{invitation}"), "");
+        let private = joined
+            .lines()
+            .find_map(|line| line.strip_prefix("Location: "))
+            .unwrap();
+        server.approve();
+        let say = |next: &str| {
+            assert!(post(&private.replace("status", next), "").starts_with("HTTP/1.1 200"));
+            let now = server.snapshot();
+            (now.finished, now.deadline.unwrap() - Instant::now())
+        };
+        let soon = Duration::from_millis(REST_MS);
+        let (finished, left) = say("rest");
+        assert!(finished && left <= soon && left > soon / 2);
+        // Choosing more takes as long as it takes, and so does sending it.
+        let (finished, left) = say("more");
+        assert!(!finished && left > soon);
+        say("rest");
+        let file = "X-Islora-Filename: a.txt\r\n";
+        assert!(post(&private.replace("status", "upload"), file).starts_with("HTTP/1.1 201"));
+        let after = server.snapshot();
+        assert!(!after.finished && after.deadline.unwrap() > Instant::now() + soon);
+
+        assert!(post(&private.replace("status", "done"), "").starts_with("HTTP/1.1 200"));
+        let end = server.snapshot();
+        assert!(end.finished && end.count == 1 && end.deadline.unwrap() <= Instant::now());
+        let until = Instant::now() + REQUEST_LIMIT;
+        while TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            assert!(Instant::now() < until, "listener stayed open when done");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
