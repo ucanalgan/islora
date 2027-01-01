@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::app::DropButton;
 use crate::i18n::{self, t, tf};
 use island_core::MediaSnapshot;
+use island_core::agents::{self, AgentApp, AgentState, AgentsView};
 use island_core::convert::Target;
 use island_core::drop::{
     CONVERT_NOTE, DropView, HEADER, Rect, SHELF_BACK, SHELF_CLEAR, SHELF_FORWARD, SHELF_TILES,
@@ -14,6 +15,7 @@ use island_core::drop::{
     thumbnail, tile_name,
 };
 use island_core::layout::LiquidLook;
+use island_core::layout::{AGENT_ROW_LIMIT, agent_more_rect, agent_row_rect};
 use island_core::layout::{
     COMPACT_MAX_WIDTH, COMPACT_MIN_WIDTH, COVER_SIZE, COVER_X, COVER_Y, EVENT_HIDE_HEIGHT,
     EVENT_HIDE_WIDTH, HOME_SHORTCUT_SIZE, HOME_SHORTCUT_X, HOME_SHORTCUT_Y, MEDIA_BUTTON_Y,
@@ -28,6 +30,7 @@ use island_core::quick_controls::{
     BACK_BOUNDS, CALENDAR_SETUP_BOUNDS, Control as QuickControl, MUTE_BOUNDS, PRIVACY_BOUNDS,
     Page as QuickPage, RadioState, SETTINGS_BOUNDS, SLIDER_BOUNDS, Target as QuickTarget,
 };
+use island_core::receive::{self, Status as ReceiveStatus};
 use island_core::scheduler::QuickControlsView;
 use island_core::settings::Language;
 use island_core::shelf::ShelfView;
@@ -133,6 +136,7 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::Warning => "\u{E7BA}",
         Icon::Cpu => "\u{E950}",
         Icon::Memory => "\u{E964}",
+        Icon::Agent => "\u{E99A}",
     }
 }
 
@@ -310,9 +314,45 @@ pub struct Scene {
     /// A view a drop opened, or the panel for files being dragged.
     pub panel: Option<PanelView>,
     pub transfer: Option<TransferView>,
+    agents: Option<AgentScene>,
     /// The alert's file is shown in its folder, which a button on it offers.
     pub reveal: bool,
     pub companion: Option<Companion>,
+}
+
+#[derive(Clone, PartialEq)]
+struct AgentScene {
+    rows: Vec<AgentRowScene>,
+    more: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct AgentRowScene {
+    app: AgentApp,
+    project: String,
+    name: String,
+    state: AgentState,
+    label: String,
+}
+
+impl AgentScene {
+    fn new(view: &AgentsView, now: Millis) -> Self {
+        Self {
+            rows: view
+                .rows
+                .iter()
+                .take(AGENT_ROW_LIMIT)
+                .map(|row| AgentRowScene {
+                    app: row.app,
+                    project: row.project.clone(),
+                    name: row.name.clone(),
+                    state: row.state,
+                    label: agents::state_text(row, now),
+                })
+                .collect(),
+            more: (view.more > 0).then(|| agents::more_text(view.more)),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -418,6 +458,7 @@ impl Scene {
                 preview: None,
                 panel: frame.panel.clone(),
                 transfer: None,
+                agents: None,
                 reveal: false,
                 companion: None,
             };
@@ -497,6 +538,11 @@ impl Scene {
             preview: activity.preview.clone(),
             panel: None,
             transfer: activity.transfer.clone(),
+            agents: activity
+                .agents
+                .as_ref()
+                .filter(|_| presentation == Presentation::Expanded && activity.kind == Kind::Agents)
+                .map(|view| AgentScene::new(view, now)),
             reveal: activity.reveal && activity.file.is_some(),
             companion,
         }
@@ -638,6 +684,13 @@ impl Scene {
                 scene.title.clear();
                 scene.detail.clear();
             }
+            if let Some(agents) = &mut scene.agents {
+                // Keep the list in place as sessions appear, finish or tick.
+                agents.rows.clear();
+                agents.more = None;
+                scene.leading.clear();
+                scene.title.clear();
+            }
             if let Some(clock) = &mut scene.clock {
                 clock.clear();
             }
@@ -710,7 +763,25 @@ impl Scene {
         notch: bool,
         material: Material,
     ) -> Painting<'_> {
-        let mut painting = self.paint_scene(pill, scale, corner, notch, material);
+        let text_scale = if self.agents.is_some() {
+            use crate::platform::accessibility;
+            accessibility::text_scale_factor().clamp(1.0, accessibility::ISLAND_MAX_TEXT_SCALE)
+        } else {
+            1.0
+        };
+        self.painting_at_text_scale(pill, scale, corner, notch, material, text_scale)
+    }
+
+    fn painting_at_text_scale(
+        &self,
+        pill: Pill,
+        scale: f32,
+        corner: f32,
+        notch: bool,
+        material: Material,
+        text_scale: f32,
+    ) -> Painting<'_> {
+        let mut painting = self.paint_scene(pill, scale, corner, notch, material, text_scale);
         if material == Material::Liquid {
             use_filled_icons(&mut painting);
         }
@@ -762,6 +833,7 @@ impl Scene {
         corner: f32,
         notch: bool,
         material: Material,
+        text_scale: f32,
     ) -> Painting<'_> {
         let glass = material != Material::Black;
         let canvas = Canvas {
@@ -804,6 +876,9 @@ impl Scene {
         }
         if let (Presentation::Expanded, Some(timer)) = (self.presentation, self.timer) {
             return self.expanded_timer(timer, &canvas, glass);
+        }
+        if let Some(agents) = &self.agents {
+            return expanded_agents(agents, &canvas, text_scale);
         }
         if self.presentation == Presentation::Alert && self.indicator_alert {
             return self.level_bar(&canvas);
@@ -1146,8 +1221,25 @@ impl Scene {
                 painting
                     .texts
                     .push(canvas.text(left, time, 12.0, false, 0.6, Align::Trailing));
-                match &transfer.direct {
-                    Some(Direct::Preparing) => {
+                match (transfer.receive, &transfer.direct) {
+                    (Some(status), _) => {
+                        match status {
+                            ReceiveStatus::Waiting => painting.codes.push(CodeRun {
+                                bounds: code,
+                                code: &transfer.code,
+                            }),
+                            ReceiveStatus::Pending | ReceiveStatus::Connected => {
+                                let icon = if status == ReceiveStatus::Connected {
+                                    Icon::Check
+                                } else {
+                                    Icon::Phone
+                                };
+                                painting.texts.push(canvas.icon(glyph(icon), code, 36.0));
+                            }
+                        }
+                        receive::title(i18n::current())
+                    }
+                    (None, Some(Direct::Preparing)) => {
                         let icon = canvas.bounds(
                             TRANSFER_CODE.x,
                             middle_y - 30.0,
@@ -1173,14 +1265,14 @@ impl Scene {
                         ));
                         t("Send without Wi-Fi", "Wi-Fi's\u{131}z g\u{f6}nder")
                     }
-                    Some(Direct::Ready { code: join, .. }) => {
+                    (None, Some(Direct::Ready { code: join, .. })) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: join,
                         });
                         t("1/2 Connect your phone", "1/2 Telefonu ba\u{11f}la")
                     }
-                    Some(Direct::Joined { .. }) => {
+                    (None, Some(Direct::Joined { .. })) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: &transfer.code,
@@ -1188,7 +1280,7 @@ impl Scene {
                         t("2/2 Download the files", "2/2 Dosyalar\u{131} indir")
                     }
                     // No code without a network: Wi-Fi in its place, dimmed.
-                    None if transfer.offline => {
+                    (None, None) if transfer.offline => {
                         let icon = canvas.bounds(
                             TRANSFER_CODE.x,
                             middle_y - 30.0,
@@ -1214,7 +1306,7 @@ impl Scene {
                         ));
                         t("Send to phone", "Telefona g\u{f6}nder")
                     }
-                    _ => {
+                    (None, _) => {
                         painting.codes.push(CodeRun {
                             bounds: code,
                             code: &transfer.code,
@@ -1393,39 +1485,78 @@ impl Scene {
                         0.6,
                         Align::Leading,
                     ));
-                    // Some networks keep phones away from computers.
-                    let (hint, opacity) = if transfer.nudge {
-                        (
-                            t(
-                                "Not opening? Try No shared Wi-Fi",
-                                "A\u{e7}\u{131}lmad\u{131} m\u{131}? Ortak Wi-Fi yok'a bas",
+                    if let Some(status) = transfer.receive {
+                        let hint = match status {
+                            ReceiveStatus::Waiting if transfer.nudge => t(
+                                "Check that the phone is on this Wi-Fi",
+                                "Telefonun bu Wi-Fi ağında olduğunu kontrol et",
                             ),
-                            0.9,
-                        )
-                    } else {
-                        (
-                            t(
+                            ReceiveStatus::Waiting => t(
                                 "Scan with your phone's camera",
-                                "Telefonun kameras\u{131}yla okut",
+                                "Telefonun kamerasıyla okut",
                             ),
-                            0.6,
-                        )
-                    };
-                    waiting_note(&mut painting, hint, opacity, None);
-                    let other = canvas.rect(TRANSFER_DIRECT);
-                    painting.bars.push(BarRun {
-                        bounds: other,
-                        opacity: if transfer.nudge { 0.3 } else { 0.14 },
-                        rgb: None,
-                    });
-                    painting.texts.push(canvas.text(
-                        t("No shared Wi-Fi", "Ortak Wi-Fi yok"),
-                        other,
-                        11.5,
-                        true,
-                        1.0,
-                        Align::Center,
-                    ));
+                            ReceiveStatus::Pending => t(
+                                "Your phone is asking to connect",
+                                "Telefonun bağlanmak istiyor",
+                            ),
+                            ReceiveStatus::Connected => t("Phone connected", "Telefon bağlandı"),
+                        };
+                        waiting_note(&mut painting, hint, 0.75, None);
+                        if status == ReceiveStatus::Pending || transfer.finished.is_some() {
+                            let action = canvas.rect(TRANSFER_DIRECT);
+                            painting.bars.push(BarRun {
+                                bounds: action,
+                                opacity: 0.3,
+                                rgb: None,
+                            });
+                            painting.texts.push(canvas.text(
+                                if status == ReceiveStatus::Pending {
+                                    t("Approve", "Onayla")
+                                } else {
+                                    t("Open folder", "Klasörü aç")
+                                },
+                                action,
+                                12.5,
+                                true,
+                                1.0,
+                                Align::Center,
+                            ));
+                        }
+                    } else {
+                        // Some networks keep phones away from computers.
+                        let (hint, opacity) = if transfer.nudge {
+                            (
+                                t(
+                                    "Not opening? Try No shared Wi-Fi",
+                                    "A\u{e7}\u{131}lmad\u{131} m\u{131}? Ortak Wi-Fi yok'a bas",
+                                ),
+                                0.9,
+                            )
+                        } else {
+                            (
+                                t(
+                                    "Scan with your phone's camera",
+                                    "Telefonun kameras\u{131}yla okut",
+                                ),
+                                0.6,
+                            )
+                        };
+                        waiting_note(&mut painting, hint, opacity, None);
+                        let other = canvas.rect(TRANSFER_DIRECT);
+                        painting.bars.push(BarRun {
+                            bounds: other,
+                            opacity: if transfer.nudge { 0.3 } else { 0.14 },
+                            rgb: None,
+                        });
+                        painting.texts.push(canvas.text(
+                            t("No shared Wi-Fi", "Ortak Wi-Fi yok"),
+                            other,
+                            11.5,
+                            true,
+                            1.0,
+                            Align::Center,
+                        ));
+                    }
                 }
                 Some(Direct::Hotspot { network }) => {
                     painting.texts.push(canvas.text(
@@ -3046,6 +3177,198 @@ fn shelf_title(total: usize, lang: Language) -> String {
     }
 }
 
+const AGENT_TEXT_SIZE: f32 = 12.5;
+const AGENT_APP_WIDTH: f32 = 43.0;
+const AGENT_STATE_WIDTH: f32 = 71.0;
+
+/// Measure the two columns that must show the whole label, and fit the footer
+/// to its shorter line. Use the same font and tabular digits as the painter.
+fn measure_agent_text(
+    agents: &AgentScene,
+    text_scale: f32,
+) -> windows::core::Result<(f32, f32, f32)> {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::core::w;
+
+    let size = AGENT_TEXT_SIZE * text_scale;
+    let mut app_width = AGENT_APP_WIDTH;
+    let mut state_width = AGENT_STATE_WIDTH;
+    let mut footer_size = AGENT_TEXT_SIZE;
+    // SAFETY: The shared DirectWrite factory owns the formats and layouts.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let format = |weight| {
+            factory.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("tr-tr"),
+            )
+        };
+        let app = format(DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let state = format(DWRITE_FONT_WEIGHT_NORMAL)?;
+        let digits = factory.CreateTypography()?;
+        digits.AddFontFeature(DWRITE_FONT_FEATURE {
+            nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+            parameter: 1,
+        })?;
+        let measure = |text: &str, format: &IDWriteTextFormat, tabular| {
+            let utf16: Vec<_> = text.encode_utf16().collect();
+            let layout = factory.CreateTextLayout(&utf16, format, 4096.0, 4096.0)?;
+            if tabular {
+                layout.SetTypography(
+                    &digits,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: utf16.len() as u32,
+                    },
+                )?;
+            }
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            Ok::<_, windows::core::Error>(metrics)
+        };
+        for row in &agents.rows {
+            let app = measure(row.app.name(), &app, false)?;
+            let state = measure(&row.label, &state, true)?;
+            app_width = app_width.max(app.widthIncludingTrailingWhitespace.ceil());
+            state_width = state_width.max(state.widthIncludingTrailingWhitespace.ceil());
+        }
+        if let Some(text) = &agents.more {
+            let height = measure(text, &state, false)?.height;
+            let available = agent_more_rect(agents.rows.len()).height;
+            if height > available {
+                footer_size *= (available - 0.5) / height;
+            }
+        }
+    }
+    Ok((app_width, state_width, footer_size))
+}
+
+/// The sessions in the open list, with each label trimmed to its own column.
+fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas, text_scale: f32) -> Painting<'a> {
+    let mut painting = Painting::default();
+    canvas.home_shortcut(&mut painting);
+    let more = agents.more.is_some();
+    let (app_width, state_width, footer_size) = measure_agent_text(agents, text_scale).unwrap_or((
+        AGENT_APP_WIDTH * text_scale,
+        AGENT_STATE_WIDTH * text_scale,
+        AGENT_TEXT_SIZE / text_scale,
+    ));
+    let app_left = 41.0;
+    let app_right = app_left + app_width;
+    let project_left = app_right + 9.0;
+    for (index, row) in agents.rows.iter().enumerate() {
+        let rect = agent_row_rect(index, agents.rows.len(), more);
+        let row_right = rect.x + rect.width;
+        let state_left = row_right - state_width;
+        let name_right = state_left - 8.0;
+        let names_width = name_right - project_left - 10.0;
+        let project_right = project_left + names_width * 71.0 / 158.0;
+        let name_left = project_right + 10.0;
+        let middle = rect.y + rect.height / 2.0;
+        let mark_x = rect.x + 7.0;
+        match row.state {
+            AgentState::Working => painting.shapes.push(ShapeRun {
+                bounds: canvas.centered_bounds(mark_x, middle, 3.0),
+                radius: 3.0 * canvas.scale,
+                fill: with_alpha(VIVID_AMBER.map(|channel| f32::from(channel) / 255.0), 1.0),
+                border: None,
+            }),
+            // A ring, so that it differs from a working session without colour.
+            AgentState::Waiting => painting.shapes.push(ShapeRun {
+                bounds: canvas.centered_bounds(mark_x, middle, 5.0),
+                radius: 5.0 * canvas.scale,
+                fill: [0.0; 4],
+                border: Some((
+                    with_alpha(VIVID_AMBER.map(|channel| f32::from(channel) / 255.0), 1.0),
+                    2.0 * canvas.scale,
+                )),
+            }),
+            AgentState::Ready => painting.texts.push(canvas.icon(
+                glyph(Icon::Check),
+                canvas.centered_bounds(mark_x, middle, 7.0),
+                12.0,
+            )),
+        }
+
+        let label = |text, left, right, bold, opacity, align| {
+            canvas.text(
+                text,
+                canvas.bounds(left, rect.y, right - left, rect.height),
+                AGENT_TEXT_SIZE,
+                bold,
+                opacity,
+                align,
+            )
+        };
+
+        painting.texts.push(label(
+            row.app.name(),
+            app_left,
+            app_right,
+            true,
+            1.0,
+            Align::Leading,
+        ));
+        if !row.project.is_empty() {
+            let end = if row.name.is_empty() {
+                name_right
+            } else {
+                project_right
+            };
+            painting.texts.push(label(
+                &row.project,
+                project_left,
+                end,
+                false,
+                1.0,
+                Align::Leading,
+            ));
+        }
+        if !row.name.is_empty() {
+            let start = if row.project.is_empty() {
+                project_left
+            } else {
+                name_left
+            };
+            painting.texts.push(label(
+                &row.name,
+                start,
+                name_right,
+                false,
+                0.7,
+                Align::Leading,
+            ));
+        }
+        painting.texts.push(TextRun {
+            even_digits: true,
+            ..label(
+                &row.label,
+                state_left,
+                row_right,
+                false,
+                1.0,
+                Align::Trailing,
+            )
+        });
+    }
+    if let Some(text) = &agents.more {
+        painting.texts.push(canvas.text(
+            text,
+            canvas.rect(agent_more_rect(agents.rows.len())),
+            footer_size,
+            false,
+            0.6,
+            Align::Center,
+        ));
+    }
+    painting
+}
+
 /// The files kept on the shelf, a few at a time.
 fn shelf_panel<'a>(view: &'a ShelfView, canvas: &Canvas) -> Painting<'a> {
     let mut painting = Painting::default();
@@ -3400,6 +3723,7 @@ mod tests {
         let mut scene = playing_music(false);
         scene.presentation = Presentation::Expanded;
         scene.transfer = Some(TransferView {
+            receive: None,
             code: Arc::new(island_core::qr::QrMatrix::encode("Islora").unwrap()),
             summary: "Folder".into(),
             network: "Wi-Fi".into(),
@@ -3440,6 +3764,39 @@ mod tests {
         assert!(painted.texts.iter().any(|run| {
             matches!(run.text, "Stop" | "Durdur") && run.bounds.y == TRANSFER_STOP.y
         }));
+    }
+
+    #[test]
+    fn receiving_replaces_the_qr_with_an_approval_button_only_when_requested() {
+        let mut scene = phone_scene(Shown::Waiting {
+            left: "5:00".into(),
+        });
+        let pill = Pill::EXPANDED;
+        for status in [
+            ReceiveStatus::Waiting,
+            ReceiveStatus::Pending,
+            ReceiveStatus::Connected,
+        ] {
+            scene.transfer.as_mut().unwrap().receive = Some(status);
+            let painted = scene.painting(pill, 1.0, pill.radius, false, Material::Black);
+            assert_eq!(
+                painted.codes.len(),
+                usize::from(status == ReceiveStatus::Waiting)
+            );
+            assert_eq!(
+                painted
+                    .texts
+                    .iter()
+                    .any(|run| matches!(run.text, "Approve" | "Onayla")),
+                status == ReceiveStatus::Pending
+            );
+            assert!(
+                !painted
+                    .texts
+                    .iter()
+                    .any(|run| { matches!(run.text, "No shared Wi-Fi" | "Ortak Wi-Fi yok") })
+            );
+        }
     }
 
     #[test]
@@ -4623,9 +4980,237 @@ mod tests {
             preview: None,
             panel: None,
             transfer: None,
+            agents: None,
             reveal: false,
             companion: None,
         }
+    }
+
+    fn agent_row(
+        app: island_core::agents::AgentApp,
+        state: island_core::agents::AgentState,
+        since: i64,
+        project: &str,
+        name: &str,
+    ) -> island_core::agents::AgentRow {
+        island_core::agents::AgentRow {
+            app,
+            id: project.into(),
+            state,
+            since,
+            project: project.into(),
+            name: name.into(),
+            link: island_core::agents::AgentLink::None,
+        }
+    }
+
+    fn agent_frame(rows: Vec<island_core::agents::AgentRow>, more: usize) -> Frame {
+        use island_core::agents::{AgentState, AgentsView};
+
+        let mut island = island_core::Island::default();
+        island.set_agents(
+            Some(AgentsView {
+                waiting: rows
+                    .iter()
+                    .filter(|row| row.state == AgentState::Waiting)
+                    .count(),
+                working: rows
+                    .iter()
+                    .filter(|row| row.state == AgentState::Working)
+                    .count(),
+                private: rows
+                    .iter()
+                    .all(|row| row.project.is_empty() && row.name.is_empty()),
+                rows,
+                more,
+            }),
+            0,
+        );
+        let mut frame = island.frame(0);
+        frame.presentation = Presentation::Expanded;
+        frame
+    }
+
+    fn agent_scene(frame: &Frame, now: Millis) -> Scene {
+        let clock = ClockText {
+            time: String::new(),
+            date: String::new(),
+        };
+        Scene::new(frame, &clock, now, None, false)
+    }
+
+    #[test]
+    fn app_and_state_are_never_cut_at_any_text_scale() {
+        use super::super::text::Painter;
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        use windows::UI::Composition::Compositor;
+        use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
+
+        // The painter only creates offscreen resources for this test.
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+        let _queue = crate::render::create_dispatcher_queue().unwrap();
+        let painter = Painter::new(&Compositor::new().unwrap()).unwrap();
+        let mut cut = Vec::new();
+        for text_scale in [1.0, 1.15, 1.35] {
+            painter.set_text_scale(text_scale);
+            for labels in [
+                ["23 h 59 min", "365 d 23 h", "ready", "needs you"],
+                [
+                    "23 sa 59 dk",
+                    "365 g 23 sa",
+                    "yan\u{131}t haz\u{131}r",
+                    "seni bekliyor",
+                ],
+            ] {
+                let rows = vec![agent_row(Claude, Working, 0, "Garden", "Seeds"); labels.len()];
+                let mut scene = agent_scene(&agent_frame(rows, 0), 0);
+                for (row, label) in scene.agents.as_mut().unwrap().rows.iter_mut().zip(labels) {
+                    row.label = label.into();
+                }
+                let painting = scene.painting_at_text_scale(
+                    Pill::EXPANDED,
+                    1.0,
+                    42.0,
+                    false,
+                    Material::Black,
+                    text_scale,
+                );
+                for run in &painting.texts {
+                    if run.bold || run.even_digits {
+                        let width = painter.measure(run.text, run.size, run.bold).unwrap();
+                        if width > run.bounds.width {
+                            cut.push((text_scale, run.text.to_owned(), width, run.bounds.width));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "text wider than its column: {cut:?}");
+    }
+
+    #[test]
+    fn a_long_name_stays_inside_its_column() {
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        let project = "A project whose name is longer than the space provided";
+        let name = "A session whose name is also longer than the space provided";
+        let frame = agent_frame(vec![agent_row(Claude, Working, 0, project, name)], 0);
+        let scene = agent_scene(&frame, 86_399_999);
+        for text_scale in [1.0, 1.35] {
+            let painting = scene.painting_at_text_scale(
+                Pill::EXPANDED,
+                1.0,
+                42.0,
+                false,
+                Material::Black,
+                text_scale,
+            );
+            let text = |value| painting.texts.iter().find(|run| run.text == value).unwrap();
+            let app = text("Claude");
+            let project = text(project);
+            let name = text(name);
+            let state = painting.texts.last().unwrap();
+            assert!(app.bold);
+            assert_eq!(app.size, 12.5);
+            assert!(app.bounds.x + app.bounds.width < project.bounds.x);
+            assert!(project.bounds.x + project.bounds.width < name.bounds.x);
+            assert!(name.bounds.x + name.bounds.width < state.bounds.x);
+            assert_eq!(name.opacity, 0.7);
+            assert!(state.bounds.x + state.bounds.width <= 340.0);
+            assert!(matches!(state.align, Align::Trailing));
+            assert!(state.even_digits);
+            if text_scale == 1.0 {
+                assert_eq!(app.bounds.width, 43.0);
+                assert_eq!(state.bounds.width, 71.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_name_gives_its_place_to_the_project() {
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        let rows = vec![
+            agent_row(Claude, Working, 0, "Garden", "Seeds"),
+            agent_row(Claude, Working, 0, "Orchard", ""),
+        ];
+        let scene = agent_scene(&agent_frame(rows, 0), 60_000);
+        let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, Material::Black);
+        let bounds = |value| {
+            painting
+                .texts
+                .iter()
+                .find(|run| run.text == value)
+                .unwrap()
+                .bounds
+        };
+        let wide = bounds("Orchard");
+        assert_eq!(wide.x, bounds("Garden").x);
+        assert_eq!(
+            wide.x + wide.width,
+            bounds("Seeds").x + bounds("Seeds").width
+        );
+        assert!(wide.width > bounds("Garden").width);
+    }
+
+    #[test]
+    fn a_row_without_a_project_starts_with_the_name() {
+        use island_core::agents::{AgentApp::Codex, AgentState::Waiting};
+        let rows = vec![
+            agent_row(Codex, Waiting, 0, "Garden", "Seeds"),
+            agent_row(Codex, Waiting, 0, "", "Orchard"),
+        ];
+        let scene = agent_scene(&agent_frame(rows, 0), 60_000);
+        let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, Material::Black);
+        let bounds = |value| {
+            painting
+                .texts
+                .iter()
+                .find(|run| run.text == value)
+                .unwrap()
+                .bounds
+        };
+        assert_eq!(bounds("Orchard").x, bounds("Garden").x);
+        let right = |b: Bounds| b.x + b.width;
+        assert_eq!(right(bounds("Orchard")), right(bounds("Seeds")));
+        assert_eq!(
+            painting
+                .shapes
+                .iter()
+                .filter(|s| s.border.is_some())
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_private_row_shows_only_app_and_state() {
+        use island_core::agents::{AgentApp::Codex, AgentState::Working};
+        let frame = agent_frame(vec![agent_row(Codex, Working, 0, "", "")], 0);
+        let scene = agent_scene(&frame, 60_000);
+        for material in [Material::Black, Material::Glass, Material::Liquid] {
+            let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, material);
+            let labels: Vec<_> = painting.texts.iter().map(|run| run.text).collect();
+            assert_eq!(labels.len(), 2);
+            assert_eq!(labels[0], "Codex");
+            assert!(["1 min", "1 dk"].contains(&labels[1]));
+            assert!(!painting.shapes.is_empty() || !painting.drops.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_minute_repaints_the_list() {
+        use island_core::agents::{AgentApp::Claude, AgentState::Working};
+        let mut frame = agent_frame(vec![agent_row(Claude, Working, 0, "Garden", "Seeds")], 0);
+        let before = agent_scene(&frame, 59_999);
+        let after = agent_scene(&frame, 60_000);
+        assert!(before == agent_scene(&frame, 59_998));
+        assert!(before != after);
+        assert_ne!(
+            text_geometry(&before, Pill::EXPANDED),
+            text_geometry(&after, Pill::EXPANDED)
+        );
+        assert!(before.differs_only_in_value(&after));
+        frame.presentation = Presentation::Compact;
+        assert!(agent_scene(&frame, 59_999) == agent_scene(&frame, 60_000));
     }
 
     fn text_geometry(scene: &Scene, pill: Pill) -> Vec<(String, u32, u32, u32, u32)> {
@@ -5336,6 +5921,239 @@ mod tests {
         i18n::set(Language::English);
     }
 
+    /// Run it alone, as it changes the language of the whole process.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn agent_images() {
+        use std::path::PathBuf;
+
+        use super::super::text::Painter;
+        use island_core::activity::Activity;
+        use island_core::agents::{AgentApp::*, AgentState::*};
+
+        let Some(folder) = std::env::var_os("ISLORA_IMAGES") else {
+            return;
+        };
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let now = 300_000;
+        for (language, suffix) in [(Language::English, "en"), (Language::Turkish, "tr")] {
+            i18n::set(language);
+            let mut rows = vec![
+                agent_row(
+                    Claude,
+                    Working,
+                    60_000,
+                    "willow",
+                    t("Phone pickup", "Telefondan al"),
+                ),
+                agent_row(
+                    Codex,
+                    Working,
+                    240_000,
+                    "fern",
+                    t("Fix tests", "Test d\u{fc}zeltmesi"),
+                ),
+                agent_row(
+                    Claude,
+                    Ready,
+                    280_000,
+                    "paper-kite",
+                    t("References", "Kaynak\u{e7}a"),
+                ),
+            ];
+            let mut asking = rows.clone();
+            asking[0].state = Waiting;
+            asking[1].project.clear();
+            let asking = agent_frame(asking, 0);
+            let mut asking_compact = asking.clone();
+            asking_compact.presentation = Presentation::Compact;
+            let open = agent_frame(rows.clone(), 0);
+            let mut compact = open.clone();
+            compact.presentation = Presentation::Compact;
+            let bubble = compact.activity.as_ref().unwrap().bubble();
+            let mut music = playing_music(false);
+            music.leading = t("Morning Train", "Sabah Treni").into();
+            music.detail = "Paper Lanterns".into();
+            let mut private = rows.clone();
+            for row in &mut private {
+                row.project.clear();
+                row.name.clear();
+            }
+            rows.insert(
+                2,
+                agent_row(
+                    Codex,
+                    Working,
+                    -3_600_000,
+                    "a-project-with-a-long-name",
+                    t(
+                        "A longer session title for the preview",
+                        "G\u{f6}rsel i\u{e7}in uzun bir oturum ad\u{131}",
+                    ),
+                ),
+            );
+            let alert = Frame {
+                presentation: Presentation::Alert,
+                activity: Some(Activity {
+                    title: format!("{} \u{b7} islora", t("Ready", "Yan\u{131}t haz\u{131}r")),
+                    icon: Some(Icon::Agent),
+                    ..Activity::new(Kind::Agents)
+                }),
+                ..compact.clone()
+            };
+            let shots = [
+                ("compact", agent_scene(&compact, now), Pill::COMPACT, None),
+                ("music", music, Pill::COMPACT, Some(&bubble)),
+                ("open", agent_scene(&open, now), Pill::EXPANDED, None),
+                ("asking", agent_scene(&asking, now), Pill::EXPANDED, None),
+                (
+                    "asking-compact",
+                    agent_scene(&asking_compact, now),
+                    Pill::COMPACT,
+                    None,
+                ),
+                (
+                    "more",
+                    agent_scene(&agent_frame(rows, 2), now),
+                    Pill::EXPANDED,
+                    None,
+                ),
+                (
+                    "private",
+                    agent_scene(&agent_frame(private, 0), now),
+                    Pill::EXPANDED,
+                    None,
+                ),
+                ("ready", agent_scene(&alert, now), Pill::ALERT, None),
+            ];
+            for (name, mut scene, mut pill, bubble) in shots {
+                if scene.presentation == Presentation::Compact {
+                    scene.fit =
+                        scene.fit(|text, size, _| text.chars().count() as f32 * size * 0.54);
+                    pill.width = scene.fit.width;
+                }
+                let scale = 2.0;
+                let corner = pill.radius;
+                let pill = pill.scaled(scale);
+                let bubble_pill = Pill::BUBBLE.scaled(scale);
+                let gap = 10.0 * scale;
+                let content_width = pill.width + bubble.map_or(0.0, |_| gap + bubble_pill.width);
+                let width = (content_width + 72.0 * scale).max(460.0 * scale) as u32;
+                let height = (pill.height + 32.0 * scale) as u32;
+                let x = (width as f32 - content_width) / 2.0;
+                let y = 14.0 * scale;
+                let bubble_x = x + pill.width + gap;
+                let large = (name == "more" && language == Language::Turkish).then_some((
+                    Material::Black,
+                    "large-black",
+                    1.35,
+                ));
+                for (material, material_name, text_scale) in [
+                    (Material::Black, "black", 1.0),
+                    (Material::Glass, "glass", 1.0),
+                    (Material::Liquid, "liquid", 1.0),
+                ]
+                .into_iter()
+                .chain(large)
+                {
+                    let glass = material != Material::Black;
+                    let mut background = Painting::default();
+                    if glass {
+                        for (bounds, radius, fill) in [
+                            (
+                                Bounds {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: width as f32,
+                                    height: height as f32,
+                                },
+                                0.0,
+                                [0.10, 0.14, 0.24, 1.0],
+                            ),
+                            (
+                                Bounds {
+                                    x: width as f32 * 0.18,
+                                    y: -20.0 * scale,
+                                    width: 190.0 * scale,
+                                    height: 120.0 * scale,
+                                },
+                                60.0 * scale,
+                                [0.22, 0.45, 0.78, 0.48],
+                            ),
+                            (
+                                Bounds {
+                                    x: width as f32 * 0.50,
+                                    y: -10.0 * scale,
+                                    width: 210.0 * scale,
+                                    height: 110.0 * scale,
+                                },
+                                55.0 * scale,
+                                [0.68, 0.30, 0.52, 0.42],
+                            ),
+                        ] {
+                            background.shapes.push(ShapeRun {
+                                bounds,
+                                radius,
+                                fill,
+                                border: None,
+                            });
+                        }
+                    }
+                    let shell = |pill: Pill, x| ShapeRun {
+                        bounds: Bounds {
+                            x,
+                            y,
+                            width: pill.width,
+                            height: pill.height,
+                        },
+                        radius: pill.radius,
+                        fill: if glass {
+                            [0.10, 0.11, 0.15, 0.68]
+                        } else {
+                            [0.035, 0.035, 0.042, 1.0]
+                        },
+                        border: if glass {
+                            Some(([1.0, 1.0, 1.0, 0.22], 1.2 * scale))
+                        } else {
+                            Some(([1.0, 1.0, 1.0, 0.08], scale))
+                        },
+                    };
+                    background.shapes.push(shell(pill, x));
+                    let mut content = scene
+                        .painting_at_text_scale(pill, scale, corner, false, material, text_scale);
+                    // PNG rendering uses a painter with Windows text scaled to 1.0.
+                    for run in &mut content.texts {
+                        if matches!(run.font, Font::Text) {
+                            run.size *= text_scale;
+                        }
+                    }
+                    let bubble_paint = bubble.map(|bubble| {
+                        background.shapes.push(shell(bubble_pill, bubble_x));
+                        bubble_painting(bubble, bubble_pill.width, scale, material)
+                    });
+                    let mut layers = vec![(&background, 0.0, 0.0), (&content, x, y)];
+                    if let Some(painting) = &bubble_paint {
+                        layers.push((painting, bubble_x, y));
+                    }
+                    let path = folder.join(format!("agents-{name}-{material_name}-{suffix}.png"));
+                    Painter::render_layers_to_png(
+                        width,
+                        height,
+                        [0.095, 0.105, 0.135, 1.0],
+                        &layers,
+                        &path.to_string_lossy(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        i18n::set(Language::English);
+    }
+
     fn render_readme_island_screenshots(lang: Language, folder: &str) {
         use std::sync::Arc;
 
@@ -5711,6 +6529,7 @@ mod tests {
             detail: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),
             icon: Some(Icon::Phone),
             transfer: Some(TransferView {
+                receive: None,
                 code: qr,
                 summary: tf(lang, "2 files \u{b7} 4.8 MB", "2 dosya \u{b7} 4,8 MB").into(),
                 network: tf(lang, "Wi-Fi \u{b7} Home", "Wi-Fi \u{b7} Ev").into(),

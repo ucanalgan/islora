@@ -98,6 +98,20 @@ pub fn spring_vector3(
     compositor: &Compositor,
     target: &impl Interface,
     property: &HSTRING,
+    to: (f32, f32, f32),
+    spring: Spring,
+) -> Result<()> {
+    spring_vector3_from(compositor, target, property, None, to, spring)
+}
+
+/// Like [`spring_vector3`], from a given value. It takes over from an animation
+/// that still runs. Stopping that one and setting the value does not work: the
+/// value it was stopped at can win.
+pub fn spring_vector3_from(
+    compositor: &Compositor,
+    target: &impl Interface,
+    property: &HSTRING,
+    from: Option<Vector3>,
     (x, y, z): (f32, f32, f32),
     spring: Spring,
 ) -> Result<()> {
@@ -110,6 +124,12 @@ pub fn spring_vector3(
             .StartAnimation(property, &animation);
     }
     let animation = compositor.CreateSpringVector3Animation()?;
+    if let Some(Vector3 { X, Y, Z }) = from {
+        animation.InitialValueExpressions()?.Insert(
+            h!("InitialValue"),
+            &format!("Vector3({X}, {Y}, {Z})").into(),
+        )?;
+    }
     animation.SetDampingRatio(spring.damping)?;
     animation.SetPeriod(TimeSpan::from(spring.period))?;
     animation

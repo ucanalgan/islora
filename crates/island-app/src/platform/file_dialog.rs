@@ -1,4 +1,4 @@
-//! Native Windows Save/Open dialogs for portable JSON settings backups.
+//! Native Windows file and folder dialogs.
 //!
 //! Callers must invoke these functions outside any `RefCell` borrow of `App`,
 //! because modal dialogs pump the Win32 message loop.
@@ -15,8 +15,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog,
-    FileSaveDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
+    SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -100,6 +101,31 @@ pub fn pick_open_json(owner: HWND) -> Option<PathBuf> {
         let text = raw.to_string().ok();
         CoTaskMemFree(Some(raw.0.cast()));
         text.map(PathBuf::from)
+    }
+}
+
+pub fn pick_receive_folder(owner: HWND) -> Option<PathBuf> {
+    let _com = ComGuard::init();
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let title = HSTRING::from(crate::i18n::t(
+            "Choose where to save received files",
+            "Alınan dosyaların kaydedileceği klasörü seç",
+        ));
+        dialog.SetTitle(&title).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .ok()?;
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        // Windows paths can contain unpaired UTF-16 code units.
+        use std::os::windows::ffi::OsStringExt;
+        let path = std::ffi::OsString::from_wide(raw.as_wide());
+        CoTaskMemFree(Some(raw.0.cast()));
+        Some(PathBuf::from(path))
     }
 }
 

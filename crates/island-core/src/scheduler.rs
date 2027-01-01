@@ -1,4 +1,5 @@
 use crate::activity::{Activity, Bubble, Icon, Kind, Millis, TimerView};
+use crate::agents::{AgentState, AgentsView};
 use crate::drop::DropView;
 use crate::i18n::t;
 use crate::layout::{ProgressStyle, StartMode, TIMER_PRESETS, TaskLayout};
@@ -595,6 +596,16 @@ impl Island {
         }
     }
 
+    pub fn receive_status(&mut self, status: crate::receive::Status, until: Millis, count: usize) {
+        if let Some(transfer) = &mut self.transfer
+            && transfer.receive.is_some()
+        {
+            transfer.receive = Some(status);
+            transfer.stage = Stage::Waiting { until };
+            transfer.finished = count;
+        }
+    }
+
     /// Whether the open view shows the warning, and not something in its place.
     pub fn transfer_warns(&self) -> bool {
         self.transfer.as_ref().is_some_and(|transfer| {
@@ -948,6 +959,72 @@ impl Island {
             (true, false) => self.clock_timer_dormant_at.or(Some(now)),
         };
         self.clock_timer = timer;
+    }
+
+    /// Replaces the session list without taking over an open view.
+    pub fn set_agents(&mut self, view: Option<AgentsView>, now: Millis) {
+        let Some(view) = view else {
+            self.remove(Kind::Agents);
+            return;
+        };
+
+        // The open activity may be hidden beneath an interruption.
+        let open_kind = |island: &Self| {
+            island
+                .ranked(now, false)
+                .into_iter()
+                .find(|a| !a.kind.is_transient())
+                .or_else(|| island.long_lived(now).first().copied())
+                .map(|a| a.kind)
+        };
+        let open =
+            (self.expanded && !self.home && self.panel.is_none() && self.quick_controls.is_none())
+                .then(|| open_kind(self))
+                .flatten();
+
+        let active = view.waiting + view.working;
+        let text = match (view.waiting, view.working) {
+            (0, 0) => t("Ready", "Yan\u{131}t haz\u{131}r").to_owned(),
+            (1, _) => t("1 session needs you", "1 oturum seni bekliyor").to_owned(),
+            (waiting @ 2.., _) => format!(
+                "{waiting} {}",
+                t("sessions need you", "oturum seni bekliyor")
+            ),
+            (0, 1) => t(
+                "1 session working",
+                "1 oturum \u{e7}al\u{131}\u{15f}\u{131}yor",
+            )
+            .to_owned(),
+            (0, working) => format!(
+                "{working} {}",
+                t(
+                    "sessions working",
+                    "oturum \u{e7}al\u{131}\u{15f}\u{131}yor"
+                )
+            ),
+        };
+        self.upsert_at(
+            Activity {
+                leading: text.clone(),
+                title: text,
+                icon: Some(Icon::Agent),
+                badge: Some(Bubble::Count {
+                    value: active.to_string(),
+                    icon: Some(Icon::Agent),
+                    ring: None,
+                }),
+                dormant_at: (active == 0).then_some(now),
+                agents: Some(view),
+                ..Activity::new(Kind::Agents)
+            },
+            now,
+        );
+        // Keep the open view when the list enters or leaves the usual order.
+        if let Some(open) = open
+            && open_kind(self) != Some(open)
+        {
+            self.focused = Some(open);
+        }
     }
 
     /// Replaces the coming events. Anything already started is dropped quietly.
@@ -1371,7 +1448,19 @@ impl Island {
         {
             shown.expires_at = current.expires_at;
         }
-        let wake_at = self.next_deadline(now, timer_in_pill, transfer_counts);
+        let agent_minutes = top
+            .as_ref()
+            .filter(|_| expanded && visible_kind == Some(Kind::Agents))
+            .and_then(|a| a.agents.as_ref())
+            .into_iter()
+            .flat_map(|view| &view.rows)
+            .filter(|row| row.state == AgentState::Working)
+            .filter_map(|row| now.checked_add(60_000 - row.elapsed(now) % 60_000));
+        let wake_at = self
+            .next_deadline(now, timer_in_pill, transfer_counts)
+            .into_iter()
+            .chain(agent_minutes)
+            .min();
         let completion_chime = visible_kind
             .and_then(|kind| self.pending_chimes.iter().position(|k| *k == kind))
             .map(|index| self.pending_chimes.remove(index))
@@ -1417,7 +1506,9 @@ impl Island {
         self.advance_holds(now);
         if let Some(transfer) = &self.transfer {
             let (over, finished) = match transfer.stage {
-                Stage::Waiting { until } => (until <= now, false),
+                // The receiver owns its deadline because an upload can renew
+                // it on the worker before the UI observes the new snapshot.
+                Stage::Waiting { until } => (transfer.receive.is_none() && until <= now, false),
                 Stage::Done { at } => (at + DONE_MS <= now, true),
                 Stage::Preparing | Stage::Sending { .. } => (false, false),
             };
@@ -1550,10 +1641,14 @@ impl Island {
     /// asked. A short task leaves the pill to what lasts and takes the place
     /// right after it, unless it is set to come to the front or was opened.
     fn ranked(&self, now: Millis, dormant: bool) -> Vec<&Activity> {
+        // Session updates can focus the open view even when it is dormant.
+        let open = self
+            .focused
+            .filter(|_| self.expanded && self.contains(Kind::Agents));
         let mut ranked: Vec<&Activity> = self
             .activities
             .iter()
-            .filter(|a| dormant || a.dormant_at.is_none_or(|at| at > now))
+            .filter(|a| dormant || open == Some(a.kind) || a.dormant_at.is_none_or(|at| at > now))
             .collect();
         ranked.sort_by_key(|a| a.order(now, self.focused));
         if self.task_layout != TaskLayout::Front && self.focused != Some(Kind::Transfer) {
@@ -1869,6 +1964,289 @@ mod tests {
         let frame = island.frame(0);
         assert_eq!(shown(&frame), Some(Kind::Media));
         assert_eq!(second(&frame), Some(Kind::TimerRunning));
+    }
+
+    fn agents(rows: &[(AgentState, i64)]) -> Option<AgentsView> {
+        Some(AgentsView {
+            waiting: rows
+                .iter()
+                .filter(|(state, _)| *state == AgentState::Waiting)
+                .count(),
+            working: rows
+                .iter()
+                .filter(|(state, _)| *state == AgentState::Working)
+                .count(),
+            rows: rows
+                .iter()
+                .enumerate()
+                .map(|(index, &(state, since))| crate::agents::AgentRow {
+                    app: crate::agents::AgentApp::Codex,
+                    id: index.to_string(),
+                    state,
+                    since,
+                    project: "project".into(),
+                    name: "session".into(),
+                    link: crate::agents::AgentLink::None,
+                })
+                .collect(),
+            more: 0,
+            private: false,
+        })
+    }
+
+    #[test]
+    fn agents_ride_in_the_bubble_beside_music() {
+        let mut island = Island::new();
+        island.upsert_media(snapshot(true), 0);
+        island.set_agents(agents(&[(AgentState::Working, 0); 2]), 0);
+        let frame = island.frame(0);
+        assert_eq!(shown(&frame), Some(Kind::Media));
+        assert_eq!(second(&frame), Some(Kind::Agents));
+        assert_eq!(
+            bubble(&frame),
+            Some(Bubble::Count {
+                value: "2".into(),
+                icon: Some(Icon::Agent),
+                ring: None,
+            })
+        );
+        island.click_secondary(0);
+        assert_eq!(island.frame(0).presentation, Presentation::Expanded);
+        assert_eq!(shown(&island.frame(0)), Some(Kind::Agents));
+    }
+
+    #[test]
+    fn agents_have_the_pill_when_nothing_else_lasts() {
+        use crate::{i18n, settings::Language};
+
+        let mut island = Island::new();
+        for (language, singular, plural, ready) in [
+            (
+                Language::English,
+                "1 session working",
+                "2 sessions working",
+                "Ready",
+            ),
+            (
+                Language::Turkish,
+                "1 oturum \u{e7}al\u{131}\u{15f}\u{131}yor",
+                "2 oturum \u{e7}al\u{131}\u{15f}\u{131}yor",
+                "Yan\u{131}t haz\u{131}r",
+            ),
+        ] {
+            i18n::set(language);
+            for (count, text) in [(1, singular), (2, plural)] {
+                island.set_agents(agents(&vec![(AgentState::Working, 0); count]), 0);
+                let frame = island.frame(0);
+                assert_eq!(frame.presentation, Presentation::Compact);
+                let activity = frame.activity.unwrap();
+                assert_eq!(activity.kind, Kind::Agents);
+                assert_eq!(activity.icon, Some(Icon::Agent));
+                assert_eq!(activity.leading, text);
+            }
+            island.set_agents(agents(&[(AgentState::Ready, 0)]), 0);
+            island.peek(0);
+            assert_eq!(island.frame(0).activity.unwrap().leading, ready);
+        }
+    }
+
+    #[test]
+    fn a_waiting_session_names_the_pill_and_keeps_it() {
+        use crate::{i18n, settings::Language};
+
+        for (language, one, two) in [
+            (
+                Language::English,
+                "1 session needs you",
+                "2 sessions need you",
+            ),
+            (
+                Language::Turkish,
+                "1 oturum seni bekliyor",
+                "2 oturum seni bekliyor",
+            ),
+        ] {
+            i18n::set(language);
+            let mut island = Island::new();
+            for (rows, text, count) in [
+                (vec![(AgentState::Waiting, 0)], one, "1"),
+                (
+                    vec![(AgentState::Waiting, 0), (AgentState::Working, 0)],
+                    one,
+                    "2",
+                ),
+                (vec![(AgentState::Waiting, 0); 2], two, "2"),
+            ] {
+                island.set_agents(agents(&rows), 0);
+                let frame = island.frame(0);
+                assert_eq!(frame.presentation, Presentation::Compact);
+                let activity = frame.activity.unwrap();
+                assert_eq!(activity.leading, text);
+                assert_eq!(activity.dormant_at, None);
+                assert!(matches!(
+                    activity.badge,
+                    Some(Bubble::Count { value, .. }) if value == count
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn agents_come_before_the_calendar() {
+        let mut island = Island::new();
+        island.set_schedule(vec![event(10 * MINUTE)], 0);
+        island.set_agents(agents(&[(AgentState::Working, 0)]), 0);
+        let frame = island.frame(0);
+        assert_eq!(shown(&frame), Some(Kind::Agents));
+        assert_eq!(second(&frame), Some(Kind::Upcoming));
+    }
+
+    #[test]
+    fn ready_rows_alone_do_not_show_by_themselves() {
+        let mut island = Island::new();
+        island.set_agents(agents(&[(AgentState::Ready, 10)]), 10);
+        assert_eq!(island.frame(10).presentation, Presentation::Hidden);
+        island.peek(11);
+        let frame = island.frame(11);
+        assert_eq!(shown(&frame), Some(Kind::Agents));
+        assert_eq!(frame.activity.unwrap().dormant_at, Some(10));
+
+        let mut island = Island::new();
+        island.upsert_media(snapshot(true), 10);
+        island.set_agents(agents(&[(AgentState::Ready, 10)]), 10);
+        assert_eq!(second(&island.frame(10)), None);
+    }
+
+    #[test]
+    fn the_open_list_wakes_each_minute() {
+        let mut island = Island::new();
+        let view = agents(&[
+            (AgentState::Working, 0),
+            (AgentState::Working, -12_000),
+            (AgentState::Ready, -20_000),
+        ]);
+        island.set_agents(view, 1_000);
+        island.click(1_000);
+        assert_eq!(island.frame(1_000).wake_at, Some(48_000));
+        assert_eq!(island.frame(48_000).wake_at, Some(60_000));
+    }
+
+    #[test]
+    fn updating_the_list_keeps_it_open() {
+        let mut island = Island::new();
+        island.set_agents(agents(&[(AgentState::Working, 0)]), 0);
+        island.click(0);
+        let ready = agents(&[(AgentState::Ready, 10)]);
+        island.set_agents(ready.clone(), 10);
+        let frame = island.frame(10);
+        assert_eq!(frame.presentation, Presentation::Expanded);
+        assert_eq!(frame.activity.unwrap().agents, ready);
+        assert_eq!(frame.wake_at, None);
+        island.set_agents(None, 20);
+        assert_eq!(island.frame(20).presentation, Presentation::Hidden);
+    }
+
+    #[test]
+    fn sessions_never_replace_an_open_dormant_view() {
+        let mut island = Island::new();
+        let now = PAUSED_LINGER_MS + 1;
+        island.upsert_media(snapshot(false), 0);
+        assert_eq!(island.frame(now).presentation, Presentation::Hidden);
+        island.peek(now);
+        island.set_hovered(true, now);
+        island.click(now);
+        let frame = island.frame(now);
+        assert_eq!(shown(&frame), Some(Kind::Media));
+        assert_eq!(frame.presentation, Presentation::Expanded);
+
+        for (offset, count) in [(1, 1), (2, 2), (3, 1)] {
+            let now = now + offset;
+            island.set_agents(agents(&vec![(AgentState::Working, 0); count]), now);
+            let frame = island.frame(now);
+            assert_eq!(shown(&frame), Some(Kind::Media));
+            assert_eq!(frame.presentation, Presentation::Expanded);
+        }
+    }
+
+    #[test]
+    fn closing_that_view_leaves_no_stale_focus() {
+        for click in [true, false] {
+            let mut island = Island::new();
+            let now = PAUSED_LINGER_MS + 1;
+            island.upsert_media(snapshot(false), 0);
+            island.peek(now);
+            island.set_hovered(true, now);
+            island.click(now);
+            island.set_agents(agents(&[(AgentState::Working, 0)]), now);
+            assert_eq!(shown(&island.frame(now)), Some(Kind::Media));
+
+            let closed_at = if click {
+                island.click(now + 1);
+                now + 1
+            } else {
+                island.set_hovered(false, now + 1);
+                assert_eq!(shown(&island.frame(now + 1)), Some(Kind::Media));
+                now + 1 + COLLAPSE_DELAY_MS
+            };
+            let frame = island.frame(closed_at);
+            assert_eq!(shown(&frame), Some(Kind::Agents));
+            assert_eq!(frame.presentation, Presentation::Compact);
+            assert_eq!(island.focused, None);
+
+            island.set_hovered(false, closed_at);
+            island.set_camera(Some("Camera".into()));
+            let frame = island.frame(closed_at + 1);
+            assert_eq!(shown(&frame), Some(Kind::Camera));
+            assert_eq!(second(&frame), Some(Kind::Agents));
+
+            island.upsert_media(snapshot(true), closed_at + 2);
+            let frame = island.frame(closed_at + 2);
+            assert_eq!(shown(&frame), Some(Kind::Media));
+            assert_eq!(second(&frame), Some(Kind::Camera));
+        }
+    }
+
+    #[test]
+    fn sessions_do_not_take_over_an_open_calendar() {
+        let mut island = Island::new();
+        island.set_schedule(vec![event(10 * MINUTE)], 0);
+        island.click(0);
+        island.set_agents(agents(&[(AgentState::Working, 0)]), 0);
+        let frame = island.frame(0);
+        assert_eq!(frame.presentation, Presentation::Expanded);
+        assert_eq!(shown(&frame), Some(Kind::Upcoming));
+    }
+
+    #[test]
+    fn sessions_wake_nothing_while_the_list_is_closed() {
+        let mut island = Island::new();
+        island.set_agents(agents(&[(AgentState::Working, 0)]), 0);
+        assert_eq!(island.frame(0).wake_at, None);
+        island.open_home();
+        assert_eq!(island.frame(0).wake_at, None);
+    }
+
+    #[test]
+    fn a_session_working_again_shows_by_itself() {
+        let mut island = Island::new();
+        island.set_agents(agents(&[(AgentState::Ready, 0)]), 0);
+        assert_eq!(island.frame(0).presentation, Presentation::Hidden);
+        island.set_agents(agents(&[(AgentState::Working, 10)]), 10);
+        assert_eq!(shown(&island.frame(10)), Some(Kind::Agents));
+    }
+
+    #[test]
+    fn an_interruption_covers_the_list_and_leaves_it_open() {
+        let mut island = Island::new();
+        island.set_agents(agents(&[(AgentState::Working, 0)]), 0);
+        island.click(0);
+        island.upsert(expiring(Kind::Alert, 90_000));
+        let frame = island.frame(1_000);
+        assert_eq!(frame.presentation, Presentation::Alert);
+        assert_eq!(frame.wake_at, Some(90_000));
+        let frame = island.frame(90_000);
+        assert_eq!(shown(&frame), Some(Kind::Agents));
+        assert_eq!(frame.presentation, Presentation::Expanded);
     }
 
     #[test]
@@ -3608,6 +3986,7 @@ mod tests {
 
     fn transfer() -> Transfer {
         Transfer {
+            receive: None,
             lang: crate::settings::Language::Turkish,
             name: "a.jpg".into(),
             summary: "a.jpg · 1 KB".into(),

@@ -42,7 +42,7 @@ use super::liquid::{Liquid, Rounded};
 use super::scene::{ClockText, CompactFit, Scene, WAVE_RESERVED, bubble_painting};
 use super::spring::{
     CALM, LIVELY, SOFT, Spring, fade, glass_grows, glass_shrinks, jump_scalar, spring_scalar,
-    spring_vector2, spring_vector3, trailing,
+    spring_vector2, spring_vector3, spring_vector3_from, trailing,
 };
 use super::text::Painter;
 use crate::app::DropButton;
@@ -76,6 +76,23 @@ const BUBBLE_START_SCALE: f32 = 0.6;
 /// How small content gets as it goes into the bubble or comes out of it, when
 /// the pill and the bubble trade what they show.
 const TRADE_SCALE: f32 = 0.55;
+
+/// Brings a layer to its full size from `start`, whatever it was doing before.
+fn grow_to_full(compositor: &Compositor, visual: &SpriteVisual, start: f32) -> Result<()> {
+    let from = Vector3 {
+        X: start,
+        Y: start,
+        Z: 1.0,
+    };
+    spring_vector3_from(
+        compositor,
+        visual,
+        h!("Scale"),
+        Some(from),
+        (1.0, 1.0, 1.0),
+        LIVELY,
+    )
+}
 
 /// Position the wave in the reserved strip, converting DIPs to pixels once.
 fn wave_origin(shape: WaveShape, pill: Pill, origin: Vector2, scale: f32) -> Vector2 {
@@ -514,6 +531,85 @@ mod wave_geometry_tests {
             content_update(Some(&expanded), &colored, true, false),
             ContentUpdate::CrossFade
         );
+    }
+
+    /// Content that shrank into the bubble is used again at its full size.
+    #[test]
+    #[ignore = "shows a small window for a moment"]
+    fn a_layer_that_shrank_comes_back_at_full_size() {
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+
+        unsafe {
+            RoInitialize(RO_INIT_SINGLETHREADED).unwrap();
+            let _queue = crate::render::create_dispatcher_queue().unwrap();
+            let window = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let compositor = Compositor::new().unwrap();
+            let interop: ICompositorDesktopInterop = compositor.cast().unwrap();
+            let target = interop.CreateDesktopWindowTarget(window, true).unwrap();
+            let visual = compositor.CreateSpriteVisual().unwrap();
+            let green = windows::UI::Color {
+                A: 255,
+                R: 0,
+                G: 255,
+                B: 0,
+            };
+            visual
+                .SetBrush(&compositor.CreateColorBrushWithColor(green).unwrap())
+                .unwrap();
+            visual.SetSize(Vector2 { X: 100.0, Y: 100.0 }).unwrap();
+            target.SetRoot(&visual).unwrap();
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            let wait = |milliseconds| {
+                let end = Instant::now() + Duration::from_millis(milliseconds);
+                while Instant::now() < end {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // The far corner is green only while the visual has its full size.
+            let full = || {
+                let screen = GetDC(None);
+                let color = GetPixel(screen, 90, 90).0;
+                ReleaseDC(None, screen);
+                color == 0x0000_ff00
+            };
+            wait(300);
+            let before = full();
+            let mut stuck = Vec::new();
+            for pause in [0, 16, 50, 120, 300, 600, 1_000, 1_500, 2_500] {
+                let small = (TRADE_SCALE, TRADE_SCALE, 1.0);
+                spring_vector3(&compositor, &visual, h!("Scale"), small, SOFT).unwrap();
+                wait(pause);
+                grow_to_full(&compositor, &visual, 1.0).unwrap();
+                wait(250);
+                if !full() {
+                    stuck.push(pause);
+                }
+            }
+            let _ = DestroyWindow(window);
+            assert!(before);
+            assert!(stuck.is_empty(), "stayed small after {stuck:?} ms");
+        }
     }
 
     #[test]
@@ -2768,7 +2864,6 @@ impl Renderer {
             Y: origin.Y,
             Z: 0.0,
         })?;
-        incoming.visual.StopAnimation(h!("Scale"))?;
         // The bubble sits on the right, so content from it grows out of there.
         let (center, start) = match (trade.out_of_bubble, resized) {
             (true, _) => (
@@ -2797,20 +2892,7 @@ impl Renderer {
             ),
         };
         incoming.visual.SetCenterPoint(center)?;
-        incoming.visual.SetScale(Vector3 {
-            X: start,
-            Y: start,
-            Z: 1.0,
-        })?;
-        if start < 1.0 {
-            spring_vector3(
-                &self.compositor,
-                &incoming.visual,
-                h!("Scale"),
-                (1.0, 1.0, 1.0),
-                LIVELY,
-            )?;
-        }
+        grow_to_full(&self.compositor, &incoming.visual, start)?;
         fade(
             &self.compositor,
             &incoming.visual,

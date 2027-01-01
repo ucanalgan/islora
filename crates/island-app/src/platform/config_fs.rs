@@ -1363,23 +1363,61 @@ thread_local! {
 impl Drop for Draft {
     fn drop(&mut self) {
         if !self.renamed {
-            use windows::Win32::Storage::FileSystem::{
-                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-            };
-            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-            // SAFETY: the handle is owned and live; info is valid for the duration of the call.
-            unsafe {
-                let _ = SetFileInformationByHandle(
-                    handle(&self.file),
-                    FileDispositionInfo,
-                    (&info as *const FILE_DISPOSITION_INFO).cast(),
-                    std::mem::size_of_val(&info) as u32,
-                );
-            }
+            let _ = self.delete_on_close(true);
         }
     }
 }
 impl Draft {
+    /// Creates an exclusive draft in the held directory. The OS also removes it
+    /// if the process exits while bytes are still coming in.
+    pub fn create_upload(dir: &ConfigDir, name: &str) -> io::Result<Self> {
+        let wide: Vec<_> = name.encode_utf16().collect();
+        validate_name(&wide)?;
+        let file = open_relative(dir, &wide, true, true, None, false, false, false, false)?;
+        let draft = Self {
+            file,
+            renamed: false,
+        };
+        draft.delete_on_close(true)?;
+        Ok(draft)
+    }
+
+    fn delete_on_close(&self, delete: bool) -> io::Result<()> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+        // SAFETY: the draft owns the live handle and the disposition buffer is valid.
+        unsafe {
+            SetFileInformationByHandle(
+                handle(&self.file),
+                FileDispositionInfo,
+                (&info as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        }
+        .map_err(io::Error::from)
+    }
+
+    pub fn upload_file(&self) -> &File {
+        &self.file
+    }
+
+    /// After a complete write, allow publication. Drop still removes the draft
+    /// if publication fails or the caller cancels it.
+    pub fn prepare_upload_publish(&self) -> io::Result<()> {
+        self.file.sync_all()?;
+        self.delete_on_close(false)
+    }
+
+    pub fn publish_upload(&mut self, dir: &ConfigDir, name: &str) -> io::Result<()> {
+        let wide: Vec<_> = name.encode_utf16().collect();
+        validate_name(&wide)?;
+        rename_relative(dir, &self.file, &wide, false)?;
+        self.renamed = true;
+        Ok(())
+    }
+
     pub fn create(
         dir: &ConfigDir,
         target: &std::ffi::OsStr,
@@ -1573,12 +1611,6 @@ fn rename_handle(
     replace: bool,
 ) -> Result<(), ConfigFsError> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Wdk::Storage::FileSystem::{
-        FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
-    };
-    use windows::Win32::Foundation::RtlNtStatusToDosError;
-    use windows::Win32::Storage::FileSystem::FILE_RENAME_INFO;
-    use windows::Win32::System::IO::IO_STATUS_BLOCK;
     let wide: Vec<u16> = target.encode_wide().collect();
     validate_name(&wide)?;
     match VerifiedFile::open(dir, target) {
@@ -1586,6 +1618,21 @@ fn rename_handle(
         Err(ConfigFsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    rename_relative(dir, file, &wide, replace)
+}
+
+fn rename_relative(
+    dir: &ConfigDir,
+    file: &File,
+    wide: &[u16],
+    replace: bool,
+) -> Result<(), ConfigFsError> {
+    use windows::Wdk::Storage::FileSystem::{
+        FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
+    };
+    use windows::Win32::Foundation::RtlNtStatusToDosError;
+    use windows::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
     let size = std::mem::size_of::<FILE_RENAME_INFO>()
         .checked_add(wide.len() * 2)
         .ok_or(ConfigFsError::InvalidName)?;

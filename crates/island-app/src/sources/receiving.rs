@@ -1,0 +1,435 @@
+//! Receives one file at a time from the approved browser over Wi-Fi.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use island_core::http::{self, Method};
+use island_core::i18n::tf;
+use island_core::receive::{
+    self, MAX_FILE_BYTES, MAX_FILES, MAX_SESSION_BYTES, Pairing, Reply, Status,
+};
+use island_core::settings::Language;
+use island_core::transfer::WAIT_MS;
+
+use super::sharing::{
+    RequestHead, answer, connection_waits, random_bytes, read_head_with_deadline,
+};
+use crate::platform::config_fs::{ConfigDir, Draft};
+
+const REQUEST_LIMIT: Duration = Duration::from_secs(2);
+const BODY_POLL: Duration = Duration::from_millis(250);
+const BODY_IDLE: Duration = Duration::from_secs(10);
+const FILE_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+const SESSION_IDLE: Duration = Duration::from_millis(WAIT_MS);
+
+pub struct Receiving {
+    pub url: String,
+    shared: Arc<Session>,
+}
+
+struct Session {
+    state: Mutex<State>,
+    folder: ConfigDir,
+    stop: AtomicBool,
+}
+
+struct State {
+    pairing: Pairing,
+    deadline: Instant,
+    count: usize,
+    bytes: u64,
+    uploading: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot {
+    pub status: Status,
+    pub deadline: Instant,
+    pub count: usize,
+    pub uploading: bool,
+}
+
+impl Receiving {
+    pub fn start(address: Ipv4Addr, language: Language, folder: ConfigDir) -> io::Result<Self> {
+        let listener = TcpListener::bind((address, 0))?;
+        listener.set_nonblocking(true)?;
+        let invitation = http::token(&random_bytes()?);
+        let browser = http::token(&random_bytes()?);
+        let url = format!("http://{}/{invitation}", listener.local_addr()?);
+        let shared = Arc::new(Session {
+            state: Mutex::new(State {
+                pairing: Pairing::new(invitation, browser),
+                deadline: Instant::now() + SESSION_IDLE,
+                count: 0,
+                bytes: 0,
+                uploading: false,
+            }),
+            folder,
+            stop: AtomicBool::new(false),
+        });
+        let session = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("phone-receive".into())
+            .spawn(move || listen(listener, &session, language))?;
+        Ok(Self { url, shared })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let state = self.shared.state.lock().unwrap();
+        Snapshot {
+            status: state.pairing.status(),
+            deadline: state.deadline,
+            count: state.count,
+            uploading: state.uploading,
+        }
+    }
+
+    pub fn approve(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        if Instant::now() < state.deadline && state.pairing.status() == Status::Pending {
+            state.pairing.approve();
+            state.deadline = Instant::now() + SESSION_IDLE;
+        }
+    }
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn listen(listener: TcpListener, session: &Session, language: Language) {
+    while !session.stop.load(Ordering::Relaxed)
+        && Instant::now() < session.state.lock().unwrap().deadline
+    {
+        if connection_waits(&listener)
+            && !session.stop.load(Ordering::Relaxed)
+            && let Ok((mut stream, _)) = listener.accept()
+        {
+            let _ = serve(&mut stream, session, language);
+        }
+    }
+}
+
+fn serve(stream: &mut TcpStream, session: &Session, language: Language) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(REQUEST_LIMIT))?;
+    let deadline = (Instant::now() + REQUEST_LIMIT).min(session.state.lock().unwrap().deadline);
+    let head = read_head_with_deadline(stream, deadline, &session.stop)?;
+    let Some(request) = http::parse_request(&head.text) else {
+        return answer(stream, 400, "text/plain", &[], Method::Get, b"");
+    };
+    let reply = {
+        let mut state = session.state.lock().unwrap();
+        if session.stop.load(Ordering::Relaxed) || Instant::now() >= state.deadline {
+            return Ok(());
+        }
+        state.pairing.reply(&request)
+    };
+    let method = request.method;
+    match reply {
+        Reply::NotFound => answer(stream, 404, "text/plain", &[], method, b""),
+        Reply::MethodNotAllowed => answer(stream, 405, "text/plain", &[], method, b""),
+        Reply::Upload => upload(stream, session, &head, language),
+        Reply::Script => answer(
+            stream,
+            200,
+            "text/javascript; charset=utf-8",
+            &[("X-Content-Type-Options", "nosniff")],
+            method,
+            include_bytes!("phone_upload.js"),
+        ),
+        Reply::Redirect(path) => answer(
+            stream,
+            303,
+            "text/plain",
+            &[("Location", &path), ("Referrer-Policy", "no-referrer")],
+            method,
+            b"",
+        ),
+        _ => {
+            let mut headers = http::PAGE_HEADERS;
+            headers[0].1 = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src blob:; form-action 'self'; frame-ancestors 'none'";
+            let mut headers = headers.to_vec();
+            if reply == Reply::Pending {
+                headers.push(("Refresh", "2"));
+            }
+            let page = receive::page(language, &reply).unwrap_or_default();
+            answer(
+                stream,
+                200,
+                "text/html; charset=utf-8",
+                &headers,
+                method,
+                page.as_bytes(),
+            )
+        }
+    }
+}
+
+fn upload(
+    stream: &mut TcpStream,
+    session: &Session,
+    head: &RequestHead,
+    lang: Language,
+) -> io::Result<()> {
+    let respond = |stream: &mut TcpStream, status, message: &str| {
+        answer(
+            stream,
+            status,
+            "text/plain; charset=utf-8",
+            &[],
+            Method::Post,
+            message.as_bytes(),
+        )
+    };
+    let Some((length, name)) = receive::upload_metadata(&head.text)
+        .filter(|(length, _)| head.body_prefix.len() as u64 <= *length)
+    else {
+        return respond(
+            stream,
+            400,
+            tf(
+                lang,
+                "This file name or upload is invalid.",
+                "Bu dosya adı veya yükleme geçersiz.",
+            ),
+        );
+    };
+    let deadline = {
+        let mut state = session.state.lock().unwrap();
+        if session.stop.load(Ordering::Relaxed) || Instant::now() >= state.deadline {
+            return Ok(());
+        }
+        if length > MAX_FILE_BYTES
+            || state.count >= MAX_FILES
+            || state.bytes + length > MAX_SESSION_BYTES
+        {
+            drop(state);
+            return respond(
+                stream,
+                413,
+                tf(
+                    lang,
+                    "The file or session limit was reached.",
+                    "Dosya veya oturum sınırına ulaşıldı.",
+                ),
+            );
+        }
+        state.uploading = true;
+        state.deadline = Instant::now() + FILE_TIME_LIMIT;
+        state.deadline
+    };
+    let result = store(stream, session, deadline, &head.body_prefix, length, &name);
+    {
+        let mut state = session.state.lock().unwrap();
+        if result.is_ok() {
+            state.count += 1;
+            state.bytes += length;
+        }
+        state.uploading = false;
+        if Instant::now() < state.deadline && !session.stop.load(Ordering::Relaxed) {
+            state.deadline = Instant::now() + SESSION_IDLE;
+        }
+    }
+    match result {
+        Ok(saved) => respond(stream, 201, &saved),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            respond(
+                stream,
+                408,
+                tf(
+                    lang,
+                    "The upload was interrupted. You can retry this file.",
+                    "Yükleme kesildi. Bu dosyayı yeniden gönderebilirsin.",
+                ),
+            )
+        }
+        Err(_) => respond(
+            stream,
+            500,
+            tf(
+                lang,
+                "The file could not be saved to the selected folder.",
+                "Dosya seçilen klasöre kaydedilemedi.",
+            ),
+        ),
+    }
+}
+
+fn store(
+    stream: &mut TcpStream,
+    session: &Session,
+    deadline: Instant,
+    prefix: &[u8],
+    length: u64,
+    name: &str,
+) -> io::Result<String> {
+    let check = || {
+        if session.stop.load(Ordering::Relaxed) {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else if Instant::now() >= deadline {
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        } else {
+            Ok(())
+        }
+    };
+    let draft_name = format!(".islora-{}.part", http::token(&random_bytes()?));
+    let mut draft = Draft::create_upload(&session.folder, &draft_name)?;
+    let mut file = draft.upload_file();
+    file.write_all(prefix)?;
+    let mut remaining = length - prefix.len() as u64;
+    let mut buffer = vec![0; 128 * 1024];
+    let mut idle_until = Instant::now() + BODY_IDLE;
+    stream.set_read_timeout(Some(BODY_POLL))?;
+    while remaining > 0 {
+        check()?;
+        let limit = buffer.len().min(remaining as usize);
+        match stream.read(&mut buffer[..limit]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                file.write_all(&buffer[..read])?;
+                remaining -= read as u64;
+                idle_until = Instant::now() + BODY_IDLE;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && Instant::now() < idle_until => {}
+            Err(error) => return Err(error),
+        }
+    }
+    check()?;
+    draft.prepare_upload_publish()?;
+    for number in 0..1_000 {
+        check()?;
+        let candidate = if number == 0 {
+            name.to_owned()
+        } else {
+            receive::numbered_name(name, number)
+        };
+        match draft.publish_upload(&session.folder, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::net::Shutdown;
+    use std::path::PathBuf;
+
+    struct TempFolder(PathBuf);
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_approved_phone_can_upload_without_overwriting_or_leaving_partial_files() {
+        let folder = TempFolder(std::env::temp_dir().join(format!(
+            "islora-receive-test-{}",
+            http::token(&random_bytes().unwrap())
+        )));
+        fs::create_dir(&folder.0).unwrap();
+        fs::write(folder.0.join("photo.jpg"), b"original").unwrap();
+        let dir = ConfigDir::open(&folder.0).unwrap();
+        let server = Receiving::start(Ipv4Addr::LOCALHOST, Language::English, dir).unwrap();
+        let (address, invitation) = server
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let address: std::net::SocketAddr = address.parse().unwrap();
+        let request = |method: &str, path: &str, meta: &str, body: &[u8]| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(REQUEST_LIMIT)).unwrap();
+            let mut packet =
+                format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n{meta}\r\n").into_bytes();
+            packet.extend_from_slice(body);
+            stream.write_all(&packet).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let path = format!("/{invitation}");
+        let page = |method, path| request(method, path, "Content-Length: 0\r\n", b"");
+        assert!(page("GET", &path).contains("Send to your computer"));
+        assert_eq!(server.snapshot().status, Status::Waiting);
+        let redirect = page("POST", &path);
+        assert!(redirect.starts_with("HTTP/1.1 303"));
+        let private = redirect
+            .lines()
+            .find_map(|line| line.strip_prefix("Location: "))
+            .unwrap();
+        let upload = private.replace("/status", "/upload");
+        let script = private.replace("/status", "/receive.js");
+        assert!(page("GET", private).contains("Approve on your computer"));
+        let meta = "Content-Length: 4\r\nX-Islora-Filename: Photo.jpg\r\n";
+        assert!(request("POST", &upload, meta, b"test").starts_with("HTTP/1.1 404"));
+        assert_eq!(server.snapshot().status, Status::Pending);
+        server.approve();
+        assert!(page("GET", private).contains("accept=\"image/*,video/*\" multiple"));
+        assert!(page("GET", &script).contains("XMLHttpRequest"));
+        assert!(page("POST", &path).contains("Already in use"));
+        assert!(page("POST", "/upload").starts_with("HTTP/1.1 404"));
+
+        let response = request("POST", &upload, meta, &[0, 255, 4, 8]);
+        assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+        assert!(response.ends_with("Photo (1).jpg"), "{response}");
+        assert_eq!(fs::read(folder.0.join("photo.jpg")).unwrap(), b"original");
+        assert_eq!(
+            fs::read(folder.0.join("Photo (1).jpg")).unwrap(),
+            [0, 255, 4, 8]
+        );
+        let truncated = "Content-Length: 200\r\nX-Islora-Filename: incomplete.txt\r\n";
+        assert!(request("POST", &upload, truncated, b"short").starts_with("HTTP/1.1 408"));
+        let empty = "Content-Length: 0\r\nX-Islora-Filename: bo%C5%9F.txt\r\n";
+        assert!(request("POST", &upload, empty, b"").starts_with("HTTP/1.1 201"));
+        assert_eq!(fs::read(folder.0.join("boş.txt")).unwrap(), b"");
+        assert_eq!(server.snapshot().count, 2);
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 3);
+
+        let mut cancelled = TcpStream::connect(address).unwrap();
+        cancelled.set_read_timeout(Some(REQUEST_LIMIT)).unwrap();
+        write!(cancelled, "POST {upload} HTTP/1.1\r\n{truncated}\r\nshort").unwrap();
+        let deadline = Instant::now() + REQUEST_LIMIT;
+        while !server.snapshot().uploading {
+            assert!(Instant::now() < deadline, "upload did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(server);
+        let mut response = String::new();
+        let _ = cancelled.read_to_string(&mut response);
+        while TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            assert!(Instant::now() < deadline, "listener stayed open after stop");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 3);
+    }
+}

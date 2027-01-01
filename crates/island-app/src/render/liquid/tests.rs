@@ -112,6 +112,13 @@ impl Bench {
         }
     }
 
+    /// Waits for the answer however long the computer takes.
+    fn has_changed(&self, area: RECT) -> bool {
+        self.drawing
+            .has_changed_within(area, Duration::MAX)
+            .unwrap()
+    }
+
     fn draw(&self, pose: &Pose, look: &Look) -> Picture {
         self.drawing.take_picture();
         self.draw_current(pose, look)
@@ -229,19 +236,18 @@ fn worker(size: (u32, u32), scale: f32) -> (Worker, Sender<Message>) {
 }
 
 /// Plays `script`, messages at their time in milliseconds, and returns how the
-/// glass stood every sixtieth of a second.
+/// glass stood every sixtieth of a second. The time is made up, so a busy
+/// computer changes nothing.
 fn play(worker: &mut Worker, script: Vec<(u64, Message)>, length: u64) -> Vec<Pose> {
     let start = Instant::now();
     let mut script = script.into_iter().peekable();
     let mut poses = Vec::new();
     let mut last = start;
     for frame in 0..length * 60 / 1000 {
-        let due = start + Duration::from_micros(frame * 16_667);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        let now = start + Duration::from_micros(frame * 16_667);
         while let Some((_, message)) = script.next_if(|(at, _)| *at <= frame * 1000 / 60) {
-            worker.take(message);
+            worker.take(message, now);
         }
-        let now = Instant::now();
         worker.step((now - last).as_secs_f32(), now);
         last = now;
         poses.push(worker.pose());
@@ -459,18 +465,19 @@ fn the_vivid_rim_keeps_white_text_readable() {
 #[test]
 fn the_rim_fades_then_the_worker_has_nothing_to_draw() {
     let (mut worker, _) = worker(SIZE, SCALE);
-    worker.take(Message::Rim(Some([255, 0, 0]), false));
+    let now = Instant::now();
+    worker.take(Message::Rim(Some([255, 0, 0]), false), now);
     assert_eq!(worker.pose().rim, [1.0, 0.0, 0.0, 0.5]);
-    worker.take(Message::Shown(true, true));
-    worker.take(Message::Pill(COMPACT, None));
-    worker.take(Message::Rim(Some([0, 0, 255]), false));
+    worker.take(Message::Shown(true, true), now);
+    worker.take(Message::Pill(COMPACT, None), now);
+    worker.take(Message::Rim(Some([0, 0, 255]), false), now);
     let start = worker.rim.fade.unwrap().0;
     assert!(worker.step(0.15, start + Duration::from_millis(150)));
     assert_eq!(worker.pose().rim, [0.5, 0.0, 0.5, 0.5]);
     assert!(!worker.step(0.15, start + Duration::from_millis(300)));
     assert_eq!(worker.pose().rim, [0.0, 0.0, 1.0, 0.5]);
 
-    worker.take(Message::Rim(None, false));
+    worker.take(Message::Rim(None, false), now);
     let start = worker.rim.fade.unwrap().0;
     assert!(worker.step(0.15, start + Duration::from_millis(150)));
     assert_eq!(worker.pose().rim, [0.0, 0.0, 1.0, 0.25]);
@@ -480,14 +487,14 @@ fn the_rim_fades_then_the_worker_has_nothing_to_draw() {
     assert!(!worker.step(1.0, start + Duration::from_secs(1)));
     assert_eq!(constants(&worker.pose(), &worker.look, SIZE), wanted);
 
-    worker.take(Message::Rim(Some([0, 255, 0]), false));
+    worker.take(Message::Rim(Some([0, 255, 0]), false), now);
     assert!(worker.rim.fade.is_some());
-    worker.take(Message::Rim(Some([0, 255, 0]), true));
+    worker.take(Message::Rim(Some([0, 255, 0]), true), now);
     assert!(worker.rim.fade.is_none());
     assert_eq!(worker.pose().rim, [0.0, 1.0, 0.0, 0.5]);
 
-    worker.take(Message::Rim(None, false));
-    worker.take(Message::Shown(false, false));
+    worker.take(Message::Rim(None, false), now);
+    worker.take(Message::Shown(false, false), now);
     assert!(worker.rim.fade.is_none());
     assert_eq!(worker.pose().rim, [0.0; 4]);
 }
@@ -542,12 +549,12 @@ fn only_a_different_picture_counts_as_changed() {
     let mut picture = stripes();
     bench.put(&picture);
     bench.drawing.take_picture();
-    assert!(!bench.drawing.has_changed(full_rect(SIZE)).unwrap());
+    assert!(!bench.has_changed(full_rect(SIZE)));
     bench.put(&picture);
-    assert!(!bench.drawing.has_changed(full_rect(SIZE)).unwrap());
+    assert!(!bench.has_changed(full_rect(SIZE)));
     picture[(200 * SIZE.0 + 300) as usize] = [255; 4];
     bench.put(&picture);
-    assert!(bench.drawing.has_changed(full_rect(SIZE)).unwrap());
+    assert!(bench.has_changed(full_rect(SIZE)));
 }
 
 #[test]
@@ -622,8 +629,9 @@ fn only_an_empty_pool_means_no_new_frame() {
 #[test]
 fn with_reduced_motion_the_first_picture_clears_the_fog_at_once() {
     let (mut glass, _messages) = worker(SIZE, SCALE);
+    let now = Instant::now();
     glass.has_picture = false;
-    glass.take(Message::Shown(true, true));
+    glass.take(Message::Shown(true, true), now);
     assert_eq!(glass.fog.at, 1.0);
     glass.clear_fog();
     assert_eq!(glass.fog.at, 0.0);
@@ -639,7 +647,7 @@ fn a_change_away_from_the_glass_is_no_news() {
     bench.drawing.take_picture();
     picture[(300 * SIZE.0 + 344) as usize] = [255; 4];
     bench.put(&picture);
-    assert!(!bench.drawing.has_changed(area).unwrap());
+    assert!(!bench.has_changed(area));
     assert_eq!(
         FrameNews::of(
             &RECT {
@@ -665,7 +673,7 @@ fn a_change_under_the_rim_is_news() {
     // Outside the pill, where the bent rim can still see it.
     picture[(39 * SIZE.0 + 172) as usize] = [255; 4];
     bench.put(&picture);
-    assert!(bench.drawing.has_changed(area).unwrap());
+    assert!(bench.has_changed(area));
     assert_eq!(
         FrameNews::of(
             &RECT {
@@ -698,11 +706,11 @@ fn a_change_missed_while_small_shows_when_it_opens() {
     }
     // The latest desktop is copied even when nothing under the small pill changed.
     bench.put(&picture);
-    assert!(!bench.drawing.has_changed(small).unwrap());
-    assert!(bench.drawing.has_changed(open).unwrap());
+    assert!(!bench.has_changed(small));
+    assert!(bench.has_changed(open));
     // The screen is still now: no new frame arrives as the island opens.
     bench.drawing.refresh_picture(false, Some(small), open);
-    assert!(!bench.drawing.has_changed(open).unwrap());
+    assert!(!bench.has_changed(open));
     let latest = bench.draw_current(&open_pose, &bare());
     assert!(brightness(at(&latest, 344, 275)) > brightness(at(&dark, 344, 275)) + 0.1);
 }
@@ -848,18 +856,19 @@ fn the_glass_is_wide_enough_once_the_text_shows() {
 #[test]
 fn a_notch_called_back_before_it_goes_up_turns_round() {
     let (mut glass, _messages) = worker(SIZE, SCALE);
+    let now = Instant::now();
     let notch = Rounded {
         top: -44.0,
         height: 299.0,
         ..OPEN
     };
-    glass.take(Message::Shown(true, true));
-    glass.take(Message::Pill(notch, None));
-    glass.take(Message::Shown(false, false));
-    glass.step(0.02, Instant::now());
+    glass.take(Message::Shown(true, true), now);
+    glass.take(Message::Pill(notch, None), now);
+    glass.take(Message::Shown(false, false), now);
+    glass.step(0.02, now + Duration::from_millis(20));
     let left = glass.pill.now();
     assert!(left.top < 0.0);
-    glass.take(Message::Shown(true, false));
+    glass.take(Message::Shown(true, false), now);
     assert_eq!(glass.pill.now(), left);
     assert_eq!(glass.stage, Stage::Set);
 }
@@ -945,11 +954,12 @@ fn without_a_picture_the_glass_is_black_and_nothing_shows_through() {
 #[test]
 fn with_reduced_motion_it_is_just_there() {
     let (mut glass, _messages) = worker(SIZE, SCALE);
-    glass.take(Message::Shown(true, true));
-    glass.take(Message::Pill(COMPACT, None));
-    assert!(!glass.step(0.016, Instant::now()));
+    let now = Instant::now();
+    glass.take(Message::Shown(true, true), now);
+    glass.take(Message::Pill(COMPACT, None), now);
+    assert!(!glass.step(0.016, now));
     assert_eq!(glass.pose().pill, COMPACT);
-    glass.take(Message::Shown(false, true));
+    glass.take(Message::Shown(false, true), now);
     assert!(!glass.shown && glass.plain);
 }
 

@@ -2,6 +2,7 @@
 //! behaviour can be unit tested with a fake clock.
 
 pub mod activity;
+pub mod agents;
 pub mod airpods;
 pub mod artwork_color;
 pub mod backup;
@@ -32,6 +33,7 @@ pub mod notifications;
 pub mod presentation;
 pub mod qr;
 pub mod quick_controls;
+pub mod receive;
 pub mod schedule;
 pub mod scheduler;
 pub mod settings;

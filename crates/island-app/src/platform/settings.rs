@@ -68,6 +68,14 @@ fn initial_config_template(lang: island_core::settings::Language) -> String {
         (
             tf(
                 lang,
+                "# Show Claude and Codex sessions on this computer: on or off.\n",
+                "# Bu bilgisayardaki Claude ve Codex oturumlar\u{131}n\u{131} g\u{f6}ster: on veya off.\n",
+            ),
+            "# claude_sessions = \"off\"\n# codex_sessions = \"off\"\n",
+        ),
+        (
+            tf(
+                lang,
                 "# Shape: island floats below the top edge. notch attaches to the top edge.\n\
              # You can also change this in the tray menu.\n",
                 "# G\u{f6}r\u{fc}n\u{fc}m: island, \u{fc}st kenardan ayr\u{131} durur. notch, \u{fc}st kenara yap\u{131}\u{15f}\u{131}kt\u{131}r. Tepsi\n\

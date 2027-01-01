@@ -1756,10 +1756,15 @@ impl Canvas<'_> {
                     height: height * self.scale,
                     ..label
                 };
+                let (title, detail_bounds) = if matches!(control.action, Action::AgentSessions(_)) {
+                    (line(2.0, 26.0), line(28.0, 23.0))
+                } else {
+                    (line(4.0, 20.0), line(22.0, 17.0))
+                };
                 painting
                     .colored
-                    .push(text(line(4.0, 20.0), 13.5, false, strength, Align::Leading));
-                let (mut below, rgb) = text(line(22.0, 17.0), 12.0, false, 0.65, Align::Leading);
+                    .push(text(title, 13.5, false, strength, Align::Leading));
+                let (mut below, rgb) = text(detail_bounds, 12.0, false, 0.65, Align::Leading);
                 below.text = detail;
                 painting.colored.push((below, rgb));
                 self.switch(painting, bounds, on, strength);
@@ -2838,6 +2843,11 @@ mod screenshot_tests {
             wave_shape: WaveShape::FluidWave,
             wave_pattern: WavePattern::Drift,
             airpods_ear_pause: true,
+            agent_sessions: (false, false),
+            agent_health: (
+                crate::sources::agents::SourceHealth::Off,
+                crate::sources::agents::SourceHealth::Off,
+            ),
             reduced_motion: false,
             visible_idle: false,
             quick_timeout: 8,
@@ -2930,6 +2940,11 @@ mod screenshot_tests {
             wave_shape: WaveShape::FluidWave,
             wave_pattern: WavePattern::Drift,
             airpods_ear_pause: true,
+            agent_sessions: (false, false),
+            agent_health: (
+                crate::sources::agents::SourceHealth::Off,
+                crate::sources::agents::SourceHealth::Off,
+            ),
             reduced_motion: false,
             visible_idle: false,
             suppress_native_osd: false,
@@ -2957,6 +2972,56 @@ mod screenshot_tests {
             config_status: None,
             update_check: true,
             update: island_core::update::UpdateStatus::Idle,
+        }
+    }
+
+    #[test]
+    fn agent_rows_fit_the_largest_settings_text_when_scrolled() {
+        use crate::sources::agents::SourceHealth;
+        use island_core::settings::Language;
+
+        let mut state = music_state();
+        state.page = Page::Activities;
+        state.agent_sessions = (true, true);
+        state.agent_health = (SourceHealth::Unreadable, SourceHealth::Unreadable);
+        let palette = ThemePalette::dark();
+        let canvas = Canvas {
+            scale: 1.0,
+            palette: &palette,
+        };
+        let max_scale = accessibility::SETTINGS_MAX_TEXT_SCALE;
+        for language in [Language::English, Language::Turkish] {
+            state.language = language;
+            let view = view_scrolled(&state, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, f32::MAX);
+            let mut switches = 0;
+            for row in view
+                .controls
+                .iter()
+                .filter(|row| matches!(row.action, Action::AgentSessions(_)))
+            {
+                switches += 1;
+                assert!(row.bounds.y >= view.body.area.y);
+                assert!(
+                    row.bounds.y + row.bounds.height <= view.body.area.y + view.body.area.height
+                );
+                let mut body = Painting::default();
+                canvas.control(&mut body, row, false);
+                let [(title, _), (detail, _)] = body.colored.as_slice() else {
+                    panic!("expected a title and a state line");
+                };
+                assert!(title.size * max_scale <= title.bounds.height);
+                assert!(detail.size * max_scale <= detail.bounds.height);
+                assert!(title.bounds.y + title.bounds.height <= detail.bounds.y);
+                assert!(detail.bounds.y + detail.bounds.height <= row.bounds.y + row.bounds.height);
+            }
+            assert_eq!(switches, 2);
+            let hint = view
+                .labels
+                .iter()
+                .find(|label| label.text.contains('\n'))
+                .unwrap();
+            assert!(hint.text.lines().count() as f32 * hint.size * max_scale <= hint.bounds.height);
+            assert!(hint.bounds.y + hint.bounds.height <= view.body.area.y + view.body.area.height);
         }
     }
 

@@ -26,6 +26,7 @@ pub const PAGE_HEADERS: [(&str, &str); 3] = [
 pub enum Method {
     Get,
     Head,
+    Post,
     Other,
 }
 
@@ -45,6 +46,7 @@ pub fn parse_request(head: &str) -> Option<Request> {
     let method = match first.next()? {
         "GET" => Method::Get,
         "HEAD" => Method::Head,
+        "POST" => Method::Post,
         _ => Method::Other,
     };
     let path = first.next()?.to_owned();
@@ -295,7 +297,7 @@ pub fn gone_page(name: &str, lang: Language) -> String {
     html_page(title, &body, lang)
 }
 
-fn html_page(title: &str, body: &str, lang: Language) -> String {
+pub(crate) fn html_page(title: &str, body: &str, lang: Language) -> String {
     let language = lang.setting();
     format!(
         "<!doctype html><html lang=\"{language}\"><head><meta charset=\"utf-8\">\
@@ -319,12 +321,17 @@ a{{background:#2fbf71;color:#04170c;font-weight:600;text-decoration:none;padding
 pub fn response_head(status: u16, headers: &[(&str, String)]) -> String {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         206 => "Partial Content",
+        303 => "See Other",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         410 => "Gone",
+        413 => "Content Too Large",
         416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let mut head = format!("HTTP/1.1 {status} {reason}\r\n");

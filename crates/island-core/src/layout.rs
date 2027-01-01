@@ -497,6 +497,45 @@ pub fn on_home_shortcut(x: f32, y: f32) -> bool {
         && (y - HOME_SHORTCUT_Y).abs() <= HOME_SHORTCUT_SIZE / 2.0
 }
 
+/// Rows in the open agent session list, with space between click targets.
+pub const AGENT_ROW_HEIGHT: f32 = 32.0;
+pub const AGENT_ROW_LIMIT: usize = 4;
+pub const AGENT_MORE_HEIGHT: f32 = 18.0;
+const AGENT_ROW_GAP: f32 = 2.0;
+const AGENT_ROW_LEFT: f32 = 18.0;
+const AGENT_ROW_RIGHT: f32 = 340.0;
+
+fn agent_block(rows: usize, more: bool) -> (f32, f32) {
+    let rows = rows.min(AGENT_ROW_LIMIT);
+    let height = rows as f32 * AGENT_ROW_HEIGHT + rows.saturating_sub(1) as f32 * AGENT_ROW_GAP;
+    let footer = if more { AGENT_MORE_HEIGHT } else { 0.0 };
+    ((Pill::EXPANDED.height - height - footer) / 2.0, height)
+}
+
+pub fn agent_row_rect(index: usize, rows: usize, more: bool) -> crate::geometry::Rect {
+    let (top, _) = agent_block(rows, more);
+    crate::geometry::Rect {
+        x: AGENT_ROW_LEFT,
+        y: top + index as f32 * (AGENT_ROW_HEIGHT + AGENT_ROW_GAP),
+        width: AGENT_ROW_RIGHT - AGENT_ROW_LEFT,
+        height: AGENT_ROW_HEIGHT,
+    }
+}
+
+pub fn agent_row_at(x: f32, y: f32, rows: usize, more: bool) -> Option<usize> {
+    (0..rows.min(AGENT_ROW_LIMIT)).find(|&index| agent_row_rect(index, rows, more).contains(x, y))
+}
+
+pub fn agent_more_rect(rows: usize) -> crate::geometry::Rect {
+    let (top, height) = agent_block(rows, true);
+    crate::geometry::Rect {
+        x: 100.0,
+        y: top + height,
+        width: Pill::EXPANDED.width - 200.0,
+        height: AGENT_MORE_HEIGHT,
+    }
+}
+
 /// The settings button in the home view, on the row of the mode tabs.
 pub const SETTINGS_SHORTCUT_X: f32 = HOME_SHORTCUT_X;
 pub const SETTINGS_SHORTCUT_Y: f32 = MODE_TAB_Y;
@@ -795,6 +834,69 @@ impl Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_row_is_found_and_the_gaps_are_not() {
+        assert_eq!(agent_row_at(100.0, 85.0, 0, false), None);
+        assert_eq!(agent_row_at(f32::NAN, 85.0, 4, true), None);
+        for rows in 1..=4 {
+            for more in [false, true] {
+                let first = agent_row_rect(0, rows, more);
+                let last = agent_row_rect(rows - 1, rows, more);
+                let end = last.y + last.height + if more { 18.0 } else { 0.0 };
+                assert_eq!(first.y + end, Pill::EXPANDED.height);
+                assert_eq!(agent_row_at(100.0, first.y - 0.5, rows, more), None);
+                assert_eq!(agent_row_at(100.0, last.y + last.height, rows, more), None);
+                for index in 0..rows {
+                    let rect = agent_row_rect(index, rows, more);
+                    let middle = rect.y + rect.height / 2.0;
+                    assert_eq!(rect.x, 18.0);
+                    assert_eq!(rect.height, 32.0);
+                    assert_eq!(agent_row_at(rect.x, middle, rows, more), Some(index));
+                    assert_eq!(agent_row_at(rect.x - 0.5, middle, rows, more), None);
+                    assert_eq!(agent_row_at(rect.x + rect.width, middle, rows, more), None);
+                    if index + 1 < rows {
+                        let next = agent_row_rect(index + 1, rows, more);
+                        let gap = (rect.y + rect.height + next.y) / 2.0;
+                        assert_eq!(agent_row_at(100.0, gap, rows, more), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_rows_and_the_line_fit_the_pill() {
+        let Pill {
+            width,
+            height,
+            radius,
+        } = Pill::EXPANDED;
+        let inside = |x: f32, y: f32| {
+            let dx = x - x.clamp(radius, width - radius);
+            let dy = y - y.clamp(radius, height - radius);
+            dx * dx + dy * dy <= radius * radius
+        };
+        for index in 0..4 {
+            let row = agent_row_rect(index, 4, true);
+            assert!(row.x + row.width <= 340.0);
+            for x in [row.x, row.x + row.width] {
+                for y in [row.y, row.y + row.height] {
+                    assert!(inside(x, y));
+                }
+            }
+        }
+        let last = agent_row_rect(3, 4, true);
+        let more = agent_more_rect(4);
+        assert_eq!(more.y, last.y + last.height);
+        assert_eq!(more.height, 18.0);
+        assert_eq!(more.x + more.width / 2.0, width / 2.0);
+        for x in [more.x, more.x + more.width] {
+            for y in [more.y, more.y + more.height] {
+                assert!(inside(x, y));
+            }
+        }
+    }
 
     #[test]
     fn context_chips_are_bounded_and_never_overlap() {

@@ -96,6 +96,8 @@ const REOPEN_EVERY: Duration = Duration::from_millis(200);
 const STILL_FRAME: Duration = Duration::from_millis(15);
 const FRAME_WAIT_MS: u32 = 16;
 const NUDGE_EVERY: Duration = Duration::from_millis(25);
+/// How long the graphics card may take to compare two pictures.
+const ANSWER_WITHIN: Duration = Duration::from_millis(50);
 const LIGHT_RISE: f32 = 26.0;
 const LIGHT_FADE: f32 = 7.0;
 const RIM_FADE: Duration = Duration::from_millis(300);
@@ -776,6 +778,11 @@ impl Drawing {
     /// The island's own frames reach the screen too, and count as news there: if
     /// they made the glass draw again, it would never come to rest.
     fn has_changed(&self, area: RECT) -> Result<bool> {
+        self.has_changed_within(area, ANSWER_WITHIN)
+    }
+
+    /// With no answer after `patience` it counts as changed.
+    fn has_changed_within(&self, area: RECT, patience: Duration) -> Result<bool> {
         if area.left >= area.right || area.top >= area.bottom {
             return Ok(false);
         }
@@ -789,7 +796,7 @@ impl Drawing {
                 if let Some(changed) = self.answer() {
                     return Ok(changed);
                 }
-                if start.elapsed() > Duration::from_millis(50) {
+                if start.elapsed() > patience {
                     return Ok(true);
                 }
                 std::thread::sleep(Duration::from_micros(200));
@@ -1388,7 +1395,7 @@ impl Worker {
         HWND(self.hwnd as *mut _)
     }
 
-    fn take(&mut self, message: Message) {
+    fn take(&mut self, message: Message, now: Instant) {
         match message {
             Message::Pill(to, springs) => {
                 self.goal = to;
@@ -1417,7 +1424,7 @@ impl Worker {
                 }
                 self.shown = shown;
                 self.plain = plain;
-                self.since = Instant::now();
+                self.since = now;
                 self.announce = shown;
                 if shown {
                     self.read_limit = ReadLimit::new(self.since);
@@ -1433,7 +1440,7 @@ impl Worker {
                 }
             }
             Message::Rim(color, instant) => {
-                self.rim.set(color, instant || !self.shown, Instant::now());
+                self.rim.set(color, instant || !self.shown, now);
             }
             Message::Cheer => {
                 self.gel.speed = -1.3;
@@ -1509,8 +1516,8 @@ impl Worker {
     }
 
     /// Goes on to the next stage when it is time.
-    fn advance(&mut self) {
-        let age = self.since.elapsed();
+    fn advance(&mut self, now: Instant) {
+        let age = now.saturating_duration_since(self.since);
         match self.stage {
             Stage::Falling if age >= SPREAD_AFTER => {
                 self.stage = Stage::Set;
@@ -1538,7 +1545,7 @@ impl Worker {
 
     /// Returns whether anything of the glass moves.
     fn step(&mut self, seconds: f32, now: Instant) -> bool {
-        self.advance();
+        self.advance(now);
         (self.gel.rate, self.gel.damping) = (17.0, 0.42);
         let gel = self.gel.at != 0.0 || self.gel.speed != 0.0;
         if gel {
@@ -1798,13 +1805,13 @@ impl Worker {
                     let Ok(message) = self.messages.recv() else {
                         return Ok(());
                     };
-                    self.take(message);
+                    self.take(message, Instant::now());
                 }
                 last = Instant::now();
             }
             loop {
                 match self.messages.try_recv() {
-                    Ok(message) => self.take(message),
+                    Ok(message) => self.take(message, Instant::now()),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Ok(()),
                 }

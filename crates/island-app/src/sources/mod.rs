@@ -1,3 +1,5 @@
+pub mod agent_watch;
+pub mod agents;
 pub mod airpods;
 pub mod audio;
 pub mod bluetooth;
@@ -19,6 +21,7 @@ pub mod power;
 pub mod privacy;
 pub mod quick_brightness;
 pub mod quick_radios;
+pub mod receiving;
 mod registry;
 pub mod screenshots;
 pub mod sharing;

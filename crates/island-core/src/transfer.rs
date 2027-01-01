@@ -8,6 +8,7 @@ use crate::activity::{Activity, Bubble, Icon, Kind, Millis};
 use crate::files::format_size;
 use crate::layout::ProgressStyle;
 use crate::qr::QrMatrix;
+use crate::receive;
 use crate::settings::Language;
 
 /// How long the code waits to be scanned, and waits again after a download
@@ -47,6 +48,7 @@ pub enum Direct {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transfer {
     pub lang: Language,
+    pub receive: Option<receive::Status>,
     /// The file's name, or how many there are, for the compact pill.
     pub name: String,
     /// Name and size, for the open view.
@@ -87,6 +89,7 @@ pub enum Shown {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransferView {
     pub code: Arc<QrMatrix>,
+    pub receive: Option<receive::Status>,
     pub summary: String,
     pub network: String,
     pub warning: Option<String>,
@@ -136,18 +139,33 @@ impl Transfer {
             matches!(self.stage, Stage::Waiting { .. }) && self.direct.is_none() && !self.offline;
         let view = TransferView {
             code: self.code.clone(),
+            receive: self.receive,
             summary: self.summary.clone(),
             network: self.network.clone(),
             warning: self.warning.clone(),
             shown: shown.clone(),
-            finished: (0 < self.finished && self.finished < self.count).then(|| {
-                format!(
-                    "{}/{} {}",
-                    self.finished,
-                    self.count,
-                    tf(self.lang, "sent", "g\u{f6}nderildi")
-                )
-            }),
+            finished: if self.receive.is_some() {
+                (self.finished > 0).then(|| {
+                    if self.finished == 1 {
+                        tf(self.lang, "1 file received", "1 dosya alındı").into()
+                    } else {
+                        format!(
+                            "{} {}",
+                            self.finished,
+                            tf(self.lang, "files received", "dosya alındı")
+                        )
+                    }
+                })
+            } else {
+                (0 < self.finished && self.finished < self.count).then(|| {
+                    format!(
+                        "{}/{} {}",
+                        self.finished,
+                        self.count,
+                        tf(self.lang, "sent", "g\u{f6}nderildi")
+                    )
+                })
+            },
             style,
             direct: self.direct.clone(),
             offline: self.offline,
@@ -199,7 +217,12 @@ impl Transfer {
         Activity {
             leading,
             trailing,
-            title: t("Send to phone", "Telefona gönder").into(),
+            title: if self.receive.is_some() {
+                receive::title(self.lang)
+            } else {
+                t("Send to phone", "Telefona gönder")
+            }
+            .into(),
             detail: self.summary.clone(),
             icon: Some(icon),
             badge: Some(badge),
@@ -212,6 +235,7 @@ impl Transfer {
     /// When the screen has to change next without anything else happening.
     pub fn next_moment(&self, now: Millis, counting_down: bool) -> Option<Millis> {
         match self.stage {
+            Stage::Waiting { until } if self.receive.is_some() && until <= now => None,
             // The suggestion only changes the open view, which counts down anyway.
             Stage::Waiting { until } if counting_down => {
                 let into_second = until.saturating_sub(now) % 1000;
@@ -232,6 +256,7 @@ mod tests {
     pub fn transfer(stage: Stage) -> Transfer {
         Transfer {
             lang: Language::Turkish,
+            receive: None,
             name: "tatil.jpg".into(),
             summary: "tatil.jpg · 2,0 MB".into(),
             total: 2 * 1024 * 1024,
