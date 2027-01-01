@@ -139,7 +139,7 @@ impl CodexLog {
                     hidden: payload.originator.as_deref() == Some("codex_exec")
                         || payload.source.is_some_and(|source| source.is_object()),
                     desktop: payload.originator.as_deref() == Some("Codex Desktop"),
-                    project: last_folder(&payload.cwd),
+                    project: project(&payload.cwd),
                     id: payload.id,
                 });
             }
@@ -158,6 +158,22 @@ impl CodexLog {
             }
             _ => {}
         }
+    }
+}
+
+/// A session without a project gets a folder of its own, named after the first
+/// message: `Codex\2026-12-31\some-words`. That is not a project's name.
+fn project(cwd: &str) -> String {
+    let mut parts = cwd.trim_end_matches(['\\', '/']).rsplit(['\\', '/']);
+    let own_folder = parts.next().is_some()
+        && parts
+            .next()
+            .is_some_and(|day| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok())
+        && parts.next() == Some("Codex");
+    if own_folder {
+        String::new()
+    } else {
+        last_folder(cwd)
     }
 }
 
@@ -194,6 +210,20 @@ mod tests {
     use crate::agents::{AgentApp, AgentLink, AgentRecord, AgentState, Parsed};
 
     const STARTED_AT: u64 = 1_798_655_334_487;
+
+    #[test]
+    fn a_session_without_a_project_has_no_project_name() {
+        for (cwd, expected) in [
+            (r"C:\Users\x\Documents\Codex\2026-12-31\some-words", ""),
+            ("/home/x/Codex/2026-12-31/some-words/", ""),
+            (r"C:\work\2026-12-31\some-words", "some-words"),
+            (r"C:\work\Codex\notes\some-words", "some-words"),
+            (r"C:\work\Codex\2026-12-31", "2026-12-31"),
+            (r"C:\work\demo", "demo"),
+        ] {
+            assert_eq!(project(cwd), expected, "{cwd}");
+        }
+    }
 
     fn meta(originator: &str, source: &str) -> String {
         format!(

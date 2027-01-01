@@ -33,6 +33,7 @@ pub fn parse_claude(text: &str) -> Parsed<ClaudeEntry> {
     };
     let state = match record.status.as_deref() {
         Some("busy") => AgentState::Working,
+        Some("waiting") => AgentState::Waiting,
         Some("idle") => AgentState::Ready,
         _ => return Parsed::Ignored,
     };
@@ -99,6 +100,13 @@ mod tests {
         let idle = entry(&text("idle", "claude-desktop", "/home/x/demo/"));
         assert_eq!(idle.record.state, AgentState::Ready);
         assert_eq!(idle.record.project, "demo");
+    }
+
+    #[test]
+    fn claude_waiting_needs_the_user() {
+        let waiting = text("waiting", "claude-desktop", "/w")
+            .replace(r#""extra":"#, r#""waitingFor":"a permission","extra":"#);
+        assert_eq!(entry(&waiting).record.state, AgentState::Waiting);
     }
 
     #[test]

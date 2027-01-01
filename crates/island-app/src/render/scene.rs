@@ -3278,6 +3278,16 @@ fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas, text_scale: f32)
                 fill: with_alpha(VIVID_AMBER.map(|channel| f32::from(channel) / 255.0), 1.0),
                 border: None,
             }),
+            // A ring, so that it differs from a working session without colour.
+            AgentState::Waiting => painting.shapes.push(ShapeRun {
+                bounds: canvas.centered_bounds(mark_x, middle, 5.0),
+                radius: 5.0 * canvas.scale,
+                fill: [0.0; 4],
+                border: Some((
+                    with_alpha(VIVID_AMBER.map(|channel| f32::from(channel) / 255.0), 1.0),
+                    2.0 * canvas.scale,
+                )),
+            }),
             AgentState::Ready => painting.texts.push(canvas.icon(
                 glyph(Icon::Check),
                 canvas.centered_bounds(mark_x, middle, 7.0),
@@ -3320,9 +3330,14 @@ fn expanded_agents<'a>(agents: &'a AgentScene, canvas: &Canvas, text_scale: f32)
             ));
         }
         if !row.name.is_empty() {
+            let start = if row.project.is_empty() {
+                project_left
+            } else {
+                name_left
+            };
             painting.texts.push(label(
                 &row.name,
-                name_left,
+                start,
                 name_right,
                 false,
                 0.7,
@@ -4995,6 +5010,10 @@ mod tests {
         let mut island = island_core::Island::default();
         island.set_agents(
             Some(AgentsView {
+                waiting: rows
+                    .iter()
+                    .filter(|row| row.state == AgentState::Waiting)
+                    .count(),
                 working: rows
                     .iter()
                     .filter(|row| row.state == AgentState::Working)
@@ -5035,8 +5054,13 @@ mod tests {
         for text_scale in [1.0, 1.15, 1.35] {
             painter.set_text_scale(text_scale);
             for labels in [
-                ["23 h 59 min", "365 d 23 h", "ready"],
-                ["23 sa 59 dk", "365 g 23 sa", "yan\u{131}t haz\u{131}r"],
+                ["23 h 59 min", "365 d 23 h", "ready", "needs you"],
+                [
+                    "23 sa 59 dk",
+                    "365 g 23 sa",
+                    "yan\u{131}t haz\u{131}r",
+                    "seni bekliyor",
+                ],
             ] {
                 let rows = vec![agent_row(Claude, Working, 0, "Garden", "Seeds"); labels.len()];
                 let mut scene = agent_scene(&agent_frame(rows, 0), 0);
@@ -5125,6 +5149,36 @@ mod tests {
             bounds("Seeds").x + bounds("Seeds").width
         );
         assert!(wide.width > bounds("Garden").width);
+    }
+
+    #[test]
+    fn a_row_without_a_project_starts_with_the_name() {
+        use island_core::agents::{AgentApp::Codex, AgentState::Waiting};
+        let rows = vec![
+            agent_row(Codex, Waiting, 0, "Garden", "Seeds"),
+            agent_row(Codex, Waiting, 0, "", "Orchard"),
+        ];
+        let scene = agent_scene(&agent_frame(rows, 0), 60_000);
+        let painting = scene.painting(Pill::EXPANDED, 1.0, 42.0, false, Material::Black);
+        let bounds = |value| {
+            painting
+                .texts
+                .iter()
+                .find(|run| run.text == value)
+                .unwrap()
+                .bounds
+        };
+        assert_eq!(bounds("Orchard").x, bounds("Garden").x);
+        let right = |b: Bounds| b.x + b.width;
+        assert_eq!(right(bounds("Orchard")), right(bounds("Seeds")));
+        assert_eq!(
+            painting
+                .shapes
+                .iter()
+                .filter(|s| s.border.is_some())
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -5911,6 +5965,12 @@ mod tests {
                     t("References", "Kaynak\u{e7}a"),
                 ),
             ];
+            let mut asking = rows.clone();
+            asking[0].state = Waiting;
+            asking[1].project.clear();
+            let asking = agent_frame(asking, 0);
+            let mut asking_compact = asking.clone();
+            asking_compact.presentation = Presentation::Compact;
             let open = agent_frame(rows.clone(), 0);
             let mut compact = open.clone();
             compact.presentation = Presentation::Compact;
@@ -5949,6 +6009,13 @@ mod tests {
                 ("compact", agent_scene(&compact, now), Pill::COMPACT, None),
                 ("music", music, Pill::COMPACT, Some(&bubble)),
                 ("open", agent_scene(&open, now), Pill::EXPANDED, None),
+                ("asking", agent_scene(&asking, now), Pill::EXPANDED, None),
+                (
+                    "asking-compact",
+                    agent_scene(&asking_compact, now),
+                    Pill::COMPACT,
+                    None,
+                ),
                 (
                     "more",
                     agent_scene(&agent_frame(rows, 2), now),

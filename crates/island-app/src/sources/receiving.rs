@@ -154,7 +154,7 @@ fn serve(stream: &mut TcpStream, session: &Session, language: Language) -> io::R
         ),
         _ => {
             let mut headers = http::PAGE_HEADERS;
-            headers[0].1 = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+            headers[0].1 = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src blob:; form-action 'self'; frame-ancestors 'none'";
             let mut headers = headers.to_vec();
             if reply == Reply::Pending {
                 headers.push(("Refresh", "2"));
@@ -378,7 +378,7 @@ mod tests {
         };
         let path = format!("/{invitation}");
         let page = |method, path| request(method, path, "Content-Length: 0\r\n", b"");
-        assert!(page("GET", &path).contains("Request connection"));
+        assert!(page("GET", &path).contains("Send to your computer"));
         assert_eq!(server.snapshot().status, Status::Waiting);
         let redirect = page("POST", &path);
         assert!(redirect.starts_with("HTTP/1.1 303"));
@@ -388,14 +388,14 @@ mod tests {
             .unwrap();
         let upload = private.replace("/status", "/upload");
         let script = private.replace("/status", "/receive.js");
-        assert!(page("GET", private).contains("Approve the connection"));
+        assert!(page("GET", private).contains("Approve on your computer"));
         let meta = "Content-Length: 4\r\nX-Islora-Filename: Photo.jpg\r\n";
         assert!(request("POST", &upload, meta, b"test").starts_with("HTTP/1.1 404"));
         assert_eq!(server.snapshot().status, Status::Pending);
         server.approve();
-        assert!(page("GET", private).contains("accept=\"image/*\" multiple"));
+        assert!(page("GET", private).contains("accept=\"image/*,video/*\" multiple"));
         assert!(page("GET", &script).contains("XMLHttpRequest"));
-        assert!(page("POST", &path).contains("already in use"));
+        assert!(page("POST", &path).contains("Already in use"));
         assert!(page("POST", "/upload").starts_with("HTTP/1.1 404"));
 
         let response = request("POST", &upload, meta, &[0, 255, 4, 8]);

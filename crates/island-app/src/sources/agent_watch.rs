@@ -912,8 +912,9 @@ mod tests {
             fs::write(&record, own_record("idle", at)).unwrap();
             at += 1;
             match updates.recv_timeout(Duration::from_millis(100)) {
-                Ok(next) => break next,
-                Err(_) => assert!(start.elapsed() < TIMEOUT, "expected an update meanwhile"),
+                Ok(next) if next.records[0].state == AgentState::Ready => break next,
+                // The first state can be told twice.
+                _ => assert!(start.elapsed() < TIMEOUT, "expected an update meanwhile"),
             }
         };
         state(&next, AgentState::Ready);

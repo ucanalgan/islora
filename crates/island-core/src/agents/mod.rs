@@ -7,7 +7,7 @@ mod board;
 mod claude;
 mod codex;
 
-pub use board::{AgentBoard, AgentRow, AgentsView, ReadyNotice};
+pub use board::{AgentBoard, AgentNotice, AgentRow, AgentsView};
 pub use claude::{ClaudeEntry, parse_claude};
 pub use codex::{CodexLog, CodexNames};
 
@@ -30,6 +30,8 @@ impl AgentApp {
 pub enum AgentState {
     /// A turn is running.
     Working,
+    /// A turn is held up until the user answers, for example a permission.
+    Waiting,
     /// The turn is over and the session waits for its user.
     Ready,
 }
@@ -85,8 +87,10 @@ fn ready() -> &'static str {
 }
 
 pub fn state_text(row: &AgentRow, now: Millis) -> String {
-    if row.state == AgentState::Ready {
-        return ready().to_owned();
+    match row.state {
+        AgentState::Ready => return ready().to_owned(),
+        AgentState::Waiting => return t("needs you", "seni bekliyor").to_owned(),
+        AgentState::Working => {}
     }
     let minutes = row.elapsed(now) / MINUTE;
     let min = t("min", "dk");
@@ -122,6 +126,7 @@ pub fn more_text(count: usize) -> String {
 pub fn spoken(row: &AgentRow, now: Millis) -> String {
     let state = match (row.state, row.elapsed(now) / MINUTE) {
         (AgentState::Ready, _) => ready().to_owned(),
+        (AgentState::Waiting, _) => t("waiting for you", "seni bekliyor").to_owned(),
         (AgentState::Working, 0) => t("just started", "\u{15f}imdi ba\u{15f}lad\u{131}").to_owned(),
         (AgentState::Working, minutes) => spoken_working(minutes),
     };
@@ -256,6 +261,23 @@ mod tests {
             row.project.clear();
             row.app = AgentApp::Codex;
             assert_eq!(spoken(&row, 240_000), format!("Codex, {ready}"));
+        }
+    }
+
+    #[test]
+    fn a_waiting_row_says_so_instead_of_a_time() {
+        let mut row = row();
+        row.state = AgentState::Waiting;
+        for (lang, short, long) in [
+            (Language::English, "needs you", "waiting for you"),
+            (Language::Turkish, "seni bekliyor", "seni bekliyor"),
+        ] {
+            i18n::set(lang);
+            assert_eq!(state_text(&row, 240_000), short);
+            assert_eq!(
+                spoken(&row, 240_000),
+                format!("Claude, garden, Seeds, {long}")
+            );
         }
     }
 
