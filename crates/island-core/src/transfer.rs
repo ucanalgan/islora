@@ -153,17 +153,7 @@ impl Transfer {
             warning: self.warning.clone(),
             shown: shown.clone(),
             finished: if self.receive.is_some() {
-                (self.finished > 0).then(|| {
-                    if self.finished == 1 {
-                        tf(self.lang, "1 file received", "1 dosya alındı").into()
-                    } else {
-                        format!(
-                            "{} {}",
-                            self.finished,
-                            tf(self.lang, "files received", "dosya alındı")
-                        )
-                    }
-                })
+                receive::received(self.lang, self.finished)
             } else {
                 (0 < self.finished && self.finished < self.count).then(|| {
                     format!(
