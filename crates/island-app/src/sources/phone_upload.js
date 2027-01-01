@@ -111,6 +111,23 @@ function update() {
     }
 }
 
+// Asks first whether a large file fits, rather than after sending all of it.
+const ASK_FROM = 64 * 1024 * 1024;
+
+async function refusal(item) {
+    if (item.file.size < ASK_FROM) {
+        return null;
+    }
+    const answer = await fetch("upload", {
+        method: "POST",
+        headers: {
+            "X-Islora-Filename": encodeURIComponent(item.file.name),
+            "X-Islora-Size": String(item.file.size),
+        },
+    });
+    return answer.ok ? null : { saved: false, message: await answer.text() };
+}
+
 function send(item) {
     return new Promise((resolve) => {
         const request = new XMLHttpRequest();
@@ -155,7 +172,7 @@ form.addEventListener("submit", async (event) => {
         show(item, "sending", labels.sending);
         let result;
         try {
-            result = await send(item);
+            result = await refusal(item) || await send(item);
         } catch {
             result = { saved: false, message: "" };
         }

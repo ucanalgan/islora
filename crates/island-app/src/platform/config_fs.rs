@@ -1403,6 +1403,28 @@ impl Draft {
         &self.file
     }
 
+    /// Sets room aside for `length` bytes, or fails where the disk has too little.
+    /// What is not written is free again once the file is closed.
+    pub fn reserve(&self, length: u64) -> io::Result<()> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
+        };
+        let info = FILE_ALLOCATION_INFO {
+            AllocationSize: i64::try_from(length).unwrap_or(i64::MAX),
+        };
+        // SAFETY: the draft owns the live handle and the allocation buffer is valid.
+        unsafe {
+            SetFileInformationByHandle(
+                handle(&self.file),
+                FileAllocationInfo,
+                (&info as *const FILE_ALLOCATION_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        }
+        // The Windows error itself has lost the kind, such as a full disk.
+        .map_err(|_| io::Error::last_os_error())
+    }
+
     /// After a complete write, allow publication. Drop still removes the draft
     /// if publication fails or the caller cancels it.
     pub fn prepare_upload_publish(&self) -> io::Result<()> {

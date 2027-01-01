@@ -1,12 +1,22 @@
 //! Pair one phone browser with an explicitly opened local receive session.
 
+use std::time::Duration;
+
 use crate::http::{Method, Request, html_page};
 use crate::i18n::tf;
 use crate::settings::Language;
 
-pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_SESSION_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+pub const MAX_SESSION_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 pub const MAX_FILES: usize = 200;
+
+const SLOWEST_BYTES_PER_SECOND: u64 = 1024 * 1024;
+
+/// How long one file may take in all: longer for a large one, so that slow Wi-Fi
+/// does not cut it off near its end.
+pub fn time_limit(length: u64) -> Duration {
+    Duration::from_secs(30 * 60 + length / SLOWEST_BYTES_PER_SECOND)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -217,8 +227,8 @@ fn upload_form(lang: Language) -> String {
             "too-large",
             tf(
                 lang,
-                "Too large. A file can have up to 2 GiB.",
-                "Çok büyük. Bir dosya en çok 2 GiB olabilir.",
+                "Too large. A file can have up to 20 GiB.",
+                "Çok büyük. Bir dosya en çok 20 GiB olabilir.",
             ),
         ),
         ("retry", tf(lang, "Try again", "Yeniden dene")),
@@ -237,10 +247,19 @@ fn upload_form(lang: Language) -> String {
 
 /// How much a request says will follow its head.
 pub fn content_length(head: &str) -> Option<u64> {
+    number(head, "content-length")
+}
+
+/// The size of a file the phone only asks about, before it sends a large one.
+pub fn asked_size(head: &str) -> Option<u64> {
+    number(head, "x-islora-size")
+}
+
+fn number(head: &str, name: &str) -> Option<u64> {
     head.split("\r\n")
         .skip(1)
         .filter_map(|line| line.split_once(':'))
-        .find(|(header, _)| header.eq_ignore_ascii_case("content-length"))
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
@@ -442,6 +461,27 @@ mod tests {
                 .encode_utf16()
                 .count()
                 <= 255
+        );
+    }
+
+    #[test]
+    fn a_larger_file_has_more_time_and_the_page_names_the_limit() {
+        assert_eq!(time_limit(0), Duration::from_secs(30 * 60));
+        assert!(time_limit(MAX_FILE_BYTES) > Duration::from_secs(5 * 60 * 60));
+        let limit = format!("{} GiB", MAX_FILE_BYTES >> 30);
+        for lang in [Language::English, Language::Turkish] {
+            assert!(page(lang, &Reply::Connected).unwrap().contains(&limit));
+        }
+    }
+
+    #[test]
+    fn a_question_about_a_file_is_told_from_the_file() {
+        let head = "POST /upload HTTP/1.1\r\nContent-Length: 0\r\nX-Islora-Size: 42\r\n\r\n";
+        assert_eq!(asked_size(head), Some(42));
+        assert_eq!(content_length(head), Some(0));
+        assert_eq!(
+            asked_size("POST /upload HTTP/1.1\r\nContent-Length: 42\r\n"),
+            None
         );
     }
 }

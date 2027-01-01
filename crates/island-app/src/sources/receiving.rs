@@ -23,7 +23,6 @@ use crate::platform::config_fs::{ConfigDir, Draft};
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 const BODY_POLL: Duration = Duration::from_millis(250);
 const BODY_IDLE: Duration = Duration::from_secs(10);
-const FILE_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
 const SESSION_IDLE: Duration = Duration::from_millis(WAIT_MS);
 
 pub struct Receiving {
@@ -188,7 +187,7 @@ fn let_go_of_body(stream: &mut TcpStream, session: &Session, head: &RequestHead)
         return;
     }
     let mut buffer = vec![0; 128 * 1024];
-    let deadline = Instant::now() + FILE_TIME_LIMIT;
+    let deadline = Instant::now() + receive::time_limit(remaining);
     let mut idle_until = Instant::now() + REQUEST_LIMIT;
     while remaining > 0 && !session.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
         match stream.read(&mut buffer) {
@@ -238,14 +237,23 @@ fn upload(
             ),
         );
     };
+    let asked = receive::asked_size(&head.text);
+    let size = asked.unwrap_or(length);
+    let no_room = || {
+        tf(
+            lang,
+            "There is not enough free space on the computer.",
+            "Bilgisayarda yeterli boş alan yok.",
+        )
+    };
     let deadline = {
         let mut state = session.state.lock().unwrap();
         if session.stop.load(Ordering::Relaxed) || Instant::now() >= state.deadline {
             return Ok(true);
         }
-        if length > MAX_FILE_BYTES
+        if size > MAX_FILE_BYTES
             || state.count >= MAX_FILES
-            || state.bytes + length > MAX_SESSION_BYTES
+            || state.bytes + size > MAX_SESSION_BYTES
         {
             drop(state);
             return respond(
@@ -258,8 +266,18 @@ fn upload(
                 ),
             );
         }
+        if asked.is_some() {
+            // Nothing follows a question. The place it takes is free again at once.
+            drop(state);
+            return match new_draft(session, size) {
+                Err(error) if error.kind() == io::ErrorKind::StorageFull => {
+                    respond(stream, 507, no_room())
+                }
+                _ => respond(stream, 200, ""),
+            };
+        }
         state.uploading = true;
-        state.deadline = Instant::now() + FILE_TIME_LIMIT;
+        state.deadline = Instant::now() + receive::time_limit(length);
         state.deadline
     };
     let result = store(stream, session, deadline, &head.body_prefix, length, &name);
@@ -296,6 +314,7 @@ fn upload(
                 ),
             )
         }
+        Err(error) if error.kind() == io::ErrorKind::StorageFull => respond(stream, 507, no_room()),
         Err(_) => respond(
             stream,
             500,
@@ -306,6 +325,15 @@ fn upload(
             ),
         ),
     }
+}
+
+/// A draft with room for the whole file, so that a full disk shows before the
+/// phone has sent anything rather than at the end.
+fn new_draft(session: &Session, length: u64) -> io::Result<Draft> {
+    let name = format!(".islora-{}.part", http::token(&random_bytes()?));
+    let draft = Draft::create_upload(&session.folder, &name)?;
+    draft.reserve(length)?;
+    Ok(draft)
 }
 
 fn store(
@@ -325,8 +353,7 @@ fn store(
             Ok(())
         }
     };
-    let draft_name = format!(".islora-{}.part", http::token(&random_bytes()?));
-    let mut draft = Draft::create_upload(&session.folder, &draft_name)?;
+    let mut draft = new_draft(session, length)?;
     let mut file = draft.upload_file();
     file.write_all(prefix)?;
     let mut remaining = length - prefix.len() as u64;
@@ -509,6 +536,16 @@ mod tests {
             .unwrap();
         server.approve();
         let upload = private.replace("/status", "/upload");
+        let ask = |name: &str, size: u64| {
+            let meta = format!("X-Islora-Filename: {name}\r\nX-Islora-Size: {size}\r\n");
+            send(&upload, &meta, b"").unwrap()
+        };
+        assert!(ask("film.mov", 5 * 1024 * 1024).starts_with("HTTP/1.1 200"));
+        assert!(ask("film.mov", MAX_FILE_BYTES + 1).starts_with("HTTP/1.1 413"));
+        assert!(ask("CON.mov", 1).starts_with("HTTP/1.1 400"));
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
+        assert_eq!(server.snapshot().count, 0);
+
         let body = vec![7; 8 * 1024 * 1024];
         let reply = send(&upload, "X-Islora-Filename: CON.txt\r\n", &body);
         assert!(
@@ -517,6 +554,23 @@ mod tests {
                 .is_ok_and(|reply| reply.starts_with("HTTP/1.1 400")),
             "{reply:?}"
         );
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_larger_than_the_free_space_is_refused_as_such() {
+        let folder = TempFolder(std::env::temp_dir().join(format!(
+            "islora-space-test-{}",
+            http::token(&random_bytes().unwrap())
+        )));
+        fs::create_dir(&folder.0).unwrap();
+        let dir = ConfigDir::open(&folder.0).unwrap();
+        let draft = Draft::create_upload(&dir, "a.part").unwrap();
+        draft.reserve(1024 * 1024).unwrap();
+        // More than a test computer has free, and less than NTFS allows.
+        let error = draft.reserve(12 << 40).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{error}");
+        drop(draft);
         assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
     }
 }
