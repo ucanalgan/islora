@@ -10,10 +10,9 @@ use std::time::{Duration, Instant};
 use island_core::http::{self, Method};
 use island_core::i18n::tf;
 use island_core::receive::{
-    self, MAX_FILE_BYTES, MAX_FILES, MAX_SESSION_BYTES, Pairing, Reply, Status,
+    self, CODE_WAIT_MS, MAX_FILE_BYTES, MAX_FILES, MAX_SESSION_BYTES, Pairing, Reply, Status,
 };
 use island_core::settings::Language;
-use island_core::transfer::WAIT_MS;
 
 use super::sharing::{
     Awake, RequestHead, answer, connection_waits, random_bytes, read_head_with_deadline,
@@ -24,11 +23,10 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(2);
 const BODY_POLL: Duration = Duration::from_millis(250);
 /// How long the phone may be silent in the middle of a file, as when its Wi-Fi
 /// drops. While bytes come, a file may take as long as it needs.
-const BODY_IDLE: Duration = Duration::from_secs(30);
-/// How long the code waits for a phone to be allowed.
-const CODE_WAIT: Duration = Duration::from_millis(WAIT_MS);
+const BODY_IDLE: Duration = Duration::from_secs(60);
+const CODE_WAIT: Duration = Duration::from_millis(CODE_WAIT_MS);
 /// How long an allowed phone may send nothing before a forgotten session closes.
-const QUIET_LIMIT: Duration = Duration::from_secs(30 * 60);
+const QUIET_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 pub struct Receiving {
     pub url: String,

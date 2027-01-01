@@ -1,5 +1,6 @@
 //! Pair one phone browser with an explicitly opened local receive session.
 
+use crate::activity::Millis;
 use crate::http::{Method, Request, html_page};
 use crate::i18n::tf;
 use crate::settings::Language;
@@ -7,6 +8,8 @@ use crate::settings::Language;
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 pub const MAX_SESSION_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const MAX_FILES: usize = 500;
+/// How long the code waits for a phone to be allowed.
+pub const CODE_WAIT_MS: Millis = 10 * 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {

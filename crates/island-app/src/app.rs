@@ -5629,7 +5629,7 @@ impl App {
             network: sharing::describe(&receiving.network),
             warning: None,
             stage: Stage::Waiting {
-                until: now + WAIT_MS,
+                until: now + receive::CODE_WAIT_MS,
             },
             direct: None,
             offline: false,
