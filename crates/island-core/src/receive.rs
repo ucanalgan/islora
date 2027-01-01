@@ -235,6 +235,15 @@ fn upload_form(lang: Language) -> String {
     )
 }
 
+/// How much a request says will follow its head.
+pub fn content_length(head: &str) -> Option<u64> {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(header, _)| header.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse().ok())
+}
+
 /// Only accept a single explicit body length and a percent-encoded basename.
 pub fn upload_metadata(head: &str) -> Option<(u64, String)> {
     let mut length = None;

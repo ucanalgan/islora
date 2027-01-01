@@ -2123,6 +2123,10 @@ const NOTCH_REACH: f32 = 16.0;
 const GREEN: [f32; 3] = [0.25, 0.82, 0.48];
 /// How far the send in the picture has got.
 const SENT: f32 = 0.64;
+fn sent_percent(state: &SettingsState) -> &'static str {
+    crate::i18n::tf(state.language, "64%", "%64")
+}
+
 const PILL_WIDTH: f32 = 176.0;
 const PILL_HEIGHT: f32 = 36.0;
 /// The middle of the wave in the pill.
@@ -2482,7 +2486,7 @@ fn music_marks(state: &SettingsState, task_beside: bool) -> Vec<Mark> {
 }
 
 /// The send itself in the pill, as when it comes to the front.
-fn send_marks() -> Vec<Mark> {
+fn send_marks(state: &SettingsState) -> Vec<Mark> {
     let middle = PILL_HEIGHT / 2.0;
     vec![
         Mark::Ring {
@@ -2504,7 +2508,7 @@ fn send_marks() -> Vec<Mark> {
             true,
         ),
         Mark::Text {
-            text: "%64",
+            text: sent_percent(state),
             at: Rect {
                 x: PILL_WIDTH - 44.0,
                 y: middle - 12.0,
@@ -2525,7 +2529,7 @@ fn send_marks() -> Vec<Mark> {
 fn card_marks(state: &SettingsState) -> Vec<Mark> {
     let center = CARD_HEIGHT / 2.0;
     let percent = |large: bool| Mark::Text {
-        text: "%64",
+        text: sent_percent(state),
         at: if large {
             Rect {
                 x: 4.0,
@@ -2605,12 +2609,7 @@ fn indicator_marks(state: &SettingsState) -> Vec<Mark> {
         radius,
         fill: [r, g, b, 1.0],
     };
-    let mut value = Mark::text(
-        crate::i18n::tf(state.language, "64%", "%64"),
-        layout.value,
-        15.0,
-        true,
-    );
+    let mut value = Mark::text(sent_percent(state), layout.value, 15.0, true);
     if let Mark::Text { centered, .. } = &mut value {
         *centered = true;
     }
@@ -2750,7 +2749,7 @@ fn preview_shapes(state: &SettingsState, scene_width: f32) -> Vec<Shape> {
                     pill(left + (group - PILL_WIDTH) / 2.0, music_marks(state, true)),
                     card,
                 ],
-                TaskLayout::Front => vec![pill(left, send_marks()), bubble(note), card],
+                TaskLayout::Front => vec![pill(left, send_marks(state)), bubble(note), card],
             }
         }
         _ => Vec::new(),

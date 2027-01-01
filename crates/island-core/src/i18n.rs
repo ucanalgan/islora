@@ -52,7 +52,11 @@ pub fn tf(language: Language, en: &'static str, tr: &'static str) -> &'static st
 
 /// `80%` in English and `%80` in Turkish.
 pub fn percent(value: impl std::fmt::Display) -> String {
-    match current() {
+    percent_in(current(), value)
+}
+
+pub fn percent_in(language: Language, value: impl std::fmt::Display) -> String {
+    match language {
         Language::English => format!("{value}%"),
         Language::Turkish => format!("%{value}"),
     }
