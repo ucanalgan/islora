@@ -7,6 +7,7 @@ const labels = form.dataset;
 const numbers = new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: 1 });
 // Small pictures of a few photos only: each one costs the phone memory.
 const MAX_THUMBS = 12;
+let thumbs = 0;
 const done = document.getElementById("done");
 let items = [];
 let busy = false;
@@ -62,9 +63,10 @@ function picture(file) {
     const kind = dot > 0 ? file.name.slice(dot + 1, dot + 5).toUpperCase() : "";
     const plain = element("div", "thumb", kind);
     plain.setAttribute("aria-hidden", "true");
-    if (!file.type.startsWith("image/") || list.querySelectorAll("img").length >= MAX_THUMBS) {
+    if (!file.type.startsWith("image/") || thumbs >= MAX_THUMBS) {
         return plain;
     }
+    thumbs += 1;
     const image = element("img", "thumb");
     image.alt = "";
     const address = URL.createObjectURL(file);
@@ -191,6 +193,7 @@ done.addEventListener("click", async () => {
 inputs.forEach((input) => input.addEventListener("change", () => {
     // What was sent makes room for the new choice; the rest stays.
     items.filter((item) => item.state === "done").forEach((item) => item.row.remove());
+    thumbs = list.querySelectorAll("img").length;
     items = items.filter((item) => item.state !== "done");
     [...input.files].forEach(add);
     input.value = "";

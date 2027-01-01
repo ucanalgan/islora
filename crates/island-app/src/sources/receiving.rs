@@ -405,7 +405,8 @@ fn store(
     }
     check()?;
     draft.prepare_upload_publish()?;
-    for number in 0..1_000 {
+    // Every file of a session can have the same name, and so can older ones.
+    for number in 0..2 * MAX_FILES {
         check()?;
         let candidate = if number == 0 {
             name.to_owned()
