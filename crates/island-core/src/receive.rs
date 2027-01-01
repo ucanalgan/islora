@@ -1,7 +1,6 @@
 //! Pair one phone browser with an explicitly opened local receive session.
 
-use std::time::Duration;
-
+use crate::activity::Millis;
 use crate::http::{Method, Request, html_page};
 use crate::i18n::tf;
 use crate::settings::Language;
@@ -9,14 +8,8 @@ use crate::settings::Language;
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 pub const MAX_SESSION_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const MAX_FILES: usize = 500;
-
-const SLOWEST_BYTES_PER_SECOND: u64 = 1024 * 1024;
-
-/// How long one file may take in all: longer for a large one, so that slow Wi-Fi
-/// does not cut it off near its end.
-pub fn time_limit(length: u64) -> Duration {
-    Duration::from_secs(30 * 60 + length / SLOWEST_BYTES_PER_SECOND)
-}
+/// How long the code waits for a phone to be allowed.
+pub const CODE_WAIT_MS: Millis = 10 * 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -465,9 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn a_larger_file_has_more_time_and_the_page_names_the_limit() {
-        assert_eq!(time_limit(0), Duration::from_secs(30 * 60));
-        assert!(time_limit(MAX_FILE_BYTES) > Duration::from_secs(5 * 60 * 60));
+    fn the_page_names_the_largest_file() {
         let limit = format!("{} GiB", MAX_FILE_BYTES >> 30);
         for lang in [Language::English, Language::Turkish] {
             assert!(page(lang, &Reply::Connected).unwrap().contains(&limit));
