@@ -7,7 +7,7 @@ use crate::settings::Language;
 
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const MAX_SESSION_BYTES: u64 = 200 * 1024 * 1024 * 1024;
-pub const MAX_FILES: usize = 1000;
+pub const MAX_FILES: usize = 5000;
 /// How long the code waits for a phone to be allowed.
 pub const CODE_WAIT_MS: Millis = 10 * 60_000;
 /// How long the session stays for more once everything chosen has come.
